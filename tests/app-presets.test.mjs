@@ -68,6 +68,58 @@ function harness(t) {
     return { storage, enter, data, hooks };
 }
 
+test('独立模板 · 先存正文来源也登记无句柄账号，换聊后可见，同名不同用途不混写', async t => {
+    const { enter, data, storage } = harness(t);
+    let scope, writes = 0;
+    const ctx = { extensionSettings: {}, chat: [], chatId: '甲', chatMetadata: { integrity: '甲' },
+        characterId: 0, characters: [{ avatar: 'test.png' }], saveSettingsDebounced() { writes++; } };
+    const watch = watchTavern(() => ctx, next => { scope = next; }, { interval: 0 });
+    t.after(() => watch.dispose());
+    watch.start();
+    const first = await enter('甲', { scope });
+    const value = { sources: [S] };
+    assert.deepEqual(await first.promptPresets.read(), { version: '', value: null });
+    assert.equal(writes, 0);
+    const saving = first.promptPresets.write(value, '');
+    value.sources.push(W);
+    const { version } = await saving;
+    assert.equal(writes, 1);
+    assert.equal(data.size, 1);
+    assert.equal(await storage.raw(scope.key), undefined);
+    const identity = scope.accountKey;
+    ctx.extensionSettings = structuredClone(ctx.extensionSettings);
+    ctx.chatId = '乙';
+    watch.reload();
+    watch.start();
+    const second = await enter('乙', { scope });
+    assert.equal(scope.accountKey, identity);
+    assert.deepEqual(await second.promptPresets.read(), { version, value: { sources: [S] } });
+    assert.equal((await storage.readLibrary(identity, 'amin.linkage')).value, null);
+    assert.equal((await storage.readLibrary(accountKey, 'prompts')).value, null);
+    assert.deepEqual(installed(second), []);
+    assert.equal(data.size, 1);
+});
+
+test('独立模板 · 并发写不覆盖，关闭、额度和失效都不触及已存版本', async t => {
+    const { enter, hooks } = harness(t);
+    const a = (await enter('甲')).promptPresets, b = (await enter('乙')).promptPresets;
+    const results = await Promise.allSettled([
+        a.write({ title: '甲' }, ''), b.write({ title: '乙' }, ''),
+    ]);
+    assert.equal(results.filter(r => r.status === 'fulfilled').length, 1);
+    assert.equal(results.find(r => r.status === 'rejected').reason.code, 'CONFLICT');
+    const stored = await a.read();
+    await assert.rejects(b.write({ title: '超'.repeat(90000) }, stored.version), { code: 'QUOTA' });
+    const life = new AbortController();
+    hooks.beforeCommit = () => life.abort();
+    await assert.rejects(a.write({ title: '取消' }, stored.version, life.signal));
+    hooks.beforeCommit = null;
+    const left = await enter('丙');
+    left.leave();
+    await assert.rejects(left.promptPresets.write({ title: '离开' }, stored.version));
+    assert.deepEqual(await b.read(), stored);
+});
+
 test('应用预设 · 无句柄账号首次保存才登记身份，重载设置后跨聊天可用，异常标识不覆盖', async t => {
     const { enter, data } = harness(t);
     let scope, writes = 0;

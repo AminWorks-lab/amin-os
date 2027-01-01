@@ -3,6 +3,7 @@ import { normalizeConfig } from './engine.js';
 import { actionText, loadPresets, makeRoll, replay, rollName, savePreset } from './model.js';
 import { append, undoAppend, checkMessage } from './draft.js';
 import { actionPanel } from './actions.js';
+import { checkConfig } from './settlement.js';
 
 export async function quick(action, { view, host, newId, assertActive }) {
     assertActive();
@@ -22,6 +23,50 @@ export async function quick(action, { view, host, newId, assertActive }) {
             append(host,[message]);
         },
     } : {}) };
+}
+
+function characterModifier(parent, ui, number, modifier) {
+    const { add, field } = ui;
+    const pair = add(parent, 'div', 'pair');
+    const conversion = field(pair, 'check-conversion', '人物属性用法', 'modifier', [
+        ['modifier', '原值作修正（不换算）'], ['score', '属性分换算修正'], ['manual', '手填总修正'],
+    ]);
+    const extra = field(pair, 'check-extra', '额外修正', '0');
+    const preview = add(parent, 'p', 'muted', '', 'check-preview');
+    const signed = value => (value > 0 ? '+' : '') + value;
+    function calculate() {
+        return checkConfig({ value:number }, { mode:'dnd', conversion:conversion.value, extra:extra.value }).modifier;
+    }
+    function update() {
+        extra.disabled = conversion.value === 'manual';
+        if (extra.disabled) {
+            extra.value = '0';
+            preview.textContent = '使用手填总修正 ' + modifier.value + '，不再叠加人物属性或额外修正。';
+            return;
+        }
+        try {
+            const total = calculate(), adjustment = Number(extra.value);
+            const source = conversion.value === 'score'
+                ? '属性分 ' + number + ' 换算为 ' + signed(total - adjustment)
+                : '原值 ' + number + ' 未换算';
+            modifier.value = conversion.value === 'modifier' && adjustment === 0 ? number : String(total);
+            preview.textContent = source + ' · 额外修正 ' + signed(adjustment) + ' · D20 总修正 ' + signed(total);
+        } catch (error) {
+            modifier.value = '';
+            preview.textContent = error.message;
+        }
+    }
+    function manual() {
+        conversion.value = 'manual';
+        update();
+    }
+    conversion.onchange = extra.oninput = update;
+    modifier.oninput = manual;
+    update();
+    return { manual, stamp: () => [conversion.value, extra.value], verify() {
+        if (conversion.value !== 'manual' && calculate() !== Number(modifier.value))
+            throw Error('属性换算已变化，请核对总修正。');
+    } };
 }
 
 function configuration(parent, ui, options, roll) {
@@ -58,6 +103,8 @@ function configuration(parent, ui, options, roll) {
     ]);
     const advantage = field(dnd, 'advantage', '骰法', 'normal',
         [['normal','普通'], ['advantage','优势取高'], ['disadvantage','劣势取低']]);
+    const from = options.shortcut;
+    const conversion = from?.id === 'check' && add(dnd, 'div', 'stack');
     const target = add(dnd, 'div', 'pair');
     const modifier = field(target, 'modifier', '总修正', '0');
     const dc = field(target, 'dc', '目标 DC / AC', '');
@@ -73,22 +120,54 @@ function configuration(parent, ui, options, roll) {
     const penalty = field(extra, 'penalty', '惩罚骰', '0', optionsDice);
     add(coc, 'p', 'muted', '奖惩相抵，多个十位骰共用个位。00 与 0 合计为 100。');
     const values = { mode, batch, label, formula, critical, advantage, modifier, dc, skill, difficulty, bonus, penalty };
-    const config = () => Object.fromEntries(Object.entries(values).map(([key, node]) => [key, node.value]));
+    let adjustments;
+    const snapshot = () => Object.fromEntries(Object.entries(values).map(([key, node]) => [key, node.value]));
+    const stamp = () => JSON.stringify([snapshot(), adjustments?.stamp()]);
+    function config() {
+        if (mode.value === 'dnd') adjustments?.verify();
+        return snapshot();
+    }
     mode.onchange = () => {
         for (const [key, node] of sections) node.hidden = key !== mode.value;
     };
     function set(settings) {
         for (const [key, val] of Object.entries(normalizeConfig(settings))) values[key].value = String(val ?? '');
+        if (mode.value === 'dnd') adjustments?.manual();
         mode.onchange();
     }
-    set(value.rolls.at(-1)?.settings || { formula: '1d6' });
+    if (from?.id === 'check') {
+        const title = from.name + ' · ' + from.attribute;
+        const safe = title.replace(/[{}\u0000-\u001f\u007f<>【】]/gu, '').slice(0, 80).replace(/[\ud800-\udbff]$/u, '');
+        set({ mode: from.mode, label: safe, modifier: from.number, skill: from.number });
+        // Do not fall back to an unrelated default if the user switches rule sets.
+        modifier.value = skill.value = from.number;
+        adjustments = characterModifier(conversion, ui, from.number, modifier);
+        add(panel, 'p', 'muted', title + ' · 原值 ' + from.number +
+            '。D20 默认不换算，CoC 7 默认作为技能值。请核对规则和数值后再掷骰。', 'check-origin');
+    } else set(value.rolls.at(-1)?.settings || { formula: '1d6' });
     button(panel, 'roll', options.save ? '掷骰并保存' : '掷骰', () => roll(config()), 'primary');
     if (preferences) {
         const prefs = fold(panel, 'presets', '本聊天预设');
         const name = field(prefs, 'preset-name', '预设名', '');
         name.maxLength = 60;
         const list = add(prefs, 'div', 'stack');
-        let entries, version, busy = false;
+        let entries, version, selected, busy = false;
+        const update = button(prefs, 'update-preset', '更新选中预设', async () => {
+            if (busy || !selected) return;
+            const entry = selected, title = name.value.trim(), before = version;
+            const settings = normalizeConfig(config());
+            const next = entries.map(row => row === entry ? { ...row, name: title, settings } : row);
+            loadPresets({ presets: next });
+            const yes = await confirm({ title: '更新“' + entry.name + '”？',
+                description: '按表单中的当前设置保存为“' + title + '”，固定历史不受影响。',
+                accept: '更新预设', signal: options.signal });
+            if (!yes || !live()) return;
+            if (version !== before || selected !== entry || title !== name.value.trim() ||
+                JSON.stringify(settings) !== JSON.stringify(normalizeConfig(config())))
+                throw Error('预设或表单已变化，请重新核对。');
+            await save(next);
+        });
+        update.hidden = true;
         function load() {
             const stored = preferences.read();
             entries = loadPresets(stored.value);
@@ -109,6 +188,8 @@ function configuration(parent, ui, options, roll) {
                 entries = next;
                 version = saved.version;
                 name.value = '';
+                selected = undefined;
+                update.hidden = true;
                 draw();
                 say('本聊天预设已保存，没有掷骰。');
             } finally { busy = false; }
@@ -119,6 +200,10 @@ function configuration(parent, ui, options, roll) {
                 const row = add(list, 'div', 'row');
                 button(row, 'load-' + i, entry.name, () => {
                     set(entry.settings);
+                    selected = entry;
+                    name.value = entry.name;
+                    update.textContent = '更新“' + entry.name + '”';
+                    update.hidden = false;
                     say('已填入预设，按“掷骰”后才会产生结果。');
                 }, 'stretch');
                 button(row, 'remove-preset-' + i, '删除', async () => {
@@ -137,7 +222,7 @@ function configuration(parent, ui, options, roll) {
             add(prefs, 'p', 'notice error', error.message);
         }
     }
-    return { config, set, roll };
+    return { config, set, roll, stamp };
 }
 
 export function mountEditor(root, options) {
@@ -197,9 +282,16 @@ export function mountEditor(root, options) {
     async function roll(config) {
         if (busy || !live() || readOnly) return;
         if (!clean()) throw Error('上次编辑尚未保存，请先点“保存修改”或放弃编辑。');
-        const record = makeRoll(value, config, newId());
         busy = true;
         try {
+            if (options.shortcut?.id === 'check') {
+                const before = editor.stamp();
+                await options.shortcut.verify();
+                if (!live()) return;
+                if (!clean() || before !== editor.stamp()) throw Error('表单已变化，请核对后重新掷骰。');
+            }
+            options.assertActive?.();
+            const record = makeRoll(value, config, newId());
             value.rolls.push(record);
             offset = 0;
             await storeEdit();
@@ -309,6 +401,12 @@ export function mountEditor(root, options) {
                     say('已载入，未掷骰。');
                 });
                 button(buttons, 'reroll-' + i, '同设置再掷', () => roll(record.settings), 'quiet');
+                if (fixed.has(record.id)) button(buttons, 'copy-' + i, '复制结果', async () => {
+                    options.assertActive?.();
+                    try { await root.ownerDocument.defaultView.navigator.clipboard.writeText(text); }
+                    catch { throw Error('剪贴板不可用，请选中固定结果文字手动复制。'); }
+                    say('已复制固定结果。');
+                }, 'quiet');
                 if (canAppend && fixed.has(record.id)) button(buttons, 'append-' + i, '追加', () => appendBlocks([text]));
             }
             const link = bound.find(row => row.id === record.id) || value.links.find(row => row.id === record.id);

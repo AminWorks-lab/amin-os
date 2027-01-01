@@ -12,6 +12,22 @@ export function shortcutSource(value, sourceId) {
     const p = value.people.find(person => person.id === sourceId);
     return p?.name.trim() ? { name: p.name.trim() } : null;
 }
+export function checkSource(value, sourceId, selection) {
+    const person = value.people.find(row => row.id === sourceId);
+    if (!person) return null;
+    const bound = selection.kind === 'bound';
+    const fields = bound ? person.links ?? [] : person.traits;
+    const index = fields.findIndex(row => (bound ? row.target : row.id) === selection.key);
+    const field = fields[index];
+    if (!field || (!bound && field.kind !== 'number')) return null;
+    function distinct(rows, item) {
+        const label = item.name.trim();
+        return rows.some(r => r !== item && r.name.trim() === label)
+            ? label + '（第' + (rows.indexOf(item) + 1) + '项）' : label;
+    }
+    return { name: distinct(value.people, person), attribute: distinct(fields, field),
+        ...(bound ? { target: field.target } : { number: field.value }) };
+}
 export function person(id, name = '') {
     return { id, name, lead: false, age: '', identity: '', personality: '', status: '', appearance: '', wear: '', skills: '',
         traits: [], experiences: [], excerpts: [] };

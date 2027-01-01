@@ -1,3 +1,5 @@
+import { mountPresets } from './presets.js';
+
 export const PROVIDERS = {
     azuma: 'Azuma · 本机',
     mimo: 'MiMo 经 DXL1 · 本机或远程',
@@ -10,10 +12,10 @@ const localURL = provider => 'http://127.0.0.1:' + (provider === 'mimo' ? 9884 :
 
 // Credentials go from their password controls into the current service session.
 // Never serialize this form into app settings, a draft, or the history list.
-export function mountService({ panel, voice, add, button, signal, applied }) {
+export function mountService({ panel, voice, add, button, signal, applied, preferences }) {
     if (!voice?.settings || !voice.configure) return;
     const details = add(panel, 'details', '', '', 'service');
-    add(details, 'summary', '', '配置语音服务与声线');
+    add(details, 'summary', '', '语音方案、服务与声线');
     const body = add(details, 'div', 'stack');
     const info = add(body, 'div', 'muted', '', 'service-status');
     info.setAttribute('role', 'status');
@@ -56,6 +58,9 @@ export function mountService({ panel, voice, add, button, signal, applied }) {
             el.value = value;
             return el;
         }
+        let checking;
+        const savingPreset = mountPresets({ form, preferences, add, button, signal, collect, fill,
+            busy: () => pending || loading || !!checking, providers: PROVIDERS });
         const provider = select(row('服务'), 'provider', PROVIDERS, config.provider || 'azuma');
         const hint = add(form, 'span', 'muted');
         const local = add(form, 'div', 'stack');
@@ -81,7 +86,7 @@ export function mountService({ panel, voice, add, button, signal, applied }) {
         const character = add(form, 'div', 'stack');
         const prompt = input(row('声线说明（留空用默认声线）', character), 'voice-prompt', config.voicePrompt ?? '', 'textarea');
         prompt.maxLength = 2000;
-        const profiles = {};
+        const profiles = {}, restore = {};
         for (const [id, label] of [['dialogue', '对话'], ['narration', '旁白']]) {
             const current = config.profiles?.[id] || {};
             const emotion = current.emotion || '日常';
@@ -95,6 +100,14 @@ export function mountService({ panel, voice, add, button, signal, applied }) {
             pick.onchange = () => { instruction.hidden = pick.value !== 'custom'; };
             pick.onchange();
             const volcEmotion = input(row(label + '情绪代码（可选）', volc), id + '-volc-emotion', current.volcEmotion || '');
+            restore[id] = profile => {
+                if (profile.volcEmotion !== undefined) volcEmotion.value = profile.volcEmotion;
+                else {
+                    pick.value = emotions.includes(profile.emotion) ? profile.emotion : 'custom';
+                    customText.value = pick.value === 'custom' ? profile.emotion : '';
+                    pick.onchange();
+                }
+            };
             profiles[id] = () => ({
                 emotion: pick.value === 'custom' ? customText.value.trim() : pick.value,
                 volcEmotion: volcEmotion.value.trim(),
@@ -166,6 +179,21 @@ export function mountService({ panel, voice, add, button, signal, applied }) {
         };
         remote.onchange = () => switchAddress(remote.checked ? 'remote' : provider.value);
         url.oninput = () => { clear(); reflect(); };
+        function fill(row) {
+            provider.value = row.provider;
+            remote.checked = row.remote === true;
+            switchAddress(remote.checked ? 'remote' : row.provider);
+            if (row.url) url.value = row.url;
+            if (row.seed != null) seed.value = String(row.seed);
+            if (row.ratio) ratio.value = String(row.ratio);
+            if (row.voicePrompt != null) prompt.value = row.voicePrompt;
+            if (row.cloud) {
+                speaker.value = row.cloud.speaker;
+                resource.value = row.cloud.resource;
+            }
+            if (row.profiles) for (const id of Object.keys(restore)) restore[id](row.profiles[id]);
+            reflect();
+        }
         reflect();
         add(form, 'span', 'muted', '仅应用到当前会话。切换服务或模式会暂存各自的有效根地址。切换或改址会清空凭据，应用时须重填。');
         const actions = add(form, 'div', 'row');
@@ -173,7 +201,6 @@ export function mountService({ panel, voice, add, button, signal, applied }) {
         const reset = button(actions, '恢复已有配置', 'clear-config', () => apply(true));
         if (voice.check && config.configured) {
             const cloud = ['mimo-direct', 'volcengine'].includes(config.provider);
-            let checking;
             const test = button(actions, (cloud ? '测试合成（可能计费）' : '检测连接') +
                 ' · ' + PROVIDERS[config.provider], 'check-service', async () => {
                 if (checking || pending || signal.aborted) return;
@@ -197,7 +224,7 @@ export function mountService({ panel, voice, add, button, signal, applied }) {
             add(form, 'span', 'muted', '检测使用已应用的配置。修改参数后请先检查并应用。' +
                 (cloud ? '测试只发送示例句和声线设置，不读取朗读稿。' : '仅读取服务状态，不合成。'));
         }
-        function collect() {
+        function collect(presetOnly = false) {
             const p = provider.value;
             const config = { provider: p, cloud: {} };
             if (p === 'azuma' || p === 'mimo') {
@@ -211,13 +238,15 @@ export function mountService({ panel, voice, add, button, signal, applied }) {
             }
             if (p === 'mimo') {
                 config.remote = remote.checked;
-                if (remote.checked) config.remoteKey = key.value.trim();
+                if (!presetOnly && remote.checked) config.remoteKey = key.value.trim();
                 config.ratio = Number(ratio.value);
             }
             if (p === 'mimo' || p === 'mimo-direct') config.voicePrompt = prompt.value.trim();
-            if (p === 'mimo-direct') config.cloud.mimoKey = mimoKey.value.trim();
-            if (p === 'volcengine') config.cloud = { volcAppId: appId.value.trim(), volcToken: token.value.trim(),
-                speaker: speaker.value.trim(), resource: resource.value.trim() };
+            if (p === 'mimo-direct' && !presetOnly) config.cloud.mimoKey = mimoKey.value.trim();
+            if (p === 'volcengine') {
+                config.cloud = { speaker: speaker.value.trim(), resource: resource.value.trim() };
+                if (!presetOnly) Object.assign(config.cloud, { volcAppId: appId.value.trim(), volcToken: token.value.trim() });
+            }
             if (p !== 'azuma') config.profiles = Object.fromEntries(Object.entries(profiles).map(([id, read]) => {
                 const profile = read();
                 if (p === 'volcengine') return [id, { volcEmotion: profile.volcEmotion }];
@@ -228,6 +257,7 @@ export function mountService({ panel, voice, add, button, signal, applied }) {
         }
         async function apply(remove) {
             if (pending || loading || signal.aborted) return;
+            if (savingPreset?.()) { info.textContent = '请等待方案保存完成。'; return; }
             pending = save.disabled = reset.disabled = true;
             try {
                 const input = remove ? null : collect();

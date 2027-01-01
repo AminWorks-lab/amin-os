@@ -1,15 +1,37 @@
 import { activation, advance, describe, hasCheck, launch, maintain, pending, preview, state, summary, title } from './model.js';
-import { modes } from './library-view.js';
+import { modes, originalRuleButton } from './library-view.js';
 
-function fields(ui, box, data) {
+function pickPerson(ui, parent, input, key) {
+    const refs = ui.references;
+    if (!refs?.canPickNames?.()) return;
+    ui.button(parent, '从人物卡选姓名', 'pick-' + key, async () => {
+        if (parent.hidden) return;
+        const verify = ui.guard(), before = input.value;
+        if (before.trim() && !await ui.ask('替换已填姓名？', '选定后替换，取消时保留原文。', before, '继续选人')) return;
+        verify();
+        const names = await refs.pickNames({ floor: ui.floor, signal: ui.signal, multiple: false });
+        verify();
+        if (!names || names.length !== 1 || parent.hidden || input.value !== before) return;
+        const [name] = names;
+        if (!name.trim() || /[\r\n]/u.test(name) || name.length > 512) throw Error('请选择单行姓名，或手写简称。');
+        if (before === name) return;
+        ui.assertActive?.();
+        input.value = name;
+        input.oninput();
+    }, 'quiet');
+}
+
+function fields(ui, box, data, skill) {
     const { field } = ui;
     const controls = {};
     const input = (key, label, type) => controls[key] = field(box, label, 'use-' + key, data[key], type);
     input('user', '使用者');
+    pickPerson(ui, box, controls.user, 'user');
     input('command', '指令与已确认的检定结果', 'textarea');
     input('scope', '范围 · 分割时每行独立选择', 'textarea');
     input('condition', '解除条件');
     input('rule', '本条提醒规则', 'textarea');
+    originalRuleButton(ui, box, controls.rule, () => skill.original);
     input('notify', '允许这条生效记录用于正文提醒', 'check');
     input('locked', '锁定范围和解除条件，禁止联动改写', 'check');
     return {
@@ -64,12 +86,14 @@ export function launchForm(ui, skill) {
         (skill.duration ? ' 时限 ' + skill.duration + ' 分钟。' : '') +
         (skill.policy === 'stack' ? ' 同范围叠层，上限 ' + skill.cap + '。' : skill.policy === 'refresh' ? ' 同范围刷新。' : ' 独立记录。'));
     const mode = field(box, '发动方式', 'use-mode', skill.mode, modes, selected => {
-        target.parentNode.hidden = selected === 'direct';
+        targetRow.hidden = selected === 'direct';
         ui.mark();
     });
-    const target = field(box, '目标', 'use-target');
-    target.parentNode.hidden = skill.mode === 'direct';
-    const form = fields(ui, box, activation(skill));
+    const targetRow = add(box, 'div', '', 'stack');
+    const target = field(targetRow, '目标', 'use-target');
+    pickPerson(ui, targetRow, target, 'target');
+    targetRow.hidden = skill.mode === 'direct';
+    const form = fields(ui, box, activation(skill), skill);
     const selected = new Map();
     async function verifyChecks() {
         const verify = ui.guard();
@@ -83,6 +107,9 @@ export function launchForm(ui, skill) {
         }
     }
     if (batch) {
+        const visit = ui.related?.('amin.dice');
+        if (visit) button(box, '去检定，保留这份表单', 'new-check', visit, 'quiet');
+        if (ui.refreshForChecks) note(box, '在骰子与检定中保存后，切回这里选用结果。填入指令后再单独确认发动。');
         const checks = add(box, 'div', '', 'stack');
         const linked = add(box, 'div', '', 'stack');
         function showChecks() {
@@ -98,16 +125,41 @@ export function launchForm(ui, skill) {
                 });
             }
         }
-        button(box, '选用已保存的固定检定', 'checks', async () => {
+        const load = button(box, '选用已保存的固定检定', 'checks', async () => {
+            const verify = ui.guard();
+            if (ui.refreshForChecks) {
+                if (!await ui.refreshForChecks()) throw Error('无法刷新检定，请重新打开能力面板。');
+                verify();
+            }
             const tx = await openBatch(ui);
             if (!tx) return;
             const blocks = tx.query('amin.dice','blocks');
             checks.replaceChildren();
+            load.textContent = '重新读取已保存的固定检定';
+            for (const { block } of selected.values()) {
+                if (!blocks.some(b => b.id === block.id && b.text === block.text)) {
+                    throw Error('原先关联的固定结果已变化，请先取消关联后再选。');
+                }
+            }
+            for (const item of selected.values()) item.tx = tx;
             if (!blocks.length) return note(checks, '请先在骰子面板检定并保存。');
-            const available = blocks.filter(b => !hasCheck(value, b.id));
+            const available = blocks.filter(b => !hasCheck(value, b.id)).reverse();
             if (!available.length) return note(checks, '这些固定结果已用于发动能力，不能重复发动。');
-            const choice = field(checks, '固定结果', 'fixed', '', [['','请选择'], ...available.map(b => [b.id,b.text])]);
-            button(checks, '填入指令', 'fill', () => {
+            const newest = available.find(b => !selected.has(b.id));
+            if (!newest) return note(checks, '可用结果均已关联。');
+            const choice = field(checks, '固定结果 · 新记录在前', 'fixed', newest.id, available.map(b => [b.id,b.text]), display);
+            const preview = note(checks, '', 'fixed-preview');
+            preview.style.whiteSpace = 'pre-wrap';
+            function display() {
+                const chosen = available.find(b => b.id === choice.value);
+                preview.textContent = chosen ? chosen.text + '\n编号 · ' + chosen.id : '';
+            }
+            display();
+            button(checks, '填入指令', 'fill', async () => {
+                const verify = ui.guard();
+                await tx.verify?.();
+                verify();
+                if (!box.contains(checks) || !checks.contains(choice)) return;
                 tx.assertActive();
                 const chosen = available.find(b => b.id === choice.value);
                 if (!chosen) throw Error('请选择固定检定结果。');
@@ -153,13 +205,14 @@ function maintainForm(ui, row, action) {
     let read;
     if (action === 'transfer') {
         const target = field(box, '新目标', 'recipient');
+        pickPerson(ui, box, target, 'recipient');
         read = () => ({ target: target.value.trim() });
     } else if (action === 'split') {
         ui.note(box, '选择一部分范围另建效果。原记录保留全部周期收支。');
         const choices = row.scope.split(/\r?\n/).map(s => s.trim()).filter(Boolean)
             .map((s,i) => [s,field(box, s, 'part-' + i, false, 'check')]);
         read = () => ({ id: newId(), parts: choices.filter(([,el]) => el.checked).map(([s]) => s) });
-    } else read = fields(ui, box, row).read;
+    } else read = fields(ui, box, row, row.skill).read;
     button(box, '确认' + label, 'apply', async () => {
         const next = maintain(value, row.id, action, read());
         const after = next.effects.find(r => r.id === row.id);

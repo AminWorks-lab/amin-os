@@ -1,5 +1,5 @@
 import { ensure, failure, object, uniqueId, checkLive } from '../core/guard.js';
-import { sha256HexSync } from '../services/progress/digest.js';
+import { sha256HexSync } from '../core/digest.js';
 
 export const marker = 'aminCandidateV1';
 const markerOf = extra => typeof extra?.[marker] === 'string' && /^[a-f0-9-]{32,36}$/iu.test(extra[marker])

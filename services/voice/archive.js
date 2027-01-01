@@ -103,7 +103,7 @@ export function createArchive({ session, scopeKey, voiceEpoch, verifyVoice, libr
         catch (error) { checkFailure(error, lifetime); throw Error('删除音频失败'); }
         check();
     }
-    async function save(blob, { type, text, speed, volume, pauseMs }, rate, config, source, signal) {
+    async function save(blob, { type, text, speed, volume, pauseMs, batch, position, total }, rate, config, source, signal) {
         await verify(signal);
         const { provider } = config;
         const profile = config.profiles?.[type];
@@ -115,6 +115,8 @@ export function createArchive({ session, scopeKey, voiceEpoch, verifyVoice, libr
             voiceName: provider === 'volcengine' ? config.cloud.speaker : route(config).name,
             updatedAt: Date.now(), size: blob.size, source: safeSource(source), temporary: false, blob,
         };
+        if (typeof batch === 'string' && Number.isSafeInteger(position) && Number.isSafeInteger(total) &&
+            position >= 1 && position <= total) Object.assign(item, { batch, position, total });
         if (store) {
             try {
                 await store.put(item, signal);
@@ -134,7 +136,8 @@ export function createArchive({ session, scopeKey, voiceEpoch, verifyVoice, libr
         if (retryId === state.retry?.id || failed.length) state.retry = undefined;
         if (failed.length) state.retry = {
             id: uuid(), source,
-            parts: failed.map(({ text, type, speed, volume, pauseMs }) => ({ text, type, speed, volume, pauseMs })),
+            parts: failed.map(({ text, type, speed, volume, pauseMs, batch, position, total }) =>
+                ({ text, type, speed, volume, pauseMs, batch, position, total })),
         };
         return { failed: failed.length, total, temporary, retryId: failed.length ? state.retry.id : undefined };
     }

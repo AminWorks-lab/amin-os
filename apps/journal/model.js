@@ -1,6 +1,7 @@
 export const kinds={task:'任务',clue:'线索',fact:'事实',memory:'人物记忆',hook:'伏笔',chronicle:'编年史',prior:'前作背景'};
 export const statuses={open:'进行中',done:'已完成',failed:'失败'};
 export const knowledge={known:'知情',rumor:'传闻',forgotten:'已遗忘'};
+export const linkKinds=Object.freeze({person:'人物',place:'地点',item:'物品'});
 const need=(ok,msg)=>{if(!ok) throw Error(msg);};
 const integer=(x,min,max)=>Number.isSafeInteger(x) && x>=min && x<=max;
 const text=(s,n=12000)=>typeof s==='string' && s.length<=n;
@@ -8,6 +9,27 @@ const label=(s,n=160)=>text(s,n) && !!s.trim() && !/[\n\r]/u.test(s);
 const shape=(v,keys)=>need(v && typeof v==='object' && !Array.isArray(v) &&
     keys.length===Object.keys(v).length && keys.every(k=>Object.hasOwn(v,k)),'档案字段不完整或含不支持的字段。');
 export function empty(){return {records:[],every:10,start:1,ignored:[]};}
+export function validateLinks(links) {
+    need(Array.isArray(links) && links.length<=96,'档案关联列表无效。');
+    const ids=new Map();
+    for(const link of links) {
+        shape(link,['kind','id','label']);
+        const valid=(s,max)=>label(s,max) && !/[\p{Cc}\u2028\u2029]/u.test(s);
+        need(typeof link.kind==='string' && Object.hasOwn(linkKinds,link.kind) &&
+            valid(link.id,160) && valid(link.label,320),'关联资料类型、编号或名称无效。');
+        if(!ids.has(link.kind))ids.set(link.kind,new Set());
+        const group=ids.get(link.kind);
+        need(!group.has(link.id),'同一资料不能重复关联。');
+        group.add(link.id);
+        need(group.size<=32,'人物、地点和物品各最多关联 32 项。');
+    }
+}
+export function journalLinks(value,recordId) {
+    return value.records.filter(r=>!r.draft && (recordId===undefined || r.id===recordId)).flatMap(r=>r.links??[]);
+}
+function linkSummary(r) {
+    return (r.links??[]).map(link=>linkKinds[link.kind]+' · '+link.label).join('、');
+}
 export function record(id,kind,title) {
     need(Object.hasOwn(kinds,kind),'未知档案类型。');
     const extra={
@@ -39,7 +61,13 @@ export function validate(v) {
     for(const r of v.records) {
         // Early v2 records only have share. Reading a save must not grant additional uses.
         const complete={tool:false,analysis:false,...r};
-        shape(complete,Object.keys(record(r?.id,r?.kind)));
+        const keys=Object.keys(record(r?.id,r?.kind));
+        if(Object.hasOwn(complete,'links')){
+            need(!r.draft,'请先审核编年史，再关联资料。');
+            validateLinks(r.links);
+            keys.push('links');
+        }
+        shape(complete,keys);
         need(typeof complete.tool==='boolean' && typeof complete.analysis==='boolean' &&
             !(r.draft && (complete.tool || complete.analysis)),'请检查工具和分析取材范围。');
         need(label(r.id) && !all.has(r.id),'档案标识无效或重复。');
@@ -96,15 +124,15 @@ export function stillCurrent(source,rows) {
     const selected=new Map(rows.map(r=>[r.floor,r]));
     return source.every(s=>selected.has(s.floor) && sameSource([s],sourceOf([selected.get(s.floor)])));
 }
-export function nextRange(v,rows) {
+export function nextRange(v,rows,{start:origin,every}=v) {
     const last=rows.at(-1)?.floor || 0;
     const done=new Set([...v.ignored,...v.records.filter(r=>r.kind==='chronicle').map(r=>r.source)]
         .map(s=>JSON.stringify(s.map(x=>[x.floor,x.candidate,x.revision]))));
     const intervals=new Map();
     for(const row of rows) {
-        if(row.floor<v.start)continue;
-        const start=v.start+Math.floor((row.floor-v.start)/v.every)*v.every;
-        if(start+v.every-1>last)continue;
+        if(row.floor<origin)continue;
+        const start=origin+Math.floor((row.floor-origin)/every)*every;
+        if(start+every-1>last)continue;
         if(!intervals.has(start))intervals.set(start,[]);
         intervals.get(start).push(row);
     }
@@ -154,15 +182,18 @@ export function restoreNote(before,after) {
         if(!previous && !r.tool)notes.push('新增 · '+reference(r).title+' · 取材 '+uses(r));
         else if(previous && uses(previous)!==uses(r))notes.push('取材变化 · '+
             reference(r).title+' · '+uses(previous)+' → '+uses(r));
+        if(JSON.stringify(previous?.links??[])!==JSON.stringify(r.links??[]))
+            notes.push('关联变化 · '+reference(r).title+' · '+(previous?.links?.length??0)+' → '+(r.links?.length??0)+' 项');
     }
     if(notes.length>6)return [...notes.slice(0,6),'另有 '+(notes.length-6)+' 项，展开查看详情。'].join('\n');
     return notes.join('\n');
 }
-export function describe(v) {return [summary(v),...v.records.map(r=>[reference(r).title,r.draft?'待审核':'取材 '+uses(r),reference(r).text].filter(Boolean).join(' · '))].join('\n');}
+export function describe(v) {return [summary(v),...v.records.map(r=>[reference(r).title,r.draft?'待审核':'取材 '+uses(r),reference(r).text,linkSummary(r)].filter(Boolean).join(' · '))].join('\n');}
 export function mapText(v,map) {
     const next=structuredClone(v);
     for(const r of next.records) for(const k of ['title','body','time','work','person','origin','learnedAt','learnedFrom','reward','deadline'])
         if(Object.hasOwn(r,k))r[k]=map(r[k]);
+    for(const link of journalLinks(next))link.label=map(link.label);
     return next;
 }
 export function targets(v,prefs){
@@ -208,7 +239,7 @@ export function exportFile(v) {
     validate(v);
     // Export portable notes only. Never import another candidate's claim or source proof.
     const records=structuredClone(v.records.filter(r=>!r.draft));
-    for(const r of records){r.source=[];r.share=false;r.tool=false;r.analysis=false;if(r.kind==='task')r.receipt='';}
+    for(const r of records){r.source=[];delete r.links;r.share=false;r.tool=false;r.analysis=false;if(r.kind==='task')r.receipt='';}
     return JSON.stringify({format:'amin.journal.v2',records},null,2);
 }
 export function readExcerpt(raw) {
@@ -220,7 +251,8 @@ export function readExcerpt(raw) {
     const imported={...empty(),records:file.records};
     validate(imported);
     for(const r of imported.records)
-        need(!r.draft && !r.source.length && !r.share && !r.tool && !r.analysis && !r.receipt,'导入文件不能携带草稿、授权、来源楼层或领取记录。');
+        need(!r.draft && !r.source.length && !r.share && !r.tool && !r.analysis && !r.receipt && !r.links,
+            '导入文件不能携带草稿、授权、来源楼层、资料关联或领取记录。');
     return imported.records;
 }
 export function importFile(v,raw,newId) {

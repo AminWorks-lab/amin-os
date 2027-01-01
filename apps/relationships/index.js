@@ -10,14 +10,27 @@ export function mountEditor(root, options) {
     const doc = root.ownerDocument;
     const view = { mode: 'ring', zoom: 1, positions: new Map() };
     const expanded = new Set(['diagram']);
-    const selected = value.edges.find(e => e.id === (options.focusId ?? selection.get(root)));
+    const prior = selection.get(root);
+    const key = options.draftScope?.key;
+    const memory = !options.focusId && prior?.signal === signal && prior.key === key && prior.readOnly === readOnly
+        ? prior : { signal, key, readOnly, query: '', direction: 'all', focus: '' };
+    selection.set(root, memory);
+    const selected = value.edges.find(e => e.id === (options.focusId ?? memory.active));
     if (options.focusId && !selected) notice('原关系已不在此进度，已返回关系列表。', true);
     let active = selected?.id ?? value.edges[0]?.id, focus = '', disposed = false, epoch = 0, frame, invalidate = () => {};
+    if (value.nodes.some(p => p.id === memory.focus)) focus = memory.focus;
+    else memory.direction = 'all';
     let creating = {};
     let revealForm;
+    function fromCard(id,name) {
+        const matches=value.nodes.filter(p=>p.name.trim()===name.trim());
+        creating[id]=name;
+        creating[id+'Id']=matches.length===1?matches[0].id:'';
+        creating[id+'Ambiguous']=matches.length>1;
+    }
     if (!readOnly && !options.focusId && options.shortcut?.id === 'relationship') {
         options.assertActive?.();
-        creating.from = options.shortcut.name;
+        fromCard('from',options.shortcut.name);
         expanded.add('new');
     }
     function add(parent, tag, text, id, css) {
@@ -112,22 +125,58 @@ export function mountEditor(root, options) {
         return input;
     }
     const people = () => value.nodes.map((node, i) => [node.id, (i + 1) + ' · ' + node.name]);
+    function matchesDirection(e) {
+        if (!focus) return true;
+        return (memory.direction !== 'in' && e.from === focus) || (memory.direction !== 'out' && e.to === focus);
+    }
+    function resetFilters() {
+        focus = memory.focus = memory.query = '';
+        memory.direction = 'all';
+    }
     function graph() {
         const section = open('diagram', '关系图 · ' + value.nodes.length + ' 人');
         const graph = add(section, 'div', '', 'graph');
         function show() {
-            drawGraph(graph, value, view, focus, id => {
+            const term = memory.query.toLowerCase().trim();
+            const rows = value.edges.filter(e => matchesDirection(e) && (!term ||
+                [label(value, e), e.attitude, e.notes, e.strength].join(' ').toLowerCase().includes(term)));
+            results.replaceChildren();
+            if (focus || term) {
+                add(results, 'small', '匹配 ' + rows.length + ' / ' + value.edges.length + ' 条关系，点选结果定位。', 'count');
+                const menu = select(results, '匹配关系', 'matches', [['', '选择要查看的关系'],
+                    ...rows.map(e => [e.id, label(value,e)])], '', id => {
+                    if (!id) return;
+                    active = id;draw();
+                });
+                menu.disabled = !rows.length;
+            }
+            drawGraph(graph, { nodes: value.nodes, edges: rows }, view, focus, id => {
                 if (live() && page.contains(graph)) choose(focus === id ? '' : id);
             });
         }
         function choose(id) {
-            focus = id;
+            focus = id;memory.direction = 'all';
             draw();
         }
-        show();
         add(section, 'p', '点选人物只看相关方向，拖动可调整位置。箭头从持有态度的人指向对方。', '', 'muted');
         const tools = add(section, 'div', '', '', 'row');
         const target = select(tools, '聚焦', 'focus', [['', '全部人物'], ...people()], focus, choose);
+        select(tools, '关系方向', 'filter-direction', [['all','全部方向'],['out','此人对他人'],['in','他人对此人']],
+            memory.direction, d=>{memory.direction=d;draw();}).disabled = !focus;
+        const query = add(add(section,'label','搜索姓名、维度、态度或备注','','field'),'input','','search');
+        query.type='search';query.value=memory.query;
+        query.oninput=()=>{if(live()&&page.contains(query)){memory.query=query.value;show();}};
+        const results=add(section,'div','','results','stack');
+        button(tools,'清除筛选','clear-filters',()=>{resetFilters();draw();});
+        if(focus&&!readOnly)button(tools,'从此人开始记录','new-from',async()=>{
+            const before=JSON.stringify(creating);
+            if((creating.fromId||creating.from?.trim())&&!await confirm({title:'替换已填的态度持有人？',
+                description:'保留未提交的对方、维度和态度。',accept:'替换'}))return;
+            if(!live()||!page.contains(query)||before!==JSON.stringify(creating))return;
+            creating.fromId=focus;creating.from='';expanded.add('new');draw();
+            page.querySelector?.('[data-testid="relationships-new"]')?.scrollIntoView?.({block:'center'});
+        });
+        show();
         select(tools, '布局', 'layout', [['ring', '环形'], ['grid', '网格']], view.mode, mode => {
             view.mode = mode;
             view.positions.clear();
@@ -155,17 +204,17 @@ export function mountEditor(root, options) {
             const names = await refs.pickNames({floor: options.floor, signal: options.signal, multiple: false});
             if (!names?.length || !current() || input.value !== before) return;
             const next = names[0];
-            if (names.length !== 1 || !next.trim() || next.length > 160 || /[\r\n]/u.test(next) || next === before) return;
+            if (names.length !== 1 || !next.trim() || next.length > 160 || /[\r\n]/u.test(next)) return;
             options.assertActive?.();
-            input.value = next;
-            input.oninput?.();
+            fromCard(id,next);
+            expanded.add('new');draw();
         });
         return pick;
     }
     function create() {
         const body = value.edges.length ? open('new', '添加其他关系') : add(page, 'section', '', '', 'panel stack');
         if (creating.from && options.shortcut?.id === 'relationship') revealForm = body;
-        add(body, 'p', '输入同名会新建另一人，已有的人请从列表选择。点击“添加这个方向”后再保存修改。', '', 'muted');
+        add(body, 'p', '从人物卡选人时沿用唯一同名人物。手写同名会另建，也可从列表选择已有记录。', '', 'muted');
         const pair = add(body, 'div', '', '', 'pair');
         const menus = [];
         for (const [id, title] of [['from', '态度持有人'], ['to', '对方']]) {
@@ -174,13 +223,34 @@ export function mountEditor(root, options) {
             if (!value.nodes.some(p => p.id === creating[key])) creating[key] = '';
             if (value.nodes.length) menus.push(select(box, title, id + '-id', [['', '新建人物'], ...people()], creating[key], v => {
                 creating[key] = v;
+                creating[id+'Ambiguous']=false;
                 name.parentNode.hidden = !!v;
                 if (pick) pick.hidden = !!v;
+                suggest();
             }));
-            const name = field(box, title + '的姓名', id, creating[id] ?? '', v => { creating[id] = v; });
+            const name = field(box, title + '的姓名', id, creating[id] ?? '', v => {
+                creating[id] = v;creating[id+'Ambiguous']=false;suggest();
+            });
             const pick = pickName(box, id, name);
             name.parentNode.hidden = !!creating[key];
             if (pick) pick.hidden = !!creating[key];
+            const similar=add(box,'div','','','row');
+            function suggest(){
+                similar.replaceChildren();
+                if(creating[key]||!creating[id]?.trim())return;
+                if(creating[id+'Ambiguous']){
+                    add(similar,'span','有多个同名人物，请核对编号后选择。','','muted');
+                    button(similar,'另建同名人物','distinct-'+id,()=>{
+                        creating[id+'Ambiguous']=false;suggest();
+                    });
+                }
+                for(const [i,p] of value.nodes.entries())if(p.name.trim()===creating[id].trim())
+                    button(similar,'沿用人物 '+(i+1)+' · '+p.name,'reuse-'+id+'-'+i,()=>{
+                        if(p.name.trim()!==creating[id].trim())throw Error('姓名已变更，请重新核对。');
+                        creating[key]=p.id;creating[id+'Ambiguous']=false;expanded.add('new');draw();
+                    });
+            }
+            suggest();
         }
         field(body, '关系维度（如信任、合作）', 'type', creating.type ?? '', v => { creating.type = v; });
         field(body, '态度（可选）', 'attitude', creating.attitude ?? '', v => { creating.attitude = v; }, 2);
@@ -189,6 +259,7 @@ export function mountEditor(root, options) {
             const next = structuredClone(value);
             function endpoint(key) {
                 if (creating[key + 'Id']) return creating[key + 'Id'];
+                if (creating[key+'Ambiguous']) throw Error('请先选择要沿用的同名人物，或明确另建。');
                 const node = { id: newId(), name: (creating[key] || '').trim() };
                 next.nodes.push(node);
                 return node.id;
@@ -201,7 +272,7 @@ export function mountEditor(root, options) {
             creating = {};
             expanded.delete('new');
             active = item.id;
-            focus = '';
+            resetFilters();
             replace(next);
         }, 'primary');
         return () => {
@@ -220,7 +291,7 @@ export function mountEditor(root, options) {
                 remove(area, '移除未关联的人物', 'remove-node-' + i, '已记录的提醒仍会保留。', () => {
                     value.nodes.splice(i, 1);
                     view.positions.delete(node.id);
-                    if (focus === node.id) focus = '';
+                    if (focus === node.id) resetFilters();
                 });
             }
         });
@@ -369,6 +440,7 @@ export function mountEditor(root, options) {
                 next.edges.push(reverse);
                 validate(next);
                 active = reverse.id;
+                resetFilters();
                 replace(next);
             });
         }
@@ -387,6 +459,7 @@ export function mountEditor(root, options) {
         });
     }
     function draw() {
+        memory.focus=focus;
         frame?.abort();
         frame = new AbortController();
         epoch++;
@@ -397,11 +470,11 @@ export function mountEditor(root, options) {
         history(alerts);
         const refreshGraph = value.nodes.length ? graph() : () => {};
         let refreshMenu = () => {};
-        const rows = value.edges.filter(e => !focus || e.from === focus || e.to === focus);
+        const rows = value.edges.filter(matchesDirection);
         const item = rows.find(e => e.id === active) ?? rows[0];
         if (item) {
             active = item.id;
-            selection.set(root, active);
+            memory.active = active;
             const numbering = new Map(value.edges.map((e, i) => [e.id, i + 1]));
             const title = e => numbering.get(e.id) + ' · ' + label(value, e);
             const list = select(page, '查看方向', 'select', rows.map(e => [e.id, title(e)]), active, id => {

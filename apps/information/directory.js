@@ -39,10 +39,10 @@ export function linkDirectory(options, ui) {
             }
             const item=rows[0];
             body(target,item.title+'\n'+address(key)+'\n'+item.text);
-            button(target,'open-'+link.id+'-'+(key===link.left?'left':'right'),'打开原应用 · '+key.owner,async()=>{
+            button(target,'open-'+link.id+'-'+(key===link.left?'left':'right'),'定位原资料 · '+item.title,async()=>{
                 try {
                     await ensureCurrent(result,check);
-                    await result.open(key.owner);
+                    await result.open(key.owner,key.ref);
                 } catch(error) {
                     target.replaceChildren();
                     throw error;

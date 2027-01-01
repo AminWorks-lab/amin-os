@@ -4,6 +4,21 @@ import {
     stale, basis, describeEntry, applyTarget, targetId,
 } from './model.js';
 import { tasks, generate } from './analysis.js';
+import { generation } from './generation.js';
+
+const filters=new WeakMap();
+// Separate instances share the controls API, never the selected material.
+function pickerControls(ui,bulk) {
+    const key=id=>{
+        if(!id)return id;
+        const material=id.startsWith('bulk-');
+        if(bulk)return material?id:'bulk-'+id;
+        return material?'single-'+id.slice(5):id;
+    };
+    return {...ui,el:(parent,tag,text,css,id)=>ui.el(parent,tag,text,css,key(id)),
+        input:(parent,id,...rest)=>ui.input(parent,key(id),...rest),
+        button:(parent,id,...rest)=>ui.button(parent,key(id),...rest)};
+}
 
 const dictionary = list => Object.fromEntries(list.map((e,i)=>[e.id,(i+1)+' · '+(e.name||'未命名')+'（'+kinds[e.kind]+'）']));
 
@@ -19,13 +34,28 @@ export function mountEditor(root,options) {
     let locating=!!jump, focusBox;
     let mode='update', instruction='', pending=null, privateText='', privateBasis='';
     let assessmentSource=null;
-    const books=options.sourcePicker?.(ui,()=>{pending=null;});
+    const books=options.sourcePicker?.(pickerControls(ui,false),()=>{pending=null;});
+    const material=books?.materials?.(options,()=>{pending=null;});
+    const bulkBooks=options.sourcePicker?.(pickerControls(ui,true),()=>bulk.invalidate());
+    const bulk=generation(options,ui,bulkBooks,id=>{select(id);changed();});
+    const notes=new Map();
+    let query='', category='';
+    const prior=filters.get(root);
+    if(!readOnly&&!jump&&prior?.signal===signal&&signal&&prior.key===options.draftScope?.key){
+        query=prior.query;category=prior.category;
+        if(value.entries.some(e=>e.id===prior.chosen))chosen=prior.chosen;
+    }
     const locked=(e,key)=>prefs().locked?.includes(targetId(e,key));
     function select(id) {
-        books?.reset();assessmentSource=null;
+        if(id===chosen)return;
+        if(chosen&&value.entries.some(e=>e.id===chosen))
+            notes.set(chosen,{instruction,mode,privateText,privateBasis,assessmentSource,selection});
+        bulk.reset();
+        books?.reset();material?.reset();assessmentSource=null;
         locating=false;
         chosen=id;relation='member';other='';selection=null;instruction='';pending=null;
         privateText='';privateBasis='';mode='update';
+        if(notes.has(id))({instruction,mode,privateText,privateBasis,assessmentSource,selection}=notes.get(id));
     }
     function update(redraw=true) {
         pending=null;
@@ -67,10 +97,12 @@ export function mountEditor(root,options) {
         el(group,'h3','从属与往来');
         const parents=available.filter(x=>(x.kind==='region')===(e.kind==='region'));
         input(group,'parent','上级',e.parent,v=>setEntry(e,'parent',v),{'':'无上级',...dictionary(parents)});
+        if(e.parent)button(group,'go-parent','查看上级',()=>{select(e.parent);draw();},'',true);
         const all=dictionary(value.entries);
         for(const [i,l] of e.links.entries()) {
             const line=row(group);
             el(line,'p',relations[l.type]+' · '+all[l.to]);
+            button(line,'go-'+i,'查看关联对象',()=>{select(l.to);draw();},'',true);
             button(line,'unlink-'+i,'解除',()=>{e.links.splice(i,1);update();});
         }
         for(const [i,r] of incoming(value,e.id).entries())
@@ -126,7 +158,8 @@ export function mountEditor(root,options) {
         input(box,'ranking','指标与单位',comparison,v=>{comparison=v;draw();},Object.fromEntries(choices),true);
         try {
             const [name,unit]=JSON.parse(comparison), result=rank(value,name,unit);
-            for(const r of result.rows)el(box,'p',r.place+'　'+r.name+'　'+r.value+' '+unit);
+            for(const [i,r] of result.rows.entries())
+                button(box,'rank-'+i,r.place+'　'+r.name+'　'+r.value+' '+unit,()=>{select(r.id);draw();},'',true);
             for(const r of result.excluded)note(box,r.name+' · '+r.reason);
         } catch { note(box,'请先核对数值格式。'); }
         button(box,'rerank','按最新输入刷新',draw,'',true);
@@ -172,6 +205,8 @@ export function mountEditor(root,options) {
             selection=picked;e.source=source;update();
         });
         if(!host?.generate||host.canGenerate?.()===false){note(box,'未启用模型，可手填依据与评估。');return;}
+        if(books)note(box,'以下取材仅用于当前对象的建议或评估，与批量补齐的选择分开。');
+        material?.render(box);
         books?.render(box);
         input(box,'mode','任务',mode,s=>{mode=s;pending=null;draw();},tasks);
         input(box,'instruction','补充要求',instruction,s=>{instruction=s;pending=null;},true);
@@ -182,8 +217,10 @@ export function mountEditor(root,options) {
                 guard();
                 if(prefVersion!==preferences?.read()?.version)throw Error('锁定策略发生变化，旧建议已作废。');
             };
-            const sources=books?.capture(selection)??selection;
-            const result=await generate({mode,instruction,entry:e,value,prefs:prefs(),selection:sources,host,signal,check});
+            const extras=material?.capture(selection);
+            const sources=books?.capture(extras??selection)??extras??selection;
+            const result=await generate({mode,instruction,entry:e,value,prefs:prefs(),selection:sources,
+                extras:extras?.items,host,signal,check});
             check();
             if(result.assessment) {
                 privateText=result.assessment;privateBasis=basis(value,e);pending=null;assessmentSource=sources;
@@ -208,11 +245,37 @@ export function mountEditor(root,options) {
             });
         }
     }
+    function catalog(){
+        const box=el(page,'details','','stack');
+        box.open=!!(query||category);
+        el(box,'summary','查找势力 · '+value.entries.length);
+        input(box,'filter-kind','分类',category,v=>{category=v;list();},{'':'全部类型',...kinds},true);
+        input(box,'filter-name','查找名称、局势、指标或所属组织',query,v=>{query=v;list();},null,true);
+        const results=section(box,'stack');
+        function list(){
+            results.replaceChildren();
+            const names=new Map(value.entries.map(e=>[e.id,e.name]));
+            const term=query.trim().toLowerCase();
+            let count=0;
+            for(const [i,e] of value.entries.entries()){
+                if(category&&category!==e.kind)continue;
+                const related=[names.get(e.parent),...e.links.map(l=>names.get(l.to))].filter(Boolean);
+                const text=[e.name,kinds[e.kind],e.situation,...related,...e.metrics.map(m=>m.name+' '+m.value+' '+m.unit)].join(' ');
+                if(!text.toLowerCase().includes(term))continue;
+                count++;
+                button(results,'found-'+i,(i+1)+' · '+e.name+' · '+kinds[e.kind]+(related.length?' · '+related.join('、'):''),
+                    ()=>{select(e.id);draw();},'',true);
+            }
+            if(!count)note(results,'没有匹配的对象。');
+        }
+        list();
+    }
     function renderPage() {
         const e=value.entries.find(x=>x.id===chosen);
         if(locating&&!e) el(page,'p','当前候选中找不到这条势力资料，请重新选择。','notice','missing-focus');
         note(page,'改名后关联保持。旧版本可从存档与历史查看。');
         if(value.entries.length) {
+            catalog();
             const choices=dictionary(value.entries);
             if(!e) choices['']='请选择对象';
             input(page,'select','当前对象',e?.id??'',id=>{select(id);draw();},choices,true);
@@ -223,6 +286,7 @@ export function mountEditor(root,options) {
             const item={...blank(newId()),kind,name:'新'+label+' '+(value.entries.length+1)};
             value.entries.push(item);select(item.id);changed();
         });
+        bulk.render();
         if(!e)return;
         const box=section();
         if(locating)focusBox=el(box,'span','已定位 · '+e.name,'badge','focus');
@@ -248,5 +312,10 @@ export function mountEditor(root,options) {
     }
     draw();
     focusBox?.scrollIntoView?.({block:'center'});
-    return stop;
+    return ()=>{
+        if(!readOnly&&signal&&!signal.aborted)
+            filters.set(root,{signal,key:options.draftScope?.key,chosen,query,category});
+        else filters.delete(root);
+        stop();
+    };
 }

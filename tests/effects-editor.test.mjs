@@ -122,6 +122,69 @@ test('模拟界面选书、筛选、AI 起草与采用分开，原书不动，�
     assert.equal(x.calls.length,0);
 });
 
+test('能力原文可以显式填入提醒草稿，保留换行，不自动保存、发送或开启提醒', async () => {
+    const x = mount({ host: { canGenerate: () => true, generate: () => assert.fail() } });
+    await x.click('library');
+    await x.click('new');
+    await x.click('rule-from-original');
+    assert.match(x.notifications.at(-1).msg, /先填写/);
+    x.input('name', '雾灯');
+    const original = '  起雾时\n照亮甲板  ';
+    x.input('original', original);
+    await x.click('rule-from-original');
+    assert.equal(x.get('rule').value, original);
+    assert.equal(x.confirmations.length, 0);
+    assert.equal(x.prefs().skills.length, 1);
+    await x.click('save-skill');
+    assert.equal(x.prefs().skills[1].rule, original);
+    assert.equal(x.prefs().enabled, false);
+    assert.equal(x.calls.length, 0);
+});
+
+test('替换规则须确认，取消、超长、确认期间改动均保留现有输入', async () => {
+    let confirm = () => false;
+    const x = mount({ confirm: request => confirm(request) });
+    await x.click('library');
+    await x.click('edit-0');
+    await x.click('rule-from-original');
+    assert.equal(x.get('rule').value, s.rule);
+    confirm = () => { x.input('rule', '刚刚手写'); return true; };
+    await x.click('rule-from-original');
+    assert.equal(x.get('rule').value, '刚刚手写');
+    x.input('original', '甲'.repeat(8001));
+    confirm = () => assert.fail();
+    await x.click('rule-from-original');
+    assert.match(x.notifications.at(-1).msg, /8000/);
+    assert.equal(x.get('rule').value, '刚刚手写');
+    x.input('original', '乙'.repeat(8000));
+    confirm = () => true;
+    await x.click('rule-from-original');
+    assert.equal(x.get('rule').value, '乙'.repeat(8000));
+    assert.equal(x.prefs().skills[0].rule, s.rule);
+});
+
+test('发动和调整只复制对应的能力快照，不改能力库和两层正文提醒权限', async () => {
+    const x = mount();
+    await x.click('library');
+    await x.click('launch-0');
+    await x.click('rule-from-original');
+    assert.equal(x.get('use-rule').value, s.original);
+    assert.equal(x.get('use-notify').checked, false);
+    x.input('use-user', '甲');
+    x.input('use-target', '乙');
+    await x.click('activate');
+    assert.equal(x.value.effects[0].rule, s.original);
+    assert.equal(x.prefs().skills[0].rule, s.rule);
+    const y = mount({ value: structuredClone(x.value), prefs: { ...defaults(), skills: [{ ...s, original: '后改原文' }] } });
+    await y.click('adjust-0');
+    y.input('use-rule', '');
+    await y.click('rule-from-original');
+    assert.equal(y.get('use-rule').value, s.original);
+    assert.equal(y.get('use-notify').checked, false);
+    assert.equal(y.prefs().enabled, false);
+    assert.equal(y.calls.length, 0);
+});
+
 test('模拟界面逐候选发动、转让、分割、暂停、解除、移除和双重提醒授权', async () => {
     const x = mount();
     const { click,input } = x;

@@ -193,7 +193,7 @@ export function presetEditor(ui, options, quick, preferences, signal, changed) {
         name.oninput = text.oninput = changedEditor;
         select.onchange = () => choose(select.value);
         return {
-            title, items, select: choose, id: () => selected, drawState,
+            title, items, select: choose, id: () => selected, drawState, dirty: () => drafts.size > 0,
             checked() {
                 if (!selected || selected === 'sample') return '';
                 if (!item(selected)) throw Error('请重新选择' + title + '。');
@@ -206,6 +206,14 @@ export function presetEditor(ui, options, quick, preferences, signal, changed) {
     const content = make('content', '内容风格');
     editors.push(writing, content);
     return {
+        reload() {
+            if (busy) throw Error('请等预设保存完成。');
+            if (!preferences || preferences.read().version === version) return;
+            if (editors.some(editor => editor.dirty()))
+                throw Error('预设库已变化，请先保留或放弃本窗口的预设编辑。');
+            readStore();
+            notice.textContent = '已载入本聊天最新预设库。';
+        },
         async remember(value) {
             if (!preferences) throw Error('本聊天无法保存创作设置。');
             if (busy) throw Error('预设正在保存，请稍后再试。');
@@ -227,7 +235,7 @@ export function presetEditor(ui, options, quick, preferences, signal, changed) {
         verify() {
             if (busy) throw Error('预设正在保存，请稍后再试。');
             if (preferences && ((writing.id() && writing.id() !== 'sample') || content.id()) && preferences.read().version !== version)
-                throw Error('预设已在别处修改，请重新打开写作核对。');
+                throw Error('预设已在别处修改，请在创作设置里点“载入本聊天设置”核对。');
             return { writing: writing.checked(), content: content.checked() };
         },
         busy: () => busy,

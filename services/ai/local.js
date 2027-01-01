@@ -1,6 +1,7 @@
 import { ensure, failure, uniqueId } from '../../core/guard.js';
 import { sha256HexSync } from '../progress/digest.js';
 import { blank, independent, readConfig } from './config.js';
+import { portable, validateLibrary } from './library.js';
 
 const encoder = new TextEncoder();
 const hash = (...parts) => sha256HexSync(JSON.stringify(parts));
@@ -87,9 +88,7 @@ function templateKey(account) {
     return 'amin.ai.default.1.' + hash(account);
 }
 function templateProfile(p) {
-    const config = blank();
-    config.profiles[0] = {...p,id:'host',preset:'basic'};
-    return readConfig(config).profiles[0];
+    return {...portable(p,p.name),id:'host',preset:'basic'};
 }
 export function publishTemplate(account, p) {
     write(templateKey(account),p ? templateProfile(p) : null);
@@ -110,4 +109,32 @@ export function copyTemplate(account, previous, config) {
     next.presets.push(preset);
     next.defaultId = p.id;
     return readConfig(next);
+}
+
+function libraryKey(account) {
+    ensure(typeof account === 'string' && account,'LOCAL','当前账号无法辨认，未启用本机连接库。');
+    return 'amin.ai.library.1.' + hash(account);
+}
+
+export function libraryOf(account,expected) {
+    const raw = read(libraryKey(account));
+    let value = {token:'',items:[]};
+    if (raw !== null) {
+        try { value = validateLibrary(JSON.parse(raw)); }
+        catch { throw failure('LOCAL','本机连接库无法读取，已保留原记录。'); }
+    }
+    ensure(expected === undefined || expected === value.token,'CONFLICT','本机连接库已在别处修改，请刷新后重新核对。');
+    return value;
+}
+
+export async function saveLibrary(account,before,next,check) {
+    const key = libraryKey(account);
+    const writeChecked = () => {
+        check();
+        const latest = libraryOf(account,before.token);
+        ensure(JSON.stringify(latest) === JSON.stringify(before),'CONFLICT','本机连接库已变化，请刷新后重试。');
+        write(key,next);
+    };
+    if (globalThis.navigator?.locks?.request) await navigator.locks.request(key,async () => writeChecked());
+    else writeChecked();
 }

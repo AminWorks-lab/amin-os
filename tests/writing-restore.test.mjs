@@ -171,7 +171,8 @@ ui('只转文风只提交输入框可编辑正文和文风，并复核输入，�
     assert.deepEqual(JSON.parse(requests[0].split('\n').at(-1)), {原文:'原稿', 文风要求:'句子短一些'});
     assert.equal(input.value, '原稿固定片段');
     assert.ok(by('fill-0'));
-    assert.equal(by('reference-preview').hidden, true);
+    assert.equal(by('reference-preview').hidden, false);
+    assert.match(by('reference-preview').textContent, /选中原件/);
     ctx.host.generate = async () => { input.value = '手改'; return '["新甲","新乙","新丙"]'; };
     await click('restyle');
     assert.match(by('notice').textContent, /原输入已经修改/);

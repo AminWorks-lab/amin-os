@@ -45,6 +45,22 @@ async function room() {
     return {session,life,drafts,read,swipe,text:()=>text,diceId,sceneId,ticket:()=>selection(scope).key};
 }
 
+test('桌面快捷操作 · 应用还在打开时换候选，原候选和新候选都不写入', async () => {
+    const { session, life, read, swipe, sceneId, diceId } = await room();
+    try {
+        for (const [id, action] of [[sceneId, 'advance10'], [diceId, 'd20']]) {
+            const pending = session.quick(id, action);
+            swipe(1);
+            await assert.rejects(pending, { code: 'EXPIRED' });
+            for (const candidate of [1, 0]) {
+                swipe(candidate);
+                assert.equal(read(sceneId).clock, 500);
+                assert.equal(read(diceId).rolls.length, 0);
+            }
+        }
+    } finally { life.abort(); }
+});
+
 test('会话快捷操作 · 当前楼保存，历史楼拒绝，换候选旧回执不可用',async()=>{
     const {session,life,read,swipe,diceId,sceneId,text}=await room();
     const floor=index=>({floor:{index,assertActive(){}}});

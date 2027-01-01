@@ -2,6 +2,7 @@ import { checkLive, connect, ensure, failure, own, unfinished, uniqueId, untilAb
 import { validateRecord, sameBackups } from './storage.js';
 import { checkPresets, editPresets, presetPlan } from './app-presets.js';
 import { bindCompletion } from '../host/completion.js';
+import { selection } from '../host/selection.js';
 import { registerBranchReceiver } from '../host/branch.js';
 
 // Keep a newly observed ambiguity through rapid A -> B -> A transitions,
@@ -303,6 +304,41 @@ export async function openSession({ scope, directory, contracts, storage, signal
     }
 
     const account = scope.accountKey;
+    function settingsLibrary(namespace, active, parent) {
+        if (!account || !storage.readLibrary || !storage.writeLibrary) return undefined;
+        async function run(caller, task) {
+            const control = new AbortController();
+            const detach = [connect(parent, control), connect(caller, control)];
+            const ready = () => {
+                active();
+                checkLive(control.signal);
+            };
+            try {
+                ready();
+                const result = await task(control.signal, ready);
+                ready();
+                return result;
+            } finally { for (const unbind of detach) unbind(); }
+        }
+        return Object.freeze({
+            read: caller => run(caller, signal => storage.readLibrary(account, namespace, signal)),
+            write(value, version, caller) {
+                return run(caller, async (signal, ready) => {
+                    const next = { value: structuredClone(value), version: uniqueId() };
+                    // A settings template may be the first write in a fresh
+                    // profile, before there is any app or chat record.
+                    await scope.ensureProfile?.();
+                    ready();
+                    await storage.writeLibrary(account, namespace, version, next, ready, signal);
+                    return { version: next.version };
+                });
+            },
+            confirm: ({ signal, title, description, preview, accept, dangerous }) =>
+                run(signal, scopeSignal => untilAborted(confirm({
+                    title, description, preview, accept, dangerous: !!dangerous, signal: scopeSignal,
+                }), scopeSignal)),
+        });
+    }
     async function readLibrary(caller) {
         guard();
         checkLive(caller);
@@ -629,7 +665,8 @@ export async function openSession({ scope, directory, contracts, storage, signal
     async function materials({ signal: caller = signal, excludeLast = false, preview, review = false } = {}) {
         guard();
         const base = state.token;
-        const list = participants(m => (preview ? preview === m.id : state.apps[m.id]?.prompt === true && !withdrawing.has(m.id)) &&
+        const previewIds = preview && new Set(Array.isArray(preview) ? preview : [preview]);
+        const list = participants(m => (previewIds ? previewIds.has(m.id) : state.apps[m.id]?.prompt === true && !withdrawing.has(m.id)) &&
             state.progress?.owners?.[m.id]);
         if (!list.length) return { reminders: [], replacements: [] };
         const active = () => {
@@ -677,6 +714,51 @@ export async function openSession({ scope, directory, contracts, storage, signal
     async function enablePrompt(id, caller) {
         ensure(directory.get(id).manifest.promptSource, 'DENIED', '这个应用没有正文提示。');
         return configurePrompt(id, true, caller);
+    }
+    // A checklist only suggests app ids. It cannot grant access. Review the
+    // actual data of this chat and commit all newly allowed sources together.
+    async function enablePrompts(ids, caller = signal) {
+        guard();
+        ensure(Array.isArray(ids) && ids.length && new Set(ids).size === ids.length,
+            'DENIED', '请选择要新增的正文提示来源。');
+        const requested = ids.map(id => {
+            const m = directory.get(id).manifest;
+            ensure(m.promptSource && m.stores.includes('progress') && !state.apps[id]?.prompt,
+                'DENIED', '请重新核对尚未开启的来源。');
+            return { id, name: m.name, instance: access(id) };
+        });
+        const base = state.token, ticket = selection(progressScope);
+        function ready() {
+            guard();
+            ticket.assertActive();
+            checkLive(caller);
+            ensure(state.token === base && requested.every(({ id, instance }) =>
+                !retiring.has(id) && !withdrawing.has(id) && access(id, instance) === instance),
+                'EXPIRED', '本聊天的来源或授权已变化，请重新核对。');
+        }
+        ready();
+        const data = await materials({ signal: caller, preview: requested.map(r => r.id) });
+        ready();
+        const rows = [...data.reminders, ...data.replacements];
+        const groups = requested.map(source => {
+            const lines = rows.filter(row => JSON.parse(row.id)[0] === source.id)
+                .map(row => row.title + '\n' + row.text);
+            return '【' + source.name + '】\n' + (lines.join('\n\n') || '目前没有符合条件的资料。');
+        });
+        const allowed = await untilAborted(confirm({
+            title: '在本聊天开启 ' + requested.length + ' 个正文提示来源？',
+            description: '仅在“' + scope.label + '”中开启 ' + requested.map(r => r.name).join('、') +
+                '。之后正式生成正文时，符合各应用条件的已存内容、后续新增和读档恢复的内容会发给酒馆模型。' +
+                '其他开关保持原样。可逐项关闭，不会授权自动分析。',
+            preview: groups.join('\n\n'), accept: '允许本聊天', signal: caller,
+        }), caller);
+        if (allowed !== true) return false;
+        ready();
+        await data.assertActive?.();
+        await serialize(next => {
+            for (const { id } of requested) next.apps[id].prompt = true;
+        }, () => { ready(); data.check?.(); });
+        return true;
     }
     async function openBatch(m, runtime, options, trusted) {
         const caller = options.signal ?? runtime.control.signal;
@@ -871,7 +953,7 @@ export async function openSession({ scope, directory, contracts, storage, signal
             report({ text: '连接或参与分析的应用设置已修改。请在剧情联动中重新确认自动分析范围。' });
         };
     }
-    function sdk(id, runtime, namePicker) {
+    function sdk(id, runtime, namePicker, locationPicker) {
         const { manifest: m } = directory.get(id);
         const { active, control } = runtime;
         const read = () => {
@@ -928,6 +1010,44 @@ export async function openSession({ scope, directory, contracts, storage, signal
                 state.apps[other.id]?.enabled && state.progress?.owners?.[other.id] &&
                 directory.compatible(state, other.id) && !retiring.has(other.id)).map(other => other.id);
         }
+        const mapSources = locationPicker
+            ? directory.list().filter(other => other.locationSource === true && other.id !== id && other.stores.includes('progress'))
+            : [];
+        const mapSource = mapSources.length === 1 && mapSources[0].id;
+        function canPickLocation() {
+            active();
+            return !!(mapSource && !retiring.has(id) && !retiring.has(mapSource) && state.apps[mapSource]?.enabled &&
+                state.progress?.owners?.[mapSource] && directory.compatible(state, mapSource));
+        }
+        async function pickLocation({ signal: caller } = {}) {
+            ensure(canPickLocation(), 'UNAVAILABLE', '请先启用地图并保存地点。');
+            const base = state, life = new AbortController();
+            const detach = [connect(control.signal, life), connect(caller, life)];
+            const check = () => {
+                active();
+                checkLive(caller);
+                checkLive(life.signal);
+                ensure(state === base && canPickLocation(), 'EXPIRED', '地图或聊天已变化，请重新选择。');
+            };
+            const matches = record => record.token === base.token && [id, mapSource].every(owner =>
+                record.apps[owner]?.enabled && record.apps[owner].instance === base.apps[owner].instance &&
+                record.preferences?.[owner]?.version === base.preferences?.[owner]?.version);
+            const stale = () => { if (state !== base) life.abort(); };
+            listeners.add(stale);
+            try {
+                check();
+                const result = await locationPicker.selectLocation({
+                    receiver: m.name, source: mapSource, scope: progressScope, signal: life.signal, confirm,
+                    inspect: async ticket => (await getProgress()).inspect([mapSource], check, { ticket, matches }),
+                    dirty: ticket => !!drafts.get(mapSource)?.memory.draft?.entries?.[ticket.key],
+                });
+                check();
+                return result;
+            } finally {
+                listeners.delete(stale);
+                for (const unbind of detach) unbind();
+            }
+        }
         const nameSources = namePicker
             ? directory.list().filter(other => other.nameSource === true && other.id !== id && other.stores.includes('progress'))
             : [];
@@ -968,6 +1088,10 @@ export async function openSession({ scope, directory, contracts, storage, signal
             signal: control.signal, assertActive: active, scratch: drafts.get(id).memory,
             store: Object.freeze({ read, write }),
             analysis: m.permissions.includes('analysis') ? analysis(id, runtime) : undefined,
+            rangePresets: m.permissions.includes('rangePresets') ? settingsLibrary(id, () => {
+                active();
+                ensure(!retiring.has(id), 'EXPIRED', '应用正在停用。');
+            }, control.signal) : undefined,
             preferences: preferences || undefined,
             prompt: m.stores.includes('progress') ? Object.freeze({
                 enabled() { active(); return state.apps[id]?.prompt === true; },
@@ -987,7 +1111,7 @@ export async function openSession({ scope, directory, contracts, storage, signal
                 return () => {
                     active();
                     access(target.id, installed);
-                    return openApp(target.id);
+                    return openApp(target.id, { keepSource: true });
                 };
             },
             notify: text => { active(); report({ text }); },
@@ -995,6 +1119,7 @@ export async function openSession({ scope, directory, contracts, storage, signal
             references: m.permissions.includes('references') ? Object.freeze({
                 available: () => sources().length > 0,
                 ...(namePicker ? { canPickNames, pickNames } : {}),
+                ...(locationPicker ? { canPickLocation, pickLocation } : {}),
                 ...(m.permissions.includes('people') ? {
                     async people({ personId, select = false, floor, signal: caller = control.signal } = {}) {
                         const base = state.token, owners = sources();
@@ -1062,10 +1187,13 @@ export async function openSession({ scope, directory, contracts, storage, signal
                         return rows?.length === 1 ? { owner, ref, title: rows[0].title, text: rows[0].text, missing: false }
                             : { owner, ref, title: '', text: '', missing: true };
                     });
-                    return { items, verify: frame.verify, assertActive: frame.check, async open(owner) {
-                        ensure(openApp && items.some(row => row.owner === owner && !row.missing), 'DENIED', '来源不可用。');
+                    // Keep the allowlist separate from the rows returned to the app.
+                    const allowed = items.filter(row => !row.missing).map(({ owner, ref }) => ({ owner, ref }));
+                    return { items, verify: frame.verify, assertActive: frame.check, async open(owner, ref) {
+                        ensure(openApp && allowed.some(row => row.owner === owner &&
+                            (ref === undefined || row.ref === ref)), 'DENIED', '来源不可用。');
                         await frame.verify();
-                        return openApp(owner, { floor });
+                        return openApp(owner, { floor, ...(ref === undefined ? {} : { focusId: ref }) });
                     } };
                 } } : {}),
                 async pick({ floor, signal: caller = control.signal } = {}) {
@@ -1199,8 +1327,10 @@ export async function openSession({ scope, directory, contracts, storage, signal
                 runtime.services = services;
                 const namePicker = pkg.manifest.namePicker === true && pkg.manifest.permissions.includes('references')
                     ? await import('../services/progress/names.js') : null;
+                const locationPicker = pkg.manifest.locationPicker === true && pkg.manifest.permissions.includes('references')
+                    ? await import('../services/progress/locations.js') : null;
                 active();
-                const context = sdk(id, runtime, namePicker);
+                const context = sdk(id, runtime, namePicker, locationPicker);
                 runtime.context = context;
                 runtime.quick = module.quick;
                 const app = pkg.manifest.stores.includes('progress')
@@ -1339,6 +1469,7 @@ export async function openSession({ scope, directory, contracts, storage, signal
         (await getProgress()).restore(file, () => { guard(); check(); }, signal) });
     return {
         snapshot, manage, installSelected, presets, setFloorVisible, link, configureLink, revoke,
+        promptPresets: settingsLibrary('prompts', guard, signal),
         backups() { guard(); return structuredClone(state.progressBackups ?? []); },
         async protect(action, options) {
             const result = await (await getProgress()).protect(action, options);
@@ -1361,21 +1492,29 @@ export async function openSession({ scope, directory, contracts, storage, signal
         },
         async quick(id, action, { floor, signal: caller = signal } = {}) {
             checkLive(caller);
+            guard();
+            // A click belongs to the displayed candidate, before lazy loading
+            // the app or progress service gives the host a chance to swipe.
+            const ticket = selection(progressScope, floor);
             const { runtime } = await load(id);
             const active = () => {
                 runtime.active();
                 checkLive(caller);
-                floor?.assertActive();
+                ticket.assertActive();
                 ensure(!retiring.has(id), 'EXPIRED', '应用正在停止。');
             };
             active();
             ensure(typeof runtime.quick === 'function' && directory.get(id).manifest.stores.includes('progress'),
                 'UNAVAILABLE', '应用没有此快捷操作。');
-            const view = await (await getProgress()).open(id, runtime.context, { floor, viewSignal: caller });
+            const service = await getProgress();
+            active();
+            const view = await service.open(id, runtime.context, { floor, viewSignal: caller, beforeWrite: active });
             active();
             const saved = view.read();
             ensure(!saved.readOnly && !saved.draft, 'DIRTY', '请先到当前进度保存或放弃草稿。');
-            return runtime.quick(action, { view, host: runtime.services?.host, newId: uniqueId, assertActive: active });
+            const receipt = await runtime.quick(action, { view, host: runtime.services?.host, newId: uniqueId, assertActive: active });
+            active();
+            return { ...receipt, check() { active(); view.check(); } };
         },
         appearance() { guard(); return structuredClone(state.appearance ?? {}); },
         setAppearance(value) {
@@ -1383,7 +1522,7 @@ export async function openSession({ scope, directory, contracts, storage, signal
             const copy = structuredClone(value);
             return serialize(next => { next.appearance = copy; });
         },
-        search, tileData, materials, enablePrompt, afterReply, turnSummaries, worldScan,
+        search, tileData, materials, enablePrompt, enablePrompts, afterReply, turnSummaries, worldScan,
         canExport() {
             guard();
             return !!state.progress || directory.list().some(m => m.shareBackup &&

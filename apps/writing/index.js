@@ -4,19 +4,22 @@ import { createSettings } from './settings.js';
 import { sampleDirections } from './directions.js';
 import { combinedReference, originalPicker } from './originals.js';
 import { floorSlot, recoveryPanel } from './floor-drafts.js';
+import { candidateCard } from './choice-card.js';
+import { creative, sameCreative, differences, saveQueue } from './save-coordination.js';
 
 const speech = 'speech.speak@1';
 
 export function activate(ctx) {
     const views = new Set();
     const editing = new Set();
+    const enqueue = saveQueue();
     return {
         mount(root, { floor, inline, viewSignal } = {}) {
             const open = identity => {
                 viewSignal?.throwIfAborted();
-                return mount(root, ctx, floor, views, inline === true, editing, identity);
+                return mount(root, ctx, floor, views, inline === true || !!floor?.draftIdentity, editing, identity, enqueue);
             };
-            return inline === true && floor?.draftIdentity ?
+            return floor?.draftIdentity ?
                 Promise.resolve(floor.draftIdentity()).then(open) : open();
         },
         clearCandidates() { for (const reset of views) reset(); },
@@ -30,11 +33,11 @@ export function activate(ctx) {
     };
 }
 
-function mount(root, ctx, floor, views, inline, editing, identity) {
+function mount(root, ctx, floor, views, inline, editing, identity, enqueue) {
     function assertCurrent() {
         ctx.assertActive();
-        if (identity) identity.assertActive();
-        else floor?.assertActive();
+        floor?.assertActive();
+        identity?.assertActive();
     }
     assertCurrent();
     let saved = ctx.store.read();
@@ -48,7 +51,12 @@ function mount(root, ctx, floor, views, inline, editing, identity) {
     let baseline = readSaved(saved);
     const { drafts, key, temporary } = inline ? floorSlot(ctx.scratch,floor,identity,editing) : {};
     const pending = inline ? drafts.get(key) : ctx.scratch.draft;
-    const initial = pending ? readDraft(pending) : baseline;
+    let initial = pending ? readDraft(pending) : baseline;
+    let creativeBase = pending?.creativeBase ?? creative(baseline);
+    if (sameCreative(initial, creativeBase) || sameCreative(initial, baseline)) {
+        creativeBase = creative(baseline);
+        initial = { ...initial, ...creativeBase };
+    }
     let changedElsewhere = pending && pending.version !== saved.version && !sameDraft(initial, baseline);
     const windowTask = new AbortController();
     const { signal } = windowTask;
@@ -114,7 +122,9 @@ function mount(root, ctx, floor, views, inline, editing, identity) {
     }, 'quiet');
     const notice = add(page, 'div', 'notice', '', 'notice');
     notice.setAttribute('role', 'status');
-    const retryButton = button(page, '复核并重选上次资料', 'retry-reference', retrySelection, 'quiet');
+    const reuse = add(page, 'div', 'row');
+    const repeatButton = button(reuse, '核对上次资料再换一批', 'repeat-reference', () => retrySelection(true));
+    const retryButton = button(reuse, '复核并重选上次资料', 'retry-reference', () => retrySelection(false), 'quiet');
     const details = add(page, 'span', 'muted', '', 'reference-note');
     const candidates = add(page, 'div', 'stack', '', 'candidates');
     const ai = add(page, 'div', 'panel stack');
@@ -122,6 +132,31 @@ function mount(root, ctx, floor, views, inline, editing, identity) {
     const actions = add(page, 'div', 'row');
     const saveButton = button(actions, '保存草稿', 'save', save, 'primary');
     const restoreButton = button(actions, '重读已保存版本', 'restore', restore, 'quiet');
+    button(actions, '核对保存稿', 'check-saved', checkSaved, 'quiet');
+    function checkSaved() {
+        const latest = ctx.store.read();
+        if (!latest.version) throw Error('本聊天还没有保存稿。');
+        const value = readSaved(latest);
+        savedReview.replaceChildren();
+        add(savedReview, 'strong', '', '本聊天保存稿 · 版本 ' + latest.version);
+        const text = add(savedReview, 'div', '', value.text || '正文为空');
+        text.style.cssText = 'white-space:pre-wrap;overflow-wrap:anywhere;max-height:14rem;overflow:auto';
+        if (value.text) button(savedReview, '只载入正文', 'load-saved-text', () => {
+            if (ctx.store.read().version !== latest.version) throw Error('保存稿已经变化，请重新核对。');
+            replaceDraft(value.text);
+        });
+        if (latest.version !== saved.version) button(savedReview, '用当前草稿覆盖此版本', 'overwrite-saved', () => {
+            if (ctx.store.read().version !== latest.version) throw Error('保存稿已经变化，请重新核对。');
+            if (doc.defaultView.confirm('确认用手头的正文和创作设置覆盖刚核对的版本？')) return save(latest.version);
+        }, 'quiet');
+        button(savedReview, '收起', 'hide-saved', () => { savedReview.hidden = true; }, 'quiet');
+        savedReview.hidden = false;
+        restoreButton.disabled = saving;
+    }
+    const savedReview = add(page, 'div', 'panel stack', '', 'saved-preview');
+    savedReview.hidden = true;
+    const conflict = add(page, 'div', 'panel stack', '', 'settings-conflict');
+    conflict.hidden = true;
     const state = add(actions, 'span', 'muted', '', 'state');
     const hostActions = add(page, 'div', 'row');
     button(hostActions, '从输入框导入', 'import', () => {
@@ -132,6 +167,8 @@ function mount(root, ctx, floor, views, inline, editing, identity) {
     });
     button(hostActions, '填回输入框', 'fill', () => fill(draft.value));
     const expand = button(hostActions, '根据草稿扩写', 'expand', () => generate('draft'));
+    const restyleDraft = button(hostActions, '只转草稿文风', 'restyle-draft', () => generate('style-draft'));
+    restyleDraft.title = '只转换上方草稿的文风，不附加聊天输入、摘录或资料。';
     const undoButton = button(aiActions, '撤销填入', 'undo', () => {
         const restored = ctx.host.setInput(undo.original, undo.token);
         if (batch?.input?.value === undo.value) batch.input = restored;
@@ -154,7 +191,7 @@ function mount(root, ctx, floor, views, inline, editing, identity) {
         finally { linking = false; updateSpeech(); }
     }, 'quiet');
     const hint = add(speechRow, 'span', 'muted');
-    if (!floor) recoveryPanel(page,{add,button,replaceDraft},ctx,editing);
+    recoveryPanel(page,{add,button,replaceDraft},ctx,editing,key);
 
     const references = add(ai, 'div', 'row');
     const pick = button(references, '选择本次参考', 'reference', async () => {
@@ -188,7 +225,7 @@ function mount(root, ctx, floor, views, inline, editing, identity) {
     const review = add(ai, 'details', '', '', 'reference-preview');
     add(review, 'summary', '', '查看所选资料');
     const reviewList = add(review, 'div', 'stack');
-    const options = createSettings({ add, field, button }, ai, ctx, floor, initial, changed, signal, shortcuts, saveSettings);
+    const options = createSettings({ add, field, button, loadSettings }, ai, ctx, floor, initial, changed, signal, shortcuts, saveSettings);
     const aiSettings = button(aiActions, 'AI 设置', 'ai-settings', () => {
         const open = ctx.openAISettings;
         if (!open) throw Error('请先在本聊天启用 AI 设置。');
@@ -196,18 +233,32 @@ function mount(root, ctx, floor, views, inline, editing, identity) {
     }, 'quiet');
     if (!available) add(ai, 'span', 'muted', '当前宿主未提供生成服务。');
 
-    async function retrySelection() {
+    function showRetry() {
+        reuse.hidden = retryButton.hidden = !retry || !!generation;
+        repeatButton.hidden = reuse.hidden || !retry?.completed;
+    }
+    async function retrySelection(repeat) {
         const last = retry;
-        if (!last || generation) return;
+        if (!last || generation || (repeat && !last.completed)) return;
         const epoch = ++sourceEpoch;
-        retryButton.disabled = true;
+        retryButton.disabled = repeatButton.disabled = true;
         try {
             await last.selected.verify();
             if (signal.aborted || epoch !== sourceEpoch || last !== retry) return;
             assertCurrent();
             const preview = last.selected.items.map(item => item.title + '\n' + item.text).join('\n\n');
-            if (!doc.defaultView.confirm('重新选中以下资料，仅供下一次生成？\n\n' + preview)) return;
+            const task = {input:'扩写当前聊天输入框', draft:'扩写当前应用草稿', reply:'按当前创作设置生成候选'}[last.mode];
+            const title = repeat ? '重新使用以下资料，' + task + '？' : '重新选中以下资料，仅供下一次生成？';
+            const ok = ctx.confirm ? await ctx.confirm({ title, preview, signal,
+                description: '仅本次有效。提交给模型前仍需核对请求。', accept: repeat ? '继续换一批' : '重新选中' }) :
+                doc.defaultView.confirm(title + '\n\n' + preview);
+            if (!ok || signal.aborted || epoch !== sourceEpoch || last !== retry) return;
+            assertCurrent();
             last.selected.assertActive();
+            if (repeat) return generate(last.mode, last);
+            await last.selected.verify();
+            if (signal.aborted || epoch !== sourceEpoch || last !== retry) return;
+            assertCurrent();
             retry = undefined;
             invalidate();
             reference = last.reference;
@@ -215,12 +266,12 @@ function mount(root, ctx, floor, views, inline, editing, identity) {
             showReferences();
             review.open = true;
             report('已重新选中资料，请核对后再生成。');
-        } finally { retryButton.disabled = false; }
+        } finally { retryButton.disabled = repeatButton.disabled = false; }
     }
     function showReferences() {
         if (signal.aborted) return;
         aiSettings.hidden = !ctx.openAISettings;
-        retryButton.hidden = !retry || !!generation;
+        showRetry();
         pick.hidden = !available || !ctx.references?.available();
         if (pick.hidden) reference = undefined;
         if (reference) {
@@ -235,9 +286,22 @@ function mount(root, ctx, floor, views, inline, editing, identity) {
         details.textContent = items.length ? '已选 ' + items.length + ' 项 · 仅下次生成' : '';
         reviewList.replaceChildren();
         review.hidden = !items.length;
-        for (const { title, text } of items) {
+        const selected = reference;
+        for (const [i, { title, text }] of items.entries()) {
             const item = add(reviewList, 'div', 'panel');
             add(item, 'strong', '', title);
+            if (i < (selected?.items.length ?? 0)) {
+                button(item, '移除这项', 'reference-remove-' + i, () => {
+                    if (selected !== reference || !reviewList.contains(item)) return;
+                    sourceEpoch++;
+                    const remaining = selected.items.filter((_, index) => index !== i);
+                    // Keep the original picker ticket and its full permission checks.
+                    reference = remaining.length ? { ...selected, items: remaining } : undefined;
+                    retry = undefined;
+                    invalidate();
+                    showReferences();
+                }, 'quiet');
+            }
             const body = add(item, 'div', '', text);
             body.style.whiteSpace = 'pre-wrap';
             body.style.overflowWrap = 'anywhere';
@@ -251,7 +315,7 @@ function mount(root, ctx, floor, views, inline, editing, identity) {
         suggest.textContent = batch && !batch.styleOnly ? '换一批' : author ? '生成作者构想' : '生成回复候选';
         expand.textContent = author ? '展开草稿构想' : '根据草稿扩写';
         const edit = dirty || saving ? {
-            ...value, version: changedElsewhere ? pending.version : saved.version,
+            ...value, creativeBase, version: changedElsewhere ? pending.version : saved.version,
         } : null;
         if (inline) {
             if (edit) drafts.set(key, edit);
@@ -294,29 +358,120 @@ function mount(root, ctx, floor, views, inline, editing, identity) {
             updateSpeech();
         }
     }
-    async function saveSettings() {
-        if (saving || ctx.store.read().version !== saved.version || changedElsewhere)
-            throw Error('草稿版本有变化或正在保存，请先核对。');
-        options.presets.verify();
-        const value = options.read();
-        await options.presets.remember({ ...value, draftVersion: saved.version });
-        if (signal.aborted) return;
-        baseline = { ...value, text: baseline.text };
-        refresh();
-        report('已记住本聊天创作设置。草稿正文保持不变。');
+    function acknowledgeSettings(next) {
+        creativeBase = creative(next);
+        baseline = { ...baseline, ...creativeBase };
+        conflict.hidden = true;
     }
-    async function save() {
+    function resolveSettings(local, latest) {
+        if (sameCreative(local, latest) || sameCreative(latest, creativeBase)) return local;
+        if (sameCreative(local, creativeBase)) {
+            options.presets.reload();
+            return creative(latest);
+        }
+        conflict.replaceChildren();
+        add(conflict, 'strong', '', '两个窗口都改了创作设置，尚未保存');
+        const changes = add(conflict, 'div', '', differences(local, latest));
+        changes.style.cssText = 'white-space:pre-wrap;overflow-wrap:anywhere;max-height:14rem;overflow:auto';
+        add(conflict, 'small', 'muted', '选定后仍需再次保存。正文不会被替换。');
+        const resolve = useLocal => {
+            if (saving || options.presets.busy()) throw Error('请等保存完成。');
+            const current = readSaved(ctx.store.read());
+            if (!sameCreative(current, latest) || !sameCreative(options.read(), local)) {
+                conflict.hidden = true;
+                throw Error('创作设置再次变化，请重新保存并核对。');
+            }
+            options.presets.reload();
+            if (!useLocal) options.load(current);
+            acknowledgeSettings(current);
+            changed();
+            report('已选用' + (useLocal ? '本窗口' : '已保存') + '设置。需要保留的修改请再次保存。');
+        };
+        const controls = add(conflict, 'div', 'row');
+        button(controls, '保留本窗口设置', 'keep-local-settings', () => resolve(true));
+        button(controls, '采用已保存设置', 'use-saved-settings', () => resolve(false));
+        conflict.hidden = false;
+        conflict.scrollIntoView?.({block:'nearest'});
+        throw Error('本聊天创作设置已在其他窗口修改，请先核对。两边的修改均已保留。');
+    }
+    function loadSettings() {
+        if (saving) throw Error('请等草稿保存完成。');
+        const latest = ctx.store.read();
+        const next = readSaved(latest);
+        if (!doc.defaultView.confirm('载入本聊天最新创作设置和预设库？当前创作选项会被替换，正文不变。')) return;
+        options.presets.reload();
+        options.load(next);
+        acknowledgeSettings(next);
+        changed();
+        report('已载入本聊天创作设置。正文保持不变。');
+    }
+    async function saveSettings() {
+        if (saving) throw Error('请等保存完成。');
+        const local = options.read();
+        return enqueue(async () => {
+            signal.throwIfAborted();
+            assertCurrent();
+            if (!sameCreative(local, options.read())) throw Error('创作设置已变化，请重新保存。');
+            const record = ctx.store.read();
+            const value = resolveSettings(local, readSaved(record));
+            if (sameCreative(value, local)) {
+                options.presets.verify();
+                await options.presets.remember({ ...value, draftVersion: record.version });
+            } else {
+                options.load(value);
+                invalidate();
+            }
+            if (signal.aborted) return;
+            acknowledgeSettings(value);
+            refresh();
+            report(sameCreative(value, local) ? '已记住本聊天创作设置。草稿正文保持不变。' :
+                '本窗口没有修改设置，已保留其他窗口记住的设置。');
+        });
+    }
+    async function save(checkedVersion) {
+        if (saving) return;
         if (options.presets.busy()) throw Error('请等预设保存完成。');
-        if (changedElsewhere && !doc.defaultView.confirm('保存版本已更新。仍要用当前草稿和设置覆盖它？')) return;
-        const value = { text: draft.value, ...options.read() };
+        if (checkedVersion === undefined && ctx.store.read().version !== saved.version) {
+            checkSaved();
+            throw Error('其他窗口已保存新稿，请先核对下方正文。当前编辑仍在。');
+        }
+        if (checkedVersion === undefined && changedElsewhere &&
+            !doc.defaultView.confirm('保存版本已更新。仍要用当前草稿和设置覆盖它？')) return;
+        const local = options.read();
+        const text = draft.value;
         saving = true;
         refresh();
         try {
-            const { version } = await ctx.store.write(value, saved.version);
-            if (signal.aborted) return;
-            saved = { value, version };
-            baseline = value;
-            changedElsewhere = false;
+            await enqueue(async () => {
+                signal.throwIfAborted();
+                assertCurrent();
+                const record = ctx.store.read();
+                if (record.version !== (checkedVersion ?? saved.version)) {
+                    checkSaved();
+                    throw Error('保存稿已经变化，请重新核对。');
+                }
+                const resolved = resolveSettings(local, readSaved(record));
+                const value = { text, ...resolved };
+                const { version } = await ctx.store.write(value, record.version);
+                if (signal.aborted) return;
+                saved = { value, version };
+                savedReview.hidden = true;
+                baseline = value;
+                changedElsewhere = false;
+                if (!sameCreative(local, resolved)) {
+                    const current = options.read();
+                    if (!sameCreative(local, current) && !sameCreative(current, resolved)) {
+                        // The user edited the old form during the write. It has not
+                        // seen the merged settings yet, so keep its earlier base.
+                        report('正文已保存。写入期间两个窗口都改了设置，请再次保存并核对。');
+                        return;
+                    }
+                    options.load(resolved);
+                    invalidate();
+                    report('已保存正文，并沿用其他窗口最新的创作设置。');
+                }
+                acknowledgeSettings(resolved);
+            });
         } finally {
             saving = false;
             if (!signal.aborted) refresh();
@@ -327,20 +482,24 @@ function mount(root, ctx, floor, views, inline, editing, identity) {
         const latest = ctx.store.read();
         const value = readSaved(latest);
         if (!doc.defaultView.confirm('放弃未保存的草稿和设置修改，重新读取保存版本？')) return;
+        options.presets.reload();
         saved = latest;
+        savedReview.hidden = true;
         baseline = value;
+        acknowledgeSettings(value);
         changedElsewhere = false;
         draft.value = value.text;
         options.load(value);
         previousDraft = undefined;
         changed();
     }
-    function replaceDraft(text) {
+    function replaceDraft(text, preserveBatch = false) {
         if (draft.value === text) return;
         if (draft.value && !doc.defaultView.confirm('用这段文字替换当前草稿？')) return;
         previousDraft = draft.value;
         draft.value = text;
-        changed();
+        if (preserveBatch) refresh();
+        else changed();
         draft.focus();
     }
     function fill(text, source) {
@@ -361,9 +520,9 @@ function mount(root, ctx, floor, views, inline, editing, identity) {
     }
     function finishWaiting() {
         generation = null;
-        retryButton.hidden = !retry;
+        showRetry();
         stop.hidden = true;
-        suggest.disabled = expand.disabled = expandInput.disabled = restyle.disabled = !available;
+        suggest.disabled = expand.disabled = expandInput.disabled = restyle.disabled = restyleDraft.disabled = !available;
         candidates.inert = false;
     }
     function invalidate() {
@@ -374,13 +533,14 @@ function mount(root, ctx, floor, views, inline, editing, identity) {
     }
     function changed() {
         if (signal.aborted) return;
+        sourceEpoch++;
         invalidate();
         report();
         refresh();
     }
-    async function generate(mode) {
-        const styleOnly = mode === 'style';
-        const fromInput = styleOnly || mode === 'input';
+    async function generate(mode, reuseSelection) {
+        const styleOnly = mode === 'style' || mode === 'style-draft';
+        const fromInput = mode === 'style' || mode === 'input';
         const withDraft = mode !== 'reply';
         const { settings, style } = options.read();
         if (styleOnly && settings.writingId === 'sample')
@@ -392,8 +552,9 @@ function mount(root, ctx, floor, views, inline, editing, identity) {
         catch (error) { if (fromInput) throw error; }
         const source = { input, expanded: withDraft, styleOnly };
         const recent = styleOnly ? [] : sources(ctx.host, floor, settings);
-        const originalsRows = styleOnly ? [] : originals?.rows() || [];
-        const selected = styleOnly ? undefined : combinedReference(reference, originalsRows, ctx.host, () => {
+        const appRows = reuseSelection ? reuseSelection.reference : reference;
+        const originalsRows = styleOnly ? [] : reuseSelection?.rows ?? originals?.rows() ?? [];
+        const selected = styleOnly ? undefined : combinedReference(appRows, originalsRows, ctx.host, () => {
             signal.throwIfAborted();
             assertCurrent();
         });
@@ -409,21 +570,25 @@ function mount(root, ctx, floor, views, inline, editing, identity) {
                 throw new Error('参考消息已变化，请重新生成。');
             }
         }
-        const prompt = styleOnly ? stylePrompt(input.body ?? input.value, style, presets.writing, settings.count) : buildPrompt({
-            draft: fromInput ? input.body ?? input.value : withDraft ? draft.value : undefined,
+        const originalText = fromInput ? input.body ?? input.value : withDraft ? draft.value : undefined;
+        if (mode === 'style-draft' && !originalText.trim()) throw Error('请先在写作草稿中填写要转换的正文。');
+        const prompt = styleOnly ? stylePrompt(originalText, style, presets.writing, settings.count) : buildPrompt({
+            draft: originalText,
             recent, style, settings, references: selected?.items, directions, presets,
         });
         sourceEpoch++;
-        retry = selected ? { selected, reference, rows: originalsRows } : undefined;
-        reference = undefined;
-        originals?.clear();
-        showReferences();
+        if (!styleOnly) {
+            retry = selected ? { selected, reference: appRows, rows: originalsRows, mode } : undefined;
+            reference = undefined;
+            originals?.clear();
+            showReferences();
+        }
         checkSources();
         cancelWaiting();
         const task = new AbortController();
         generation = task;
-        retryButton.hidden = true;
-        suggest.disabled = expand.disabled = expandInput.disabled = restyle.disabled = true;
+        showRetry();
+        suggest.disabled = expand.disabled = expandInput.disabled = restyle.disabled = restyleDraft.disabled = true;
         candidates.inert = true;
         stop.hidden = false;
         report('正在等待候选…');
@@ -433,9 +598,10 @@ function mount(root, ctx, floor, views, inline, editing, identity) {
                 checkSources();
                 if (fromInput && ctx.host.input().value !== input.value)
                     throw Error(styleOnly ? '原输入已经修改，请重新转换文风。' : '原输入已经修改，请重新扩写。');
+                if (mode === 'style-draft' && draft.value !== originalText) throw Error('草稿已经修改，请重新转换文风。');
             }
             const verify = originalsRows.length ? () => selected.verify(verifyRequest) : selected?.verify;
-            if (originalsRows.length) await verify();
+            if (selected) await verify();
             verifyRequest();
             const result = await ctx.host.generate(prompt, { signal: task.signal, assertActive: verifyRequest,
                 verify, inputOnly: styleOnly });
@@ -444,13 +610,18 @@ function mount(root, ctx, floor, views, inline, editing, identity) {
             const texts = parseChoices(result, settings.count);
             candidates.replaceChildren();
             batch = source;
-            retry = undefined;
+            if (!styleOnly && retry) retry.completed = true;
             suggest.textContent = styleOnly ? (settings.mode === 'author' ? '生成作者构想' : '生成回复候选') : '换一批';
             report(texts.length < settings.count ? '已保留 ' + texts.length + ' 条有效候选。' : '');
+            if (styleOnly) {
+                const original = add(candidates, 'details', '', '', 'restyle-original');
+                add(original, 'summary', '', '对照本次原文');
+                const text = add(original, 'div', '', originalText);
+                text.style.cssText = 'white-space:pre-wrap;overflow-wrap:anywhere';
+            }
             for (const [index, choice] of texts.entries()) {
-                const { text } = choice;
                 const card = add(candidates, 'div', 'stack');
-                async function use(action) {
+                async function authorize(action) {
                     if (generation) return;
                     try {
                         if (selected) await selected.verify();
@@ -463,44 +634,10 @@ function mount(root, ctx, floor, views, inline, editing, identity) {
                     }
                     return action();
                 }
-                const target = button(card, '', 'fill-' + index, () => {
-                    const selection = target.getRootNode().getSelection?.() ?? doc.getSelection?.();
-                    if (dragged || (selection && !selection.isCollapsed && selection.rangeCount &&
-                        selection.getRangeAt(0).intersectsNode(target))) return;
-                    return use(() => fill(text, source));
+                candidateCard(card, choice, index, {add, button, field, report}, {
+                    authorize, styleOnly, title: directions[choice.index], speak: speakOnce,
+                    fill: text => fill(text, source), choose: text => replaceDraft(text, mode !== 'draft'),
                 });
-                let dragged = false, start;
-                target.onkeydown = () => { dragged = false; };
-                target.onpointerdown = event => { dragged = false; start = [event.clientX, event.clientY]; };
-                target.onpointermove = event => {
-                    if (start && event.buttons === 1 &&
-                        Math.hypot(event.clientX - start[0], event.clientY - start[1]) > 4) dragged = true;
-                };
-                Object.assign(target.style, { flexDirection: 'column', alignItems: 'stretch', textAlign: 'start',
-                    userSelect: 'text', webkitUserSelect: 'text', width: '100%' });
-                add(target, 'strong', '', directions[choice.index] || (styleOnly ? '文风 ' : '候选 ') + (index + 1));
-                const copy = add(target, 'span', '', text);
-                copy.style.whiteSpace = 'pre-wrap';
-                copy.style.overflowWrap = 'anywhere';
-                add(target, 'span', 'muted', '点击填入输入框');
-                const row = add(card, 'div', 'row');
-                button(row, '复制', 'copy-' + index, () => use(async () => {
-                    try {
-                        await doc.defaultView.navigator.clipboard.writeText(text);
-                        if (candidates.contains(card)) report('已复制本条候选。');
-                    } catch {
-                        if (signal.aborted || !candidates.contains(card)) return;
-                        manual.parentElement.hidden = false;
-                        manual.focus();
-                        manual.select();
-                        report('剪贴板不可用，已选中本条正文，请手动复制。');
-                    }
-                }), 'quiet');
-                button(row, '用作草稿', 'choose-' + index, () => use(() => replaceDraft(text)));
-                button(row, '朗读本条', 'speak-' + index, () => use(() => speakOnce(text)), 'quiet');
-                const manual = field(card, '手动复制', 'manual-copy-' + index, 2, text, '');
-                manual.readOnly = true;
-                manual.parentElement.hidden = true;
             }
             updateSpeech();
         } catch (error) {
@@ -519,6 +656,8 @@ function mount(root, ctx, floor, views, inline, editing, identity) {
     draft.onselect = draft.onselectionchange = updateSpeech;
     const unsubscribe = ctx.capabilities.subscribe(() => {
         if (signal.aborted) return;
+        try { retry?.selected.assertActive(); }
+        catch { retry = undefined; sourceEpoch++; }
         try { batch?.reference?.assertActive(); }
         catch { invalidate(); report('候选引用的资料已失效，请重新选择。', true); }
         updateSpeech();

@@ -154,11 +154,15 @@ export function mountEditor(root, options) {
         const r=road(newId(),p.id,to);
         mutate(()=>m.edges.push(r),()=>{edge=r.id;tool='pan';mode='places';});
     }
+    function planTo(id) {
+        Object.assign(travel,{to:id,id:'',minutes:'',reason:'',sceneId:''});
+        tx=null;
+    }
     function inspect(n) {
         if (tool==='link' && p) return link(n.id);
         selected=n.id;edge='';tile=null;
         if (mode==='travel' && n.id!==display.current) {
-            travel.to=n.id;travel.id='';travel.minutes='';travel.reason='';travel.sceneId='';tx=null;
+            planTo(n.id);
         }
         else if (mode!=='ai') mode='places';
         draw();
@@ -272,7 +276,7 @@ export function mountEditor(root, options) {
             const bar=row(side);
             if (p.found && p.id!==display.current) {
                 button(bar,'标为当前位置','mark',()=>mutate(()=>{value.current=p.id;}),'primary');
-                if (display.current) button(bar,'规划行程','plan',()=>{travel.to=p.id;travel.id='';travel.minutes='';switchTab('travel');});
+                if (m.nodes.some(x=>x.id===display.current)) button(bar,'规划行程','plan',()=>{planTo(p.id);switchTab('travel');});
             }
             if (p.id===display.current) button(bar,'取消定位','unmark',()=>mutate(()=>{value.current='';}));
             note(side,'标记位置不推进时间。');
@@ -286,6 +290,9 @@ export function mountEditor(root, options) {
         for (const {point:n,edge:r,allowed} of related) {
             const line=row(side);
             button(line,(r.blocked?'封路 ':r.oneWay?allowed?'可去 → ':'仅来 ← ':'↔ ')+n.name,'near-'+n.id,()=>focus(n));
+            if (p.id===display.current && allowed && !r.blocked && n.found) {
+                button(line,'规划到此处','plan-near-'+n.id,()=>{planTo(n.id);switchTab('travel');},'quiet');
+            }
             button(line,[r.name||'道路',r.type,r.km===null?'未知':r.km+' km'].filter(Boolean).join(' · '),'road-'+r.id,()=>inspectRoad(r),'quiet');
         }
         if (edit) {
@@ -456,7 +463,7 @@ export function mountEditor(root, options) {
         if (m) left=el(grid,'div','mp-sticky');
         side=el(grid,'div','mp-col mp-pane');
         route=null;
-        const context={options,side,value:display,m,p,newId,saved,el,button,row,field,select,toggle,note,title,guard,
+        const context={options,page,side,value:display,m,p,newId,saved,el,button,row,field,select,toggle,note,title,guard,
             ask,draw,mutate,replace,bind,editable,active,travel,ai,run,
             setRoute:r=>{route=r;},setTx:v=>{tx=v;},tx,
             setPending:v=>{pending=v;},stop:()=>{pending?.abort();pending=null;}};

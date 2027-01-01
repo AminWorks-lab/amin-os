@@ -194,16 +194,18 @@ export function createFloors(document, surface, openApp, onError, services = {})
         function reflect(id,expanded) {
             buttons.get(id)?.setAttribute('aria-expanded',String(expanded));
         }
-        const windows=floorWindows(node,services,reflect,openApp);
+        const windows=floorWindows(node,services,reflect,openApp,showProblem,()=>{
+            if (bound.latest && !info.latest) schedule();
+        });
         const inline=()=>bound.prefs.floorWindows!==false && !!services.session && !!services.styleURL;
         function bindToggle(button,id) {
             buttons.set(id,button);
             reflect(id,windows.expanded(id));
         }
-        async function openSingle(app,floor) {
+        async function openSingle(app,floor,checkLatest) {
             const {id}=app;
             if (switching.has(id)) return;
-            if (windows.single(id)) return windows.open(app,floor,bound.prefs);
+            if (windows.single(id)) return windows.open(app,floor,bound.prefs,checkLatest);
             const controller=new AbortController();
             controller.owner=windows;
             switching.set(id,controller);
@@ -217,20 +219,35 @@ export function createFloors(document, surface, openApp, onError, services = {})
                 const valid=()=>!controller.signal.aborted && inline() && bound.apps.some(a=>a.id===id &&
                     (a.floor.single || a.stores?.includes('progress') && index===latestIndex(bound.scope.context().chat)));
                 function recheck() {
-                    floor.assertActive();
+                    if (checkLatest) checkLatest();
+                    else floor.assertActive();
                     ensure(valid(), 'EXPIRED', '楼层已变化，请从当前消息重新打开。');
                 }
                 if (!valid()) return;
-                floor.assertActive();
+                recheck();
                 if (services.beforeSingle && await services.beforeSingle(id,controller.signal,recheck)===false) return;
                 if (!valid()) return;
-                floor.assertActive();
+                recheck();
                 if (previous && owner.single(id)===previous) owner.close(previous);
-                return windows.open(app,floor,bound.prefs);
+                return windows.open(app,floor,bound.prefs,checkLatest);
             } finally {switching.delete(id);}
         }
+        function openInline(app,floor,checkLatest) {
+            if (app.floor.single || floor.latest && app.stores?.includes('progress')) return openSingle(app,floor,checkLatest);
+            return windows.open(app,floor,bound.prefs,checkLatest);
+        }
+        async function locateApp(app,floor,check) {
+            ensure(inline(),'UNAVAILABLE','本聊天当前使用主窗模式，请先开启在消息内展开面板。');
+            render(true);
+            check();
+            const record=await openInline(app,floor,check);
+            if (!record) return false;
+            check();
+            if (bound.apps.findIndex(item=>item.id===app.id)>=bound.limit) reveal(true);
+            return record.locate();
+        }
         let sorter, detachQuick, more, overflow;
-        const info={ node,index,message,body,swipe,generation:stamp,area,readFloor,render,windows,latest:last,dispose(){
+        const info={ node,index,message,body,swipe,generation:stamp,area,readFloor,render,windows,locateApp,latest:last,dispose(){
             for (const pending of switching.values()) if (pending.owner===windows) pending.abort();
             detachQuick?.();sorter?.dispose();windows.dispose();
         }};
@@ -250,8 +267,7 @@ export function createFloors(document, surface, openApp, onError, services = {})
                         if (info.latest!==latest) render(latest);
                     }
                     if (!inline()) await openApp(app.id,{action:app.floor.action,floor});
-                    else if (app.floor.single || floor.latest && app.stores?.includes('progress')) await openSingle(app,floor);
-                    else await windows.open(app,floor,bound.prefs);
+                    else await openInline(app,floor);
                 } catch (error) { showProblem(error); }
             };
             sorter?.bind(button,app.id);
@@ -261,7 +277,9 @@ export function createFloors(document, surface, openApp, onError, services = {})
             if (!overflow) return;
             if (show && !overflow.childElementCount) {
                 for (const app of bound.apps.slice(bound.limit)) overflow.append(makeButton(app));
+                sorter?.controls(overflow);
             }
+            if (!show) sorter?.cancel();
             overflow.hidden = !show;
             more.setAttribute('aria-expanded', String(show));
             more.textContent = show ? '收起' : '更多 · ' + (bound.apps.length - bound.limit);
@@ -348,16 +366,18 @@ export function createFloors(document, surface, openApp, onError, services = {})
                 more.className = 'amin-platform-more';
                 rest.className = 'amin-platform-overflow';
                 more.onclick = () => reveal(rest.hidden);
-                node.onkeydown = event => {
-                    if (event.key === 'Escape' && !rest.hidden) {
-                        event.stopPropagation();
-                        reveal(false);
-                        more.focus();
-                    }
-                };
                 reveal(false);
                 node.append(more, rest);
-            }
+            } else sorter?.controls(node);
+            node.onkeydown=event=>{
+                if (event.key!=='Escape') return;
+                if (sorter?.cancel()) event.stopPropagation();
+                else if (overflow && !overflow.hidden) {
+                    event.stopPropagation();
+                    reveal(false);
+                    more.focus();
+                }
+            };
             summaryButton=null;
             summaryAnchor=node.lastElementChild;
             updateSummary(summary);
@@ -388,6 +408,7 @@ export function createFloors(document, surface, openApp, onError, services = {})
                 ensure(index===latestIndex(bound.scope.context().chat),'EXPIRED','最新楼层已变化，请重新打开。');
                 return readFloor();
             });
+            windows.updateBatch();
             node.hidden=!node.childElementCount;
         }
         controls.set(element,info);
@@ -399,17 +420,31 @@ export function createFloors(document, surface, openApp, onError, services = {})
         while (index >= 0 && (!chat[index] || chat[index].is_system)) index--;
         return index;
     }
-    function latest(id) {
+    function latestTarget(id) {
         const bound = active;
-        ensure(bound?.apps.some(app => app.id === id), 'UNAVAILABLE', '请先在应用中心打开该应用的楼层入口。');
+        const app=bound?.apps.find(app=>app.id===id);
+        ensure(app, 'UNAVAILABLE', '请先在应用中心打开该应用的楼层入口。');
         const index = latestIndex(bound.scope.context().chat);
         const source = [...controls.values()].find(row => row.index === index && row.node.isConnected);
         ensure(source, 'MISSING', '最新楼层尚未显示，请先滚动到聊天末尾。');
         const floor = source.readFloor();
-        return { ...floor, assertActive() {
+        function check() {
             floor.assertActive();
             ensure(index === latestIndex(bound.scope.context().chat), 'EXPIRED', '最新楼层已改变，请重新打开。');
-        } };
+            ensure(bound.apps.some(item=>item.id===id),'UNAVAILABLE','该应用的楼层入口已关闭。');
+        }
+        return {app,source,floor,check};
+    }
+    function latest(id) {
+        const {floor,check}=latestTarget(id);
+        return {...floor,assertActive:check};
+    }
+    async function openLatest(id) {
+        const {app,source,floor,check}=latestTarget(id);
+        return source.locateApp(app,floor,()=>{
+            check();
+            ensure(active.prefs.floorWindows!==false,'UNAVAILABLE','已改用主窗模式。');
+        });
     }
     function refresh() {
         if (!active || disposed) return;
@@ -419,7 +454,7 @@ export function createFloors(document, surface, openApp, onError, services = {})
         const elements = managed ? owned : document.querySelectorAll('#chat .mes[mesid]');
         for (const element of pendingRender.keys()) if (!element.isConnected) drop(element);
         for (const [element, info] of controls) {
-            if ((active.latest && info.index !== latest) || !element.isConnected || !info.node.isConnected || info.message !== chat[info.index] ||
+            if ((active.latest && info.index !== latest && !info.windows.size) || !element.isConnected || !info.node.isConnected || info.message !== chat[info.index] ||
                 info.index !== Number(element.getAttribute('mesid')) || info.body !== info.message.mes ||
                 info.swipe !== info.message.swipe_id || info.generation !== generationStamp(info.message) ||
                 info.area !== element.querySelector('.mes_text') ||
@@ -463,7 +498,7 @@ export function createFloors(document, surface, openApp, onError, services = {})
         }
         schedule();
     }
-    return { reset, latest, closeSingle, getSingle, hasSingle:id=>!!singleOwner(id), dispose() {
+    return { reset, latest, openLatest, closeSingle, getSingle, hasSingle:id=>!!singleOwner(id), dispose() {
         disposed = true;
         reset(null);
         owned.clear();

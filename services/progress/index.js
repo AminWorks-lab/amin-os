@@ -6,6 +6,8 @@ import * as history from './history.js';
 import { sha256HexSync } from './digest.js';
 import { startBranch } from './branch.js';
 import { createShortcuts } from './shortcuts.js';
+import { createJournalLinks } from './journal-links.js';
+import { createFloorRecords } from './floor-records.js';
 
 // Bind only the current editor's scoped host. No directory or selections are shared.
 export async function bindSourcePicker(host) {
@@ -23,8 +25,10 @@ const conflict = '其他操作已更新这份资料，请重新打开并核对�
 export function createProgress({ scope, directory, storage, signal, confirm, drafts, current, commit,
     checkpoints = () => ({}), setCheckpoints, backups = () => [], openApp, shortcutState, shortcutEnabled }) {
     const models = new Map();
-    const shortcuts = createShortcuts({ directory, scope, drafts, inspect, confirm, openApp,
-        current: shortcutState, enabled: shortcutEnabled });
+    const routes = { directory, scope, drafts, inspect, confirm, openApp,
+        current: shortcutState, enabled: shortcutEnabled };
+    const shortcuts = createShortcuts(routes);
+    const journalLinks = createJournalLinks(routes);
     const name = id => directory.get(id).manifest.name;
     const guard = () => { checkLive(signal); scope.assertActive(); };
     const assertMeta = meta => {
@@ -331,6 +335,9 @@ export function createProgress({ scope, directory, storage, signal, confirm, dra
             try {
                 const { graph } = snapshot;
                 const job = structuredClone(command);
+                // An inline editor can start or revise a draft while a quick
+                // action or another persistence request is still awaiting I/O.
+                const originalDraft = stash();
                 let request;
                 if (job.type === 'unpin') {
                     const pin = findPin(graph, job.pin);
@@ -371,6 +378,8 @@ export function createProgress({ scope, directory, storage, signal, confirm, dra
                 const ready = () => {
                     active();
                     beforeWrite?.();
+                    if (job.type === 'edit') ensure(stash() === originalDraft, 'DIRTY',
+                        '保存期间出现了新的编辑，已保留草稿。请核对后再试。');
                     if (!['edit', 'unpin'].includes(job.type)) {
                         const dirty = [...drafts].find(([, app]) => app.memory.draft?.entries?.[ticket.key]);
                         ensure(!dirty, 'DIRTY', '“' + (dirty ? name(dirty[0]) : '') + '”出现了新的未保存编辑，请先处理。');
@@ -380,11 +389,50 @@ export function createProgress({ scope, directory, storage, signal, confirm, dra
                 const updated = apply(graph, ticket.tokens, owner, models, job);
                 await write(snapshot, updated, ready);
                 check();
-                if (job.type === 'edit') keep(null);
+                if (job.type === 'edit' && stash() === originalDraft) keep(null);
                 return true;
             } finally { busy = false; }
         }
+        const manifest = directory.get(owner).manifest;
+        const checks = manifest.checkConsumer && directory.list().filter(m =>
+            m.stores.includes('progress') && m.shortcutTargets?.includes('check'));
+        // A saved die roll is a new progress head. Keep the activation form
+        // mounted only when that is the sole change on this candidate.
+        async function refreshForChecks() {
+            active();
+            ensure(!busy && !ticket.readOnly, 'BUSY', '请在当前候选等待保存结束。');
+            if (current()?.digest === snapshot.meta?.digest) return;
+            const target = checks?.length === 1 && checks[0].id;
+            ensure(target && shortcutEnabled?.(target), 'UNAVAILABLE', '请先启用检定应用。');
+            const original = stash(), previousHead = positions().head, graph = snapshot.graph;
+            const ready = () => {
+                active();
+                ensure(shortcutEnabled?.(target) && stash() === original, 'CONFLICT', conflict);
+            };
+            busy = true;
+            try {
+                const next = await verified(owner, ready);
+                ready();
+                let pos = locate(next.graph, ticket.tokens).head;
+                const saved = content(graph, previousHead, owner, model);
+                const updated = content(next.graph, pos, owner, model);
+                ensure(pos > previousHead && JSON.stringify(saved) === JSON.stringify(updated) &&
+                    graph.changes[previousHead]?.id === next.graph.changes[previousHead]?.id, 'CONFLICT', conflict);
+                while (pos !== previousHead) {
+                    const change = next.graph.changes[pos];
+                    ensure(change?.action === 'edit' && change.owner === target && change.before >= previousHead &&
+                        change.before < pos, 'CONFLICT', '除了检定还有其他进度变化，请重新打开后再核对。');
+                    pos = change.before;
+                }
+                Object.assign(snapshot, next);
+                return readView();
+            } finally { busy = false; }
+        }
         return { read: readView, keep, run, check, verifySelection: ticket.assertActive, writable: !ticket.readOnly,
+            ...(checks?.length === 1 && !ticket.readOnly && shortcutEnabled?.(checks[0].id) ? { refreshForChecks } : {}),
+            floorRecords: manifest.showPrevious ? createFloorRecords({
+                owner, scope, check, model, snapshot, storage, signal: viewSignal ?? signal,
+            }) : undefined,
             async reload() {
                 check();
                 ensure(!busy, 'BUSY', '请等待上一次保存结束。');
@@ -448,6 +496,8 @@ export function createProgress({ scope, directory, storage, signal, confirm, dra
             const detach = [connect(ctx.signal, controller), connect(options.viewSignal, controller)];
             const life = controller.signal;
             let release, unwatch, timer, retries = 0;
+            const unsubscribe = ctx.capabilities?.subscribe?.(() => release?.resume?.());
+            if (unsubscribe) detach.push(unsubscribe);
             const stop = () => {
                 if (writers.get(owner) === life) writers.delete(owner);
                 unwatch?.();
@@ -488,7 +538,27 @@ export function createProgress({ scope, directory, storage, signal, confirm, dra
                             if (key === 'timeline' && options.floor) return fn(...args).filter(row => row.floor <= options.floor.index + 1);
                             return fn(...args);
                         }])));
+                    const writable = view.writable && !options.historyOnly && options.historyVersion === undefined;
                     const refs = ctx.references && { ...ctx.references,
+                        ...(writable ? journalLinks.bind(owner, view.check, life, options.floor) : {}),
+                        ...(ctx.references.pickLocation ? {
+                            canPickLocation: () => writable && ctx.references.canPickLocation(),
+                            async pickLocation(opts) {
+                                view.check();
+                                ensure(writable, 'READ_ONLY', '请在当前候选选择地点。');
+                                const task = new AbortController();
+                                const detach = [connect(life, task), connect(opts?.signal, task)];
+                                try {
+                                    const result = await ctx.references.pickLocation({ signal: task.signal });
+                                    view.check();
+                                    return result && Object.freeze({ ...result, verify() {
+                                        view.check();
+                                        checkLive(opts?.signal);
+                                        return result.verify();
+                                    } });
+                                } finally { for (const unbind of detach) unbind(); }
+                            },
+                        } : {}),
                         ...(ctx.references.pickNames ? { async pickNames(opts) {
                             view.check();
                             const task = new AbortController();
@@ -508,30 +578,48 @@ export function createProgress({ scope, directory, storage, signal, confirm, dra
                             view.check(); return ctx.references.resolve(items, { ...opts, floor: options.floor });
                         } } : {}),
                         pick: opts => { view.check(); return ctx.references.pick({ ...opts, floor: options.floor }); } };
-                    const picker = view.writable && !options.historyOnly && options.historyVersion === undefined
-                        ? await bindSourcePicker(host) : undefined;
+                    const picker = writable ? await bindSourcePicker(host) : undefined;
                     view.check();
+                    if (options.linkTicket || options.shortcutTicket) {
+                        ensure(writable && !options.floor && !(options.linkTicket && options.shortcutTicket),
+                            'READ_ONLY', '请从当前候选重新打开。');
+                    }
+                    let origin;
+                    if (options.journalOrigin) {
+                        ensure(writable && !options.floor && !options.linkTicket && !options.shortcutTicket && !options.focusId,
+                            'READ_ONLY', '请从当前档案返回。');
+                        origin = journalLinks.takeOrigin(owner, options.journalOrigin, view);
+                    }
+                    const focus = options.linkTicket ? await journalLinks.take(owner, options.linkTicket, view.check) : null;
                     let shortcut;
                     if (options.shortcutTicket) {
-                        ensure(!options.floor && !options.historyOnly && options.historyVersion === undefined,
-                            'READ_ONLY', '请从当前候选打开新草稿。');
                         shortcut = await shortcuts.take(owner, options.shortcutTicket);
                         view.check();
                     }
+                    let panelRole = ['world', 'character'].includes(options.panelRole) ? options.panelRole : null;
                     const mountEditor = (editor, fields) => {
+                        const startPanel = panelRole;
+                        panelRole = null;
                         const first = shortcut?.();
                         shortcut = undefined;
                         const routes = !fields.readOnly && !options.historyOnly && options.historyVersion === undefined &&
                             shortcuts.bind(owner, view.check, life);
                         return module.mountEditor(editor, { ...fields, ...(routes ? { shortcuts: routes } : {}),
+                            ...(writable && options.related ? { related: options.related } : {}),
                             ...(picker && !fields.readOnly ? { sourcePicker: picker } : {}),
+                            ...(startPanel && !fields.focusId ? { panelRole: startPanel } : {}),
+                            ...(origin && fields.focusId === origin ? { returningToRecord: true } : {}),
                             ...(first ? { shortcut: first } : {}) });
                     };
-                    release = mountWorkspace(root, { view, mountEditor, focusId: options.focusId,
+                    release = mountWorkspace(root, { view, mountEditor, focusId: focus ? focus() : origin ?? options.focusId,
                         historyVersion: options.historyVersion, historyOnly: options.historyOnly,
                         signal: life, confirm: ask, host, newId: uniqueId, name: name(owner),
+                        reopen: () => { view.verifySelection(); return show(); },
                         preferences: ctx.preferences, references: refs, batch, floor: options.floor,
                         prompt: models.get(owner)?.reminders || models.get(owner)?.replacements ? ctx.prompt : null });
+                    // Retrying a changed view must never redeem a one-shot route again.
+                    options = { ...options, shortcutTicket: undefined, linkTicket: undefined,
+                        journalOrigin: undefined, panelRole: undefined, focusId: undefined };
                     unwatch = scope.observeSelection?.(view.verifySelection);
                 } catch (error) {
                     checkLive(life);
@@ -551,7 +639,9 @@ export function createProgress({ scope, directory, storage, signal, confirm, dra
             }
             try { await show(); }
             catch (error) { controller.abort(); throw error; }
-            return () => controller.abort();
+            const dispose = () => controller.abort();
+            dispose.resume = options => release?.resume?.(options);
+            return dispose;
         } };
     }
     async function restore(file, active = guard, caller = signal) {

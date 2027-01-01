@@ -1,3 +1,5 @@
+import { batchMaterials } from './batch-materials.js';
+
 const labels={world:'本聊天绑定书','world-persona':'人设绑定书','world-global':'全局已启用书'};
 
 // This filter only touches controls the app has already rendered. It never
@@ -42,7 +44,8 @@ function snapshot(kind,{id,title,source,text,binding}) {
 }
 
 // Private to this editor instance. Neither the directory nor rows enter saved data.
-export function sourcePicker(host,{el,button,note,row,input,fresh,draw,page},invalidate=()=>{}) {
+export function sourcePicker(host,ui,invalidate=()=>{}) {
+    const {el,button,note,row,input,fresh,draw,page}=ui;
     const picked=new Map();
     let limit=30;
     let books=[], rows=[], kind='', name='', query='', version=0, opened=false;
@@ -75,7 +78,8 @@ export function sourcePicker(host,{el,button,note,row,input,fresh,draw,page},inv
                 }
             }
         }
-        return {bookText:text,assertActive,verify};
+        const bookEntries=saved.map(({source,title,text})=>({source,title,text}));
+        return {bookText:text,bookEntries,assertActive,verify};
     }
     function render(parent) {
         if(!host?.listSourceBooks||!host.listSources)return;
@@ -148,5 +152,6 @@ export function sourcePicker(host,{el,button,note,row,input,fresh,draw,page},inv
         }
         fill();
     }
-    return {reset,render,capture,get open(){return opened;}};
+    const materials=({signal,floor},changed)=>batchMaterials({host,signal,floor},ui,changed);
+    return {reset,render,capture,materials,get open(){return opened;}};
 }

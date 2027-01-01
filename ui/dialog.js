@@ -1,3 +1,5 @@
+import { mountLinkChoices } from './journal-links.js';
+
 // Requests cannot outlive their source. Use textContent for all prompts, including
 // host names and model input, and never close the next request from an old callback.
 export function createDialog(root, document) {
@@ -6,7 +8,7 @@ export function createDialog(root, document) {
     modal.setAttribute('aria-labelledby', 'amin-decision-title');
     root.append(modal);
     let cancel;
-    function confirm({ title, description, preview, detail, choices, single, accept = '确定', signal, dangerous = false }) {
+    function confirm({ title, description, preview, detail, choices, single, linkChoices, accept = '确定', signal, dangerous = false }) {
         if (signal?.aborted || cancel) return Promise.resolve(false);
         const make = (tag, text, kind) => {
             const item = document.createElement(tag);
@@ -34,7 +36,9 @@ export function createDialog(root, document) {
         const cancelButton = make('button', '取消');
         const ok = make('button', accept, dangerous ? 'danger' : 'primary');
         const picked = new Set();
-        if (choices) {
+        if (choices && linkChoices && !single) {
+            mountLinkChoices({ make, modal, choices, picked, ok, accept });
+        } else if (choices) {
             const list = make('div', '', 'reference-list');
             list.dataset.testid = 'consent-choices';
             ok.disabled = true;

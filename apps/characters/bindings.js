@@ -67,6 +67,10 @@ export function bindings(area, person, ui, options) {
             add(cell, 'strong', target.title + ' · ' + target.value);
             if (target.hint) add(cell, 'span', target.hint, '', 'muted');
             const input = field(cell, '新数值', 'number-' + i, target.value, () => {});
+            ui.checks?.(cell, 'bound', link.target, target.value, i, () => {
+                verify();
+                if (input.value !== target.value) throw Error('新数值尚未写回，请先写回或还原数值。');
+            });
             button(cell, '预览写回世界状态', 'write-' + i, async () => {
                 verify();
                 if (!saved || JSON.stringify(value) !== JSON.stringify(saved)) {

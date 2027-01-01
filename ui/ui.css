@@ -238,7 +238,7 @@ details + details { border-top: 1px solid var(--line); }
 .progress-records {
     border: 1px solid var(--line);
     background: var(--card);
-    border-radius: 13px;
+    border-radius: var(--desk-radius,0px);
     padding: 4px 13px;
 }
 .progress-records[open] { padding-bottom: 14px; }
@@ -456,6 +456,33 @@ details + details { border-top: 1px solid var(--line); }
     color: var(--brand);
     border-top: 1px solid var(--line);
 }
+.desk-switch, .app-nearby {
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scrollbar-width: thin;
+}
+.desk-return { flex: 1 0 auto; display: flex; align-items: center; }
+.desk-return + .desk-return { border-inline-start: 1px solid var(--line); }
+.desk-return .stretch { white-space: nowrap; }
+.app-nearby {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    border-bottom: 1px solid var(--line);
+    margin-bottom: 10px;
+    padding-bottom: 4px;
+}
+.app-nearby button {
+    flex: 0 0 auto;
+    padding: 6px 9px;
+    font-size: .91em;
+    font-weight: 400;
+    min-height: 34px;
+    white-space: nowrap;
+}
+.app-nearby button.at-floor { color: var(--brand); padding-left: 5px; }
+.app-nearby .at-floor + button { border-inline-start: 1px solid var(--line); }
+.app-nearby button:hover, .app-nearby button:focus-visible { background: var(--mint); }
 .desk-switch .stretch { justify-content: flex-start; text-align: left; }
 .desk-switch .glyph { flex: none; }
 .desk-latest { justify-content: flex-start; color: var(--brand); gap: 7px; }

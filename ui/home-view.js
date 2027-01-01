@@ -42,6 +42,15 @@ export function desktopView(ui, options) {
         settings.title = '整理桌面';
         if (catalog) strip.append(settings);
         else {
+            for (const app of apps) {
+                for (const panel of app.panels ?? []) {
+                    const shortcut = button('home-panel-' + panel.role, panel.name, () => {
+                        if (active()) return openApp(app.id, { panelRole: panel.role });
+                    }, 'start-panel');
+                    shortcut.title = app.name + ' · ' + panel.name;
+                    strip.append(shortcut);
+                }
+            }
             startButton = button('start-edit', '编辑布局', () => start?.enter(), 'start-edit');
             strip.append(startButton);
         }

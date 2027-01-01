@@ -153,6 +153,21 @@ export function createStorage({ factory = globalThis.indexedDB, name = 'amin-os-
         ensure(typeof account === 'string' && account.trim(), 'PROFILE', '无法确认当前账号，已停用应用预设。');
         return ['app-presets', account];
     }
+    // Optional user-authored settings have their own account and purpose.
+    // This key never aliases a chat or participates in progress restores.
+    function libraryKey(account, namespace) {
+        ensure(typeof account === 'string' && account.trim() && (packageId(namespace) || namespace === 'prompts'),
+            'PROFILE', '请先确认当前账号和模板用途。');
+        return ['settings-library', account, namespace];
+    }
+    function library(raw) {
+        if (raw === undefined) return { version: '', value: null };
+        ensure(object(raw) && id(raw.version) && object(raw.value), 'BAD_LIBRARY', '本机模板记录异常，已停止写入。');
+        json(raw.value);
+        ensure(new TextEncoder().encode(JSON.stringify(raw.value)).length <= 256 * 1024,
+            'QUOTA', '模板库最大为 256 KiB，请减少条目或缩短文字。');
+        return { version: raw.version, value: raw.value };
+    }
     async function transaction(key, change, signal, progress, preset) {
         checkLive(signal);
         const db = await open(signal);
@@ -218,6 +233,18 @@ export function createStorage({ factory = globalThis.indexedDB, name = 'amin-os-
         raw: (key, signal) => transaction(key, null, signal),
         rawProgress: (key, signal) => transaction(['progress', key], null, signal),
         rawBackups: (key, signal) => transaction(['progress-backups', key], null, signal),
+        async readLibrary(account, namespace, signal) {
+            return library(await transaction(libraryKey(account, namespace), null, signal));
+        },
+        writeLibrary(account, namespace, version, change, guard, signal) {
+            const next = library(structuredClone(change));
+            ensure(next.version && next.version !== version, 'BAD_REVISION', '模板版本无效。');
+            return transaction(libraryKey(account, namespace), current => {
+                ensure(library(current).version === version, 'CONFLICT', '模板库已变化，请刷新后再试。');
+                guard();
+                return next;
+            }, signal);
+        },
         async loadPresets(account, signal) {
             return readPresets(await transaction(presetKey(account), null, signal));
         },

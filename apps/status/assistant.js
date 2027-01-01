@@ -1,4 +1,4 @@
-import { describe, types, asText } from './model.js';
+import { describe, types, asText, valueError } from './model.js';
 import { applyTemplate } from './templates.js';
 import { mountBooks } from './books.js';
 import { applySuggestions, buildPrompt, explain, parseSuggestion, selectedFields } from './suggestions.js';
@@ -43,6 +43,21 @@ export function mountAssistant({ section, add, button, control, check, bind, sho
     ]);
     if (!saved.groups.length) mode.value = 'fill';
     const role = control(root, '角色名称 · 匹配专属规则', 'role');
+    const roleChoices = add(root, 'div', 'stack');
+    function renderRoles() {
+        roleChoices.replaceChildren();
+        const roles = [...new Set(data.rules.map(row => row.role).filter(Boolean))];
+        if (!roles.length) return;
+        const pick = control(roleChoices, '套用已有角色规则 · 仅填角色名', 'role-pick', 'select',
+            [['', '选择角色'], ['common', '清空角色名，只用通用规则'], ...roles.map((name, i) => [String(i), name])]);
+        bind(pick, 'onchange', () => {
+            if (!pick.value) return;
+            invalidate();
+            role.value = pick.value === 'common' ? '' : roles[Number(pick.value)];
+            pick.value = '';
+        });
+    }
+    renderRoles();
     const user = control(root, '用户称呼', 'user');
     const persona = control(root, '手填人设补充（选填）', 'persona', 'textarea');
     const instructions = control(root, '本次要求（选填）', 'instructions', 'textarea');
@@ -54,8 +69,9 @@ export function mountAssistant({ section, add, button, control, check, bind, sho
 
     function pickRows(kind, id, title, load, render) {
         const area = section(title, id, root);
+        const shortcuts = add(area, 'div', 'row');
         const rows = add(area, 'div', 'stack');
-        button(area, '载入并挑选', id + '-load', async () => {
+        async function loadRows(last = 0) {
             invalidate();
             const token = round;
             const items = await load();
@@ -65,6 +81,7 @@ export function mountAssistant({ section, add, button, control, check, bind, sho
             const boxes = items.map((item, i) => {
                 const label = render(item, i, items.length);
                 const node = check(rows, label, id + '-' + i);
+                if (last) node.checked = i >= items.length - last;
                 if (kind === 'character') button(rows, '用此名称匹配角色规则', id + '-name-' + i, () => {
                     invalidate();
                     role.value = item.title;
@@ -79,7 +96,15 @@ export function mountAssistant({ section, add, button, control, check, bind, sho
             if (kind === 'recent') recent = source;
             else if (kind === 'persona') personas = source;
             else characters = source;
-        });
+        }
+        button(shortcuts, '载入并挑选', id + '-load', () => loadRows());
+        if (kind === 'recent') {
+            for (const n of [1, 3, 20]) button(shortcuts, '选最近 ' + n + ' 条', 'recent-last-' + n, () => loadRows(n), 'quiet');
+            button(shortcuts, '清空发言选择', 'recent-none', () => {
+                invalidate();
+                for (const { node } of recent?.boxes ?? []) node.checked = false;
+            }, 'quiet');
+        }
     }
     if (host.recent) pickRows('recent', 'recent', '选择近 20 条发言', () => host.recent(20, floor?.index),
         (item, i, n) => '倒数第 ' + (n - i) + ' 条 · ' + (item.name || (item.isUser ? '本人' : '角色')));
@@ -92,17 +117,28 @@ export function mountAssistant({ section, add, button, control, check, bind, sho
     }) : null;
 
     const fields = section('已存字段 · 选取作为参考或更新目标', 'source', root);
+    const all = add(fields, 'div', 'row');
     const boxes = add(fields, 'div', 'stack');
     function renderFields() {
+        const previous = new Set([...choices].filter(([, node]) => node.checked).map(([id]) => id));
         boxes.replaceChildren();
         choices.clear();
         let i = 0;
-        for (const group of saved.groups) {
+        for (const [index, group] of saved.groups.entries()) {
+            if (saved.groups.length > 1 && group.fields.length) {
+                button(boxes, '全选或取消本组 · ' + group.title, 'source-group-' + index, () => {
+                    const available = group.fields.map(field => choices.get(field.id)).filter(node => !node.disabled);
+                    const checked = available.some(node => !node.checked);
+                    invalidate();
+                    for (const node of available) node.checked = checked;
+                }, 'quiet');
+            }
             for (const field of group.fields) {
                 const locked = data.locked.includes(field.id);
                 const label = group.title + ' · ' + field.name + '（' + types[field.type] + '） ' + (asText(field) || '空白');
                 const node = check(boxes, label + (locked ? ' · 已锁定' : ''), 'source-' + i++);
                 node.disabled = locked;
+                node.checked = previous.has(field.id) && !locked;
                 bind(node, 'onchange', invalidate);
                 choices.set(field.id, node);
             }
@@ -110,7 +146,6 @@ export function mountAssistant({ section, add, button, control, check, bind, sho
         if (!choices.size) add(boxes, 'p', 'muted', '', '请先保存字段或选择建档。');
     }
     renderFields();
-    const all = add(fields, 'div', 'row');
     for (const checked of [true, false]) button(all, checked ? '全选可用' : '全不选', checked ? 'all' : 'none', () => {
         invalidate();
         for (const node of choices.values()) node.checked = checked && !node.disabled;
@@ -244,15 +279,51 @@ export function mountAssistant({ section, add, button, control, check, bind, sho
     function reviewEdits(proposal, request) {
         if (!proposal.length) return add(output, 'p', 'muted', '', '没有需要修改的项目。');
         let revision = 0;
+        const bar = add(output, 'div', 'row');
+        for (const checked of [true, false]) button(bar, checked ? '全选同类型建议' : '全部取消',
+            checked ? 'suggestions-all' : 'suggestions-none', () => {
+                revision++;
+                items.forEach((node, i) => { node.checked = checked && proposal[i].type === proposal[i].before.type; });
+            }, 'quiet');
         const items = proposal.map((edit, i) => {
-            const node = check(output, explain(edit), 'suggestion-' + i);
+            const node = check(output, '采纳 · ' + edit.before.group + ' / ' + edit.before.name, 'suggestion-' + i);
+            const preview = show(output, explain(edit), 'suggestion-preview-' + i);
             bind(node, 'onchange', () => { revision++; });
+            const detail = add(output, 'details');
+            add(detail, 'summary', '', '', '修改建议值');
+            const key = 'suggested-value-' + i;
+            const modified = () => {
+                revision++;
+                preview.textContent = explain(edit) + '\n' + (valueError(edit.type, edit.value) || '已手动调整');
+            };
+            if (edit.type === 'progress') {
+                for (const [part, label] of [['current', '当前值'], ['max', '上限']]) {
+                    const input = control(detail, label, key + '-' + part);
+                    input.value = edit.value[part];
+                    bind(input, 'oninput', () => { edit.value[part] = input.value; modified(); });
+                }
+            } else if (edit.type === 'boolean') {
+                const input = check(detail, '勾选值', key, edit.value);
+                bind(input, 'onchange', () => { edit.value = input.checked; modified(); });
+            } else {
+                const list = edit.type === 'list';
+                const input = control(detail, list ? '列表 · 每行一项' : types[edit.type], key, edit.type === 'number' ? 'input' : 'textarea');
+                input.value = asText(edit);
+                bind(input, 'oninput', () => {
+                    edit.value = list ? (input.value ? input.value.split(/\r\n?|\n/u) : []) : input.value;
+                    modified();
+                });
+            }
             return node;
         });
         button(output, '核对选中变化', 'apply', async () => {
             const expected = revision;
-            const edits = proposal.filter((_, i) => items[i].checked);
+            const edits = structuredClone(proposal.filter((_, i) => items[i].checked));
             if (!edits.length) throw Error('请先勾选一项变化。');
+            for (const edit of edits) {
+                const error = valueError(edit.type, edit.value);
+                if (error) throw Error(edit.before.name + ' ' + error);
+            }
             await request.verify();
             for (const edit of edits) {
                 if (edit.type === edit.before.type) continue;
@@ -289,5 +360,5 @@ export function mountAssistant({ section, add, button, control, check, bind, sho
             apply(result);
         });
     }
-    return { invalidate, renderFields, dispose: invalidate };
+    return { invalidate, renderFields, renderRoles, dispose: invalidate };
 }

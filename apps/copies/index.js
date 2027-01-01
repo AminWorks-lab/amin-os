@@ -9,6 +9,9 @@ const sameRow = (a, b) => a && b && a.title === b.title && a.text === b.text && 
 const excerpt = text => text.length > 48 ? text.slice(0, 48) + '…' : text;
 const nameOf = item => item.title.trim() || '未命名' + kinds[item.kind];
 const preview = item => item.title + '\n\n' + item.text;
+// Keep typed instructions only while the same candidate is open. Reference
+// grants and source material must never enter this redraw cache.
+const panels = new WeakMap();
 
 export function mountEditor(root, options) {
     const { value, readOnly, change, signal, host, confirm, notice, newId, preferences } = options;
@@ -18,12 +21,24 @@ export function mountEditor(root, options) {
     const jump = options.focusId;
     if (jump) options.assertActive?.();
     const settings = preferences?.read()?.value;
+    const scope = options.draftScope?.key;
+    const cached = panels.get(root);
+    const prior = !readOnly && !jump && options.panelRole === undefined &&
+        cached?.signal === signal && cached.scope === scope ? cached : undefined;
+    const inputs = prior?.inputs ?? new Map(), grants = new Map();
+    if (!prior) {
+        cached?.inputs.clear();
+        panels.delete(root);
+    }
+    let mode = prior?.mode ?? (!readOnly && !jump && Object.hasOwn(roles, options.panelRole) ? options.panelRole : '');
+    const matches = (item, prefs = settings) => !mode || ruleFor(item, prefs).role === mode;
     const remembered = !readOnly && settings?.focus;
     const linked = jump && privateCopies(settings)?.has(jump) === false &&
         (options.saved ?? value).items.some(item => item.id === jump) && items.find(item => item.id === jump);
-    const first = jump ? linked : items.find(item => item.id === remembered) || items[0];
-    const expanded = new Set(first ? [first.id] : []);
-    let disposed = false, edition = 0, renderId = 0, searchId = 0, pending = false;
+    const first = jump ? linked : items.find(item => item.id === remembered && matches(item)) || items.find(matches);
+    const expanded = new Set(prior ? items.filter(item => prior.expanded.has(item.id)).map(item => item.id) : []);
+    if (first && !items.some(item => matches(item) && expanded.has(item.id))) expanded.add(first.id);
+    let disposed = false, edition = 0, renderId = 0, searchId = 0, pending = false, picker;
     let connected = root.isConnected === true;
     const live = () => {
         if (root.isConnected) connected = true;
@@ -60,6 +75,7 @@ export function mountEditor(root, options) {
     }
     function closeSearch() {
         searchId++;
+        picker = undefined;
         selection.hidden = true;
         selection.replaceChildren();
     }
@@ -85,9 +101,55 @@ export function mountEditor(root, options) {
     }
 
     const page = add(root, 'section', undefined, 'stack', 'editor');
+    const tabs = add(page, 'div', undefined, 'row');
+    const tabsByMode = new Map(), actions = new Map(), views = new Map();
+    for (const [role, label] of Object.entries(readOnly ? {} : { '': '全部副本', ...roles })) {
+        const tab = add(tabs, 'button', label, 'quiet stretch', 'view-' + (role || 'all'));
+        tab.type = 'button';
+        tabsByMode.set(role, tab);
+        tab.onclick = () => selectPanel(role);
+    }
+    function selectPanel(role) {
+        if (!live() || !tabsByMode.has(role)) return;
+        mode = role;
+        browse(true);
+    }
+    const switcher = add(page, 'select', undefined, undefined, 'switch');
+    switcher.setAttribute('aria-label', '定位已有资料');
+    switcher.onchange = () => {
+        if (!live()) return;
+        const view = views.get(switcher.value);
+        if (view && !view.card.hidden) locate(view);
+        switcher.value = '';
+    };
+    function locate(view) {
+        view.open();
+        view.card.scrollIntoView?.({ block: 'start' });
+    }
+    function browse(openFirst = false) {
+        if (!readOnly) panels.set(root, { signal, mode, expanded, scope, inputs });
+        for (const [role, tab] of tabsByMode) tab.setAttribute('aria-pressed', String(mode === role));
+        for (const [role, row] of actions) row.hidden = role !== mode;
+        switcher.replaceChildren();
+        add(switcher, 'option', '定位已有' + (roles[mode] || '资料')).value = '';
+        const visible = [], prefs = preferences?.read()?.value;
+        for (const item of items) {
+            const view = views.get(item.id);
+            if (!view) continue;
+            view.card.hidden = !matches(item, prefs);
+            if (view.card.hidden) continue;
+            visible.push(view);
+            view.option = add(switcher, 'option', view.label());
+            view.option.value = item.id;
+        }
+        switcher.hidden = !visible.length;
+        if (openFirst && !visible.some(v => v.card.open)) visible[0]?.open();
+    }
     if (!readOnly) {
-        const create = add(page, 'div', undefined, 'row');
-        const load = add(page, 'div', undefined, 'row');
+        const all = add(page, 'div', undefined, 'stack');
+        actions.set('', all);
+        const create = add(all, 'div', undefined, 'row');
+        const load = add(all, 'div', undefined, 'row');
         for (const [kind, label] of Object.entries(kinds)) {
             button(create, '新建' + label, 'add-' + kind, () => {
                 insert({ id: newId(), kind, title: '', text: '', origin: null, baseline: null });
@@ -98,6 +160,16 @@ export function mountEditor(root, options) {
             }
         }
         load.hidden = !load.childElementCount;
+        for (const [role, label] of Object.entries(roles)) {
+            const bar = add(page, 'div', undefined, 'row');
+            actions.set(role, bar);
+            button(bar, '新建' + label, 'new-panel-' + role, () => {
+                insert({ id:newId(), kind:role, title:'', text:'', origin:null, baseline:null, sheet:createSheet('', newId) });
+            }, 'stretch');
+            if (!host?.listSources) continue;
+            if (role === 'character') button(bar, '从角色卡建面板', 'panel-card', () => search('character', role), 'quiet');
+            button(bar, '从世界书建' + label, 'panel-book-' + role, () => search('world', role), 'quiet');
+        }
         add(page, 'p', '仅修改本聊天的副本，不会改写原卡或世界书。', 'muted');
     }
     const selection = add(page, 'section', undefined, 'panel stack', 'sources');
@@ -130,13 +202,23 @@ export function mountEditor(root, options) {
         update();
         if (live()) render();
     }
-    async function search(kind) {
+    async function search(kind, role = '') {
+        if (picker?.picks.size) {
+            if (picker.role === role && picker.kind === kind) {
+                selection.scrollIntoView?.({ block:'start' });
+                return;
+            }
+            const before = picker, ids = [...before.picks.keys()];
+            if (!await approve({title:'切换导入来源？', description:'将清空当前批次的 ' + ids.length +
+                ' 条勾选。已加入草稿的内容保留。', accept:'切换来源'})) return;
+            if (picker !== before || picker.picks.size !== ids.length || ids.some(id => !picker.picks.has(id))) return;
+        }
         const ticket = ++searchId;
         const current = () => live() && ticket === searchId;
         selection.replaceChildren();
         selection.hidden = false;
         const bar = add(selection, 'div', undefined, 'row');
-        add(bar, 'h3', '选择' + (kind === 'world' ? '世界资料' : '角色卡'), 'stretch');
+        add(bar, 'h3', '选择' + (kind === 'world' ? '世界资料' : '角色卡') + (role ? ' · 创建' + roles[role] : ''), 'stretch');
         button(bar, '取消', 'cancel-import', closeSearch, 'quiet');
         const results = add(selection, 'div', undefined, 'stack');
         const tip = add(results, 'p', '正在读取本聊天的来源…', 'muted');
@@ -144,27 +226,52 @@ export function mountEditor(root, options) {
         chooser.hidden = true;
         const filter = add(results, 'input', undefined, undefined, 'filter');
         filter.type = 'text';
-        filter.placeholder = '搜索名称或来源';
+        filter.placeholder = '搜索名称、来源或正文';
         filter.setAttribute('aria-label', filter.placeholder);
         filter.hidden = true;
-        const picks = new Map(), people = new Set(), origin = new WeakMap();
+        const picks = new Map(), people = new Set(), origin = new WeakMap(), queries = new Map();
+        picker = { kind, role, picks };
         const batch = kind === 'world' && button(results, '批量预览', 'batch', importBatch);
         if (batch) batch.disabled = true;
+        const bulk = batch && add(results, 'div', undefined, 'row');
+        const count = batch && add(results, 'small', '', 'muted', 'pick-count');
         const options = add(results, 'div', undefined, 'stack');
-        let limit = 20, rows = [], epoch = 0;
+        let limit = 20, rows = [], epoch = 0, activeBook = '';
+        const isPerson = row => kind === 'world' && (role === 'character' || people.has(row.id));
+        const matchesFilter = row => {
+            const term = filter.value.trim().toLowerCase();
+            return !term || [row.title, row.source, row.text].some(part => part.toLowerCase().includes(term));
+        };
+        if (batch) {
+            button(bulk, '勾选全部匹配', 'pick-all', () => {
+                for (const row of rows) if (matchesFilter(row) && !findCopy(row)) picks.set(row.id, row);
+                fill();
+            }, 'quiet');
+            button(bulk, '取消匹配勾选', 'pick-remove', () => {
+                for (const row of rows) if (matchesFilter(row)) picks.delete(row.id);
+                fill();
+            }, 'quiet');
+            button(bulk, '清空勾选', 'pick-clear', () => { picks.clear(); fill(); }, 'quiet');
+        }
         function countPicks() {
             if (!batch) return;
             batch.textContent = '批量预览 · ' + picks.size;
             batch.disabled = !picks.size;
+            const matching = rows.filter(matchesFilter);
+            const hidden = picks.size - matching.filter(row => picks.has(row.id)).length;
+            count.textContent = '匹配 ' + matching.length + ' / ' + rows.length + ' · 已选 ' + picks.size +
+                '，其中其他书或已筛掉 ' + hidden + ' 项';
         }
         async function openBook(book) {
             if (!current()) return;
             const request = ++epoch;
-            filter.value = '';
+            activeBook = book?.key ?? '';
+            filter.value = queries.get(activeBook) ?? '';
             filter.hidden = true;
             rows = [];
             limit = 20;
             options.replaceChildren();
+            countPicks();
             tip.textContent = '正在读取来源…';
             let pageRows;
             try { pageRows = await list(kind, undefined, book); }
@@ -188,7 +295,7 @@ export function mountEditor(root, options) {
             tip.textContent = (book ? book.name + ' · ' : '') +
                 (rows.length ? '点选来源可预览全文，确认后加入草稿。' : '没有可导入的' + kinds[kind] + '。') +
                 (stale ? '已移除 ' + stale + ' 个失效选择。' : '');
-            filter.hidden = rows.length <= 5;
+            filter.hidden = !rows.length;
             if (rows.length) fill();
         }
         async function start() {
@@ -222,10 +329,10 @@ export function mountEditor(root, options) {
         function fill() {
             if (!current()) return;
             options.replaceChildren();
-            const term = filter.value.trim().toLowerCase();
+            countPicks();
             let count = 0;
             for (const [index, row] of rows.entries()) {
-                if (term && !(row.title + ' ' + row.source).toLowerCase().includes(term)) continue;
+                if (!matchesFilter(row)) continue;
                 if (++count > limit) {
                     button(options, '显示更多', 'more', () => { limit += 20; fill(); }, 'quiet');
                     break;
@@ -245,17 +352,19 @@ export function mountEditor(root, options) {
                         else picks.delete(row.id);
                         countPicks();
                     };
-                    const mode = add(actions, 'label', undefined, 'check');
-                    const person = add(mode, 'input', undefined, undefined, 'as-person-' + index);
-                    person.type = 'checkbox';
-                    person.setAttribute('aria-label', row.source + ' · ' + row.title + '作为人物面板');
-                    person.checked = people.has(row.id);
-                    add(mode, 'span', '作为人物面板');
-                    person.onchange = () => {
-                        if (!current() || !options.contains(person)) return;
-                        if (person.checked) people.add(row.id);
-                        else people.delete(row.id);
-                    };
+                    if (!role) {
+                        const wrap = add(actions, 'label', undefined, 'check');
+                        const person = add(wrap, 'input', undefined, undefined, 'as-person-' + index);
+                        person.type = 'checkbox';
+                        person.setAttribute('aria-label', row.source + ' · ' + row.title + '作为人物面板');
+                        person.checked = people.has(row.id);
+                        add(wrap, 'span', '作为人物面板');
+                        person.onchange = () => {
+                            if (!current() || !options.contains(person)) return;
+                            if (person.checked) people.add(row.id);
+                            else people.delete(row.id);
+                        };
+                    }
                 }
                 const duplicate = known && sameSource(known, row);
                 const label = duplicate ? '已导入' : known ? '来源有更新' : '预览';
@@ -264,30 +373,42 @@ export function mountEditor(root, options) {
                 buttonRow.style.alignItems = 'stretch';
                 add(buttonRow, 'span', row.title + ' · ' + label);
                 add(buttonRow, 'span', row.source + ' · ' + excerpt(row.text), 'muted');
-                buttonRow.disabled = !!duplicate;
+                buttonRow.disabled = !!duplicate || (!!role && !!known);
+                if (role && known) button(entry, '查看已有副本', 'existing-' + index, () => {
+                    const view = views.get(known.id);
+                    if (!view || !items.includes(known)) return;
+                    mode = ruleFor(known, preferences?.read()?.value).role;
+                    browse();
+                    locate(view);
+                }, 'quiet');
             }
             if (!count) add(options, 'p', '没有匹配的来源。', 'muted');
         }
-        filter.oninput = () => { limit = 20; fill(); };
+        filter.oninput = () => {
+            queries.set(activeBook, filter.value);
+            limit = 20;
+            fill();
+        };
         await start();
 
         function personSheet(row) {
             try { return createSheet(row.text, newId); }
             catch (error) {
-                throw Error('“' + row.title + '”无法分区。' + error.message + ' 可取消人物面板选项后先导入纯文本。');
+                throw Error('“' + row.title + '”无法分区。' + error.message + ' 可在全部副本中先导入纯文本。');
             }
         }
         function asCopy(row, sheet) {
             const item = copyOf(row, newId());
-            if (sheet) Object.assign(item, { asPerson: true, sheet });
+            if (sheet) item.sheet = sheet;
+            if (isPerson(row)) item.asPerson = true;
             return item;
         }
         async function importBatch() {
             const version = edition, request = epoch, chosen = [...picks.values()];
-            const sheets = new Map(chosen.filter(row => people.has(row.id)).map(row => [row, personSheet(row)]));
+            const sheets = new Map(chosen.filter(row => role || isPerson(row)).map(row => [row, personSheet(row)]));
             if (!chosen.length || !await approve({ title: '导入 ' + chosen.length + ' 份世界资料？',
-                description: '全部核对无误后一起加入草稿。人物面板仍来自世界书，默认不参与联动。',
-                preview: chosen.map(row => (sheets.has(row) ? '人物面板' : '世界资料') + ' · ' +
+                description: '全部核对无误后一起加入草稿。保留世界书来源，面板默认不参与联动。',
+                preview: chosen.map(row => (roles[role] || (sheets.has(row) ? '人物面板' : '世界资料')) + ' · ' +
                     row.source + '\n' + preview(row)).join('\n\n'), accept: '批量导入' })) return;
             if (!current() || request !== epoch) return;
             let verified;
@@ -299,7 +420,7 @@ export function mountEditor(root, options) {
             if (!current() || request !== epoch) return;
             const fresh = new Map(verified.map(row => [row.id, row]));
             if (version !== edition || chosen.length !== picks.size ||
-                chosen.some(row => picks.get(row.id) !== row || people.has(row.id) !== sheets.has(row) ||
+                chosen.some(row => picks.get(row.id) !== row || (!role && people.has(row.id) !== sheets.has(row)) ||
                     findCopy(row) || !sameRow(row, fresh.get(row.id))))
                 throw Error('所选资料或来源变化，整批未导入。');
             const added = chosen.map(row => asCopy(row, sheets.get(row)));
@@ -314,19 +435,19 @@ export function mountEditor(root, options) {
 
         async function choose(row, known) {
             const version = edition, request = epoch;
-            const person = people.has(row.id);
-            const sheet = person ? personSheet(row) : null;
+            const person = isPerson(row);
+            const sheet = role || person ? personSheet(row) : null;
             const allowed = await approve({
-                title: known ? '更新这份副本？' : person ? '从世界书创建人物面板？' : '导入' + kinds[kind] + '副本？',
+                title: known ? '更新这份副本？' : role ? '创建' + roles[role] + '？' : person ? '从世界书创建人物面板？' : '导入' + kinds[kind] + '副本？',
                 description: row.source + (known
                     ? '。更新将替换本地内容、分区和导入时的原文。若要保留手改，请在副本中仅刷新匹配原文。'
-                    : person ? '。创建人物分区，保留世界书来源。联动默认关闭，不会修改角色卡。'
+                    : sheet ? '。创建面板分区，保留原件来源。联动默认关闭，不会修改原件。'
                     : '。保存下方名称、正文和来源信息。后续修改不会自动同步。'),
                 preview: known ? '目前的副本\n' + preview(known) + '\n\n新的原文\n' + preview(row) : preview(row),
                 dangerous: !!known, accept: known ? '替换副本' : '加入草稿',
             });
             if (!allowed || !current() || request !== epoch) return;
-            if (people.has(row.id) !== person) throw Error('资料用途已变化，请重新核对。');
+            if (isPerson(row) !== person) throw Error('资料用途已变化，请重新核对。');
             // Confirmation is only valid for the exact source displayed. Reordering is harmless.
             const check = ++epoch;
             const valid = () => current() && check === epoch;
@@ -335,7 +456,10 @@ export function mountEditor(root, options) {
             let fresh;
             try { fresh = (await list(kind, [row.id])).find(candidate => candidate.id === row.id); }
             catch (error) {
-                if (valid()) tip.textContent = error?.message || '核对失败，未导入。';
+                if (valid()) {
+                    tip.textContent = error?.message || '核对失败，未导入。';
+                    fill();
+                }
                 return;
             }
             if (!valid()) return;
@@ -383,6 +507,13 @@ export function mountEditor(root, options) {
         const prefs = preferences?.read()?.value;
         const current = () => live() && mount === renderId;
         cards.replaceChildren();
+        views.clear();
+        const retained = new Set(items.map(item => item.id));
+        for (const id of inputs.keys()) if (!retained.has(id)) {
+            inputs.delete(id);
+            grants.delete(id);
+        }
+        if (focus && !matches(focus, prefs)) mode = '';
         if (mount === 1 && jump && !linked) {
             add(cards, 'p', '该副本已不存在或不再允许从桌面查看，请重新选择。', 'notice', 'missing-focus');
         }
@@ -393,8 +524,15 @@ export function mountEditor(root, options) {
             const card = add(cards, 'details', undefined, 'panel', 'card-' + i);
             const summary = add(card, 'summary', undefined, undefined, 'toggle-' + i);
             const body = add(card, 'div', undefined, 'stack');
+            const view = {
+                card,
+                label: () => (i + 1) + ' · ' + nameOf(item) + ' · ' + (item.origin?.source || type),
+                open() { expanded.add(item.id); card.open = true; draw(); },
+            };
+            views.set(item.id, view);
             let title, text, restore, hint;
             function refresh() {
+                if (view.option) view.option.textContent = view.label();
                 const pending = item.pending && item.pending.key === options.draftScope?.key;
                 summary.textContent = type + ' · ' + nameOf(item) + (modified(item) ? ' · 已改动' : '') +
                     (pending ? ' · 有待核对结果' : '');
@@ -431,7 +569,7 @@ export function mountEditor(root, options) {
                         };
                     }
                 }
-                panel(body, { ...options, signal: requests.signal, add, button, block, approve, item, index: i, active: current, update,
+                panel(body, { ...options, inputs, grants, signal: requests.signal, add, button, block, approve, item, index: i, active: current, update,
                     redraw: () => render(), edition: () => edition, refreshText() {
                         if (text) text.value = item.text;
                         refresh();
@@ -470,14 +608,21 @@ export function mountEditor(root, options) {
             }
             if (item === focus) title?.focus();
         });
+        browse();
     }
     function dispose() {
         if (disposed) return;
         disposed = true;
         requests.abort();
+        grants.clear();
+        if (signal.aborted && panels.get(root)?.inputs === inputs) {
+            inputs.clear();
+            panels.delete(root);
+        }
         signal.removeEventListener('abort', dispose);
         page.remove();
     }
+    dispose.selectPanel = selectPanel;
     signal.addEventListener('abort', dispose, { once: true });
     render();
     return dispose;

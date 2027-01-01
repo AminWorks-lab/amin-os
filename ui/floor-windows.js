@@ -3,13 +3,37 @@ const widths = ['100%', '75%', '50%'];
 const heights = ['min(58vh, 560px)', 'min(80vh, 850px)', 'none'];
 const alignments = ['0 auto 0 0', '0 auto', '0 0 0 auto'];
 
-export function floorWindows(anchor, services, reflect, openApp) {
+export function floorWindows(anchor, services, reflect, openApp, report, onEmpty) {
     const doc=anchor.ownerDocument, records=new Map();
-    let group;
+    let group,batch;
     const expanded=id=>records.get(id)?.expanded() ?? false;
+    function updateBatch() {
+        if (records.size<2) {
+            if (batch && anchor.contains(batch)) batch.remove();
+            return;
+        }
+        if (!batch) {
+            batch=doc.createElement('button');
+            batch.type='button';
+            batch.dataset.testid='floor-panels';
+            batch.onclick=()=>{
+                if (!anchor.contains(batch)) return;
+                const hide=!group.hidden;
+                try {
+                    if (!hide) for (const record of records.values()) record.check();
+                    for (const record of records.values()) record.setHidden(hide);
+                } catch(error) {report(error);}
+            };
+        }
+        const label=(group.hidden?'展开本楼面板':'收起本楼面板')+' · '+records.size;
+        if (batch.textContent!==label) batch.textContent=label;
+        batch.setAttribute('aria-expanded',String(!group.hidden));
+        if (!anchor.contains(batch)) anchor.append(batch);
+    }
     function update(id) {
         if (group) group.hidden=![...records.values()].some(r=>!r.host.hidden);
         reflect(id, expanded(id));
+        updateBatch();
     }
     function close(record) {
         if (records.get(record.app.id)!==record) return;
@@ -17,14 +41,16 @@ export function floorWindows(anchor, services, reflect, openApp) {
         record.control.abort();
         try { record.release?.(); } finally {
             record.host.remove();
-            if (!records.size) {group?.remove();group=null;}
+            if (!records.size) {group?.remove();group=null;onEmpty?.();}
             update(record.app.id);
         }
     }
-    async function open(app,floor,prefs) {
+    async function open(app,floor,prefs,checkLatest) {
         floor.assertActive();
         const existing=records.get(app.id);
         if (existing) {
+            if (checkLatest) return existing.ready ? existing : null;
+            if (!existing.expanded()) existing.check();
             existing.toggle();
             return;
         }
@@ -66,9 +92,18 @@ export function floorWindows(anchor, services, reflect, openApp) {
         const record={app,host,control:new AbortController(), check:floor.assertActive,
             single:app.floor?.single || floor.latest && app.stores?.includes('progress'),
             expanded:()=>!host.hidden && !content.hidden,
-            toggle(){
-                host.hidden=record.expanded();
+            toggle(){record.setHidden(record.expanded());},
+            setHidden(hidden){
+                host.hidden=hidden;
                 fold(false);
+            },
+            locate(){
+                if (record.control.signal.aborted || !host.isConnected) return false;
+                record.check();
+                record.setHidden(false);
+                title.focus({preventScroll:true});
+                pane.scrollIntoView?.({block:'start',inline:'nearest'});
+                return true;
             }};
         const button=(key,text,fn)=>{
             const b=add(bar,'button','quiet',text);
@@ -90,6 +125,19 @@ export function floorWindows(anchor, services, reflect, openApp) {
             align=(align+1)%alignments.length;
             pane.style.margin=alignments[align];position.textContent=['靠左','居中','靠右'][align];
         });
+        if (app.floor && openApp) {
+            const desktop=button('desktop','桌面版',async()=>{
+                if (desktop.disabled) return;
+                desktop.disabled=true;
+                try {
+                    record.check();
+                    await openApp(app.id);
+                } catch(error) {
+                    if (!record.control.signal.aborted) report(error);
+                } finally {desktop.disabled=false;}
+            });
+            desktop.title='打开桌面应用，不转交本楼正文或临时输入';
+        }
         const collapse=button('fold','折叠',()=>fold(!content.hidden));
         function fold(hidden) {
             content.hidden=hidden;
@@ -138,12 +186,15 @@ export function floorWindows(anchor, services, reflect, openApp) {
                 };
                 await record.refresh();
             } else {
-                const action=app.floor.action==='play' ? undefined : app.floor.action;
+                const action=checkLatest || app.floor.action==='play' ? undefined : app.floor.action;
                 release=await session.mount(app.id,holder,{action,floor,inline:true},signal);
             }
             if (record.control.signal.aborted) {release?.();return;}
             record.release=release;
-            floor.assertActive();
+            if (checkLatest) checkLatest();
+            else floor.assertActive();
+            record.ready=true;
+            return record;
         } catch(error) {
             if (!record.control.signal.aborted) {close(record);throw error;}
         }
@@ -154,7 +205,8 @@ export function floorWindows(anchor, services, reflect, openApp) {
         host.dataset.zoom=String(override?.zoom || prefs?.zoom || 100);
     }
     return {
-        open,expanded,
+        open,expanded,updateBatch,
+        get size(){return records.size;},
         single(id) {const record=records.get(id);return record?.single ? record : null;},
         close,
         refreshSummary(){void records.get('summary')?.refresh?.();},

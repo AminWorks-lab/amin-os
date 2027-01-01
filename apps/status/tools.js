@@ -83,6 +83,16 @@ export function mountTools(ctx) {
                 apply(result);
             });
         }
+        if (saved.groups.length) button(row, '用已存进度更新此模板', 'template-update', async () => {
+            const replacement = namedTemplate(selected.name, saved);
+            const ok = await confirm({ title: '更新模板“' + selected.name + '”？',
+                description: '仅替换本聊天中的这份模板。未保存的编辑不会带入。',
+                preview: '原模板\n' + describe(selected.data) + '\n\n新模板\n' + describe(saved),
+                accept: '更新模板', dangerous: true });
+            if (!ok || !active() || !library.contains(picker) || !data.templates.includes(selected)) return;
+            await save({ templates: data.templates.map(item => item === selected ? replacement : item) });
+            if (active()) render(replacement);
+        });
         button(row, '导出 JSON', 'template-export', () => {
             transfer.value = exportTemplate(selected);
             selectText(transfer);
@@ -98,13 +108,14 @@ export function mountTools(ctx) {
     render();
     const rulesRoot = section('生成和更新规则', 'rules');
     const assistant = mountAssistant(ui);
-    mountRules({ ...ui, root: rulesRoot, invalidate: assistant.invalidate });
+    mountRules({ ...ui, root: rulesRoot, invalidate: assistant.invalidate, renderRoles: assistant.renderRoles });
     return assistant;
 }
 
-function mountRules({ root, add, button, control, check, show, confirm, data, save, active, invalidate, selectText, bind, notice }) {
+function mountRules({ root, add, button, control, check, show, confirm, data, save, active, invalidate, renderRoles, selectText, bind, notice }) {
     const phases = { both: '初建和更新', create: '初建（含补缺和重建）', update: '更新已存字段' };
     add(root, 'p', 'muted', '', '仅本聊天使用。角色名留空为通用规则，专属规则按名称精确匹配、优先适用。支持 {{user}} 和 {{char}}。');
+    const choices = add(root, 'div', 'stack');
     const list = add(root, 'div', 'stack');
     const title = control(root, '标题', 'rule-title');
     const role = control(root, '限定角色名（通用规则留空）', 'rule-role');
@@ -115,7 +126,7 @@ function mountRules({ root, add, button, control, check, show, confirm, data, sa
     const mode = control(root, '应用阶段', 'rule-mode', 'select', Object.entries(phases));
     const body = control(root, '规则内容', 'rule-body', 'textarea');
     const enabled = check(root, '生效', 'rule-enabled', true);
-    let editing;
+    let editing, filter = null;
     function reset() {
         title.value = role.value = body.value = '';
         mode.value = 'both';
@@ -130,7 +141,7 @@ function mountRules({ root, add, button, control, check, show, confirm, data, sa
         }
         invalidate();
         await save({ rules });
-        if (active()) { reset(); render(); }
+        if (active()) { reset(); render(); renderRoles(); }
     }
     const submit = button(root, '新增规则', 'rule-save', () => {
         const item = { title: title.value.trim(), body: body.value.trim(), role: role.value.trim(),
@@ -157,22 +168,38 @@ function mountRules({ root, add, button, control, check, show, confirm, data, sa
         if (active()) notice('规则已导入，当前停用。');
     });
     function render() {
+        choices.replaceChildren();
+        const roles = ['', ...new Set(data.rules.map(row => row.role).filter(Boolean))];
+        if (!roles.includes(filter)) filter = null;
+        if (roles.length > 1) {
+            const picker = control(choices, '按角色查看规则', 'rule-filter', 'select',
+                [['', '全部规则'], ...roles.map((name, i) => [String(i), name || '仅通用规则'])]);
+            picker.value = filter === null ? '' : String(roles.indexOf(filter));
+            bind(picker, 'onchange', () => {
+                filter = picker.value === '' ? null : roles[Number(picker.value)];
+                render();
+            });
+        }
         list.replaceChildren();
         data.rules.forEach((row, i) => {
+            if (filter !== null && row.role !== filter) return;
             const card = add(list, 'details');
             add(card, 'summary', '', '', [row.enabled ? '生效' : '停用', row.role ? '仅角色 ' + row.role : '通用', phases[row.mode], row.title].join(' · '));
             show(card, row.body);
             const actions = add(card, 'div', 'row');
-            button(actions, '编辑', 'rule-edit-' + i, () => {
-                editing = row;
+            function load(copy) {
+                editing = copy ? undefined : row;
                 for (const [node, value] of [[title, row.title], [body, row.body], [role, row.role], [mode, row.mode]]) {
                     node.value = value;
                 }
-                enabled.checked = row.enabled;
+                if (copy) title.value += ' 副本';
+                enabled.checked = copy ? false : row.enabled;
                 displayScope();
-                submit.textContent = '保存修改';
+                submit.textContent = copy ? '新增规则' : '保存修改';
                 title.focus();
-            });
+            }
+            button(actions, '编辑', 'rule-edit-' + i, () => load(false));
+            button(actions, '复制为新规则', 'rule-copy-' + i, () => load(true));
             button(actions, '导出规则模板', 'rule-export-' + i, () => {
                 transfer.value = exportRule(row);
                 selectText(transfer);

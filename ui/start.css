@@ -99,6 +99,16 @@ button.launcher {
     color: var(--ink);
     background: var(--card);
 }
+.window[data-page=home] .desk-strip button.start-panel {
+    border-color: transparent;
+    background: transparent;
+    border-bottom: 2px solid #56a9e5;
+}
+.window[data-page=home] .desk-strip button.start-panel:is(:hover,:focus-visible) { background: #414141; }
+.window[data-page=home] .desk-strip:has(.start-edit[hidden]) .start-panel { display: none; }
+@container (max-width: 352px) {
+    .window[data-page=home] .desk-strip button { padding-inline: 5px; font-size: 12px; }
+}
 .window[data-page=home] .desk-strip + .desk-controls { margin-top: 14px; }
 .window[data-page=home] .desk-controls { position: relative; }
 .window[data-page=home] .desk-search {

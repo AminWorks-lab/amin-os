@@ -61,6 +61,7 @@ export function settings(parent, ui) {
                 const card = add(editors, 'section', undefined, 'panel stack');
                 const name = input(card, '改写者', 'actor-' + i, actor.name);
                 name.oninput = () => { actor.name = name.value.trim(); };
+                ui.suggestNames(card, name, 'actor-name-' + i);
                 choices.forEach(({node}, n) => {
                     const tick = check(card, (n + 1) + ' · ' + node.name, 'scope-' + i + '-' + n,
                         actor.sections.some(s => s.id === node.id));
@@ -118,6 +119,8 @@ export function settings(parent, ui) {
             preview: target.title + '\n' + summary(next) + ask, accept: '保存设置' });
         if (!ok || !active()) return;
         if (data !== JSON.stringify(next) || preferences.read().version !== snapshot.version || (!copying && sharing !== share.checked) ||
+            (!copying && remember && (updated.ask.by !== (remember.checked ? ui.actor.value.trim() : (prefs?.ask?.by ?? '')) ||
+                updated.ask.story !== story.checked)) ||
             (copying && other.value !== copying))
             throw Error('设置已变化，请重新打开并核对。');
         await preferences.write(updated, snapshot.version);

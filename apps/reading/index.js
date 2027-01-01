@@ -2,6 +2,7 @@ import { createPlayer, plan } from './speech.js';
 import { mountScript } from './script.js';
 import { mountService } from './service.js';
 import { mountHistory, sourceFor } from './history.js';
+import { readingPreferences } from './presets.js';
 
 function clean(value) {
     const number = (v, min, max, fallback = 1) => Number.isFinite(v) ? Math.min(max, Math.max(min, v)) : fallback;
@@ -192,11 +193,12 @@ export function activate(ctx) {
             status.textContent = state.message;
         };
         render();
-        const ui = { page, add, button, signal: view.signal, voice: ctx.voice };
-        const library = floor && ctx.voice?.history ? add(page, 'div', 'stack') : page;
-        const script = mountScript({ ...ui, floor, draft, edit, invalidate, preferences: ctx.preferences });
+        const ui = { page, add, button, signal: view.signal, voice: ctx.voice,
+            preferences: readingPreferences(ctx.preferences, view.signal) };
         const info = add(page, 'div', 'muted', '', 'availability');
+        const library = floor && ctx.voice?.history ? add(page, 'div', 'stack') : page;
         const settings = add(page, 'details', '', '', 'settings');
+        const script = mountScript({ ...ui, floor, draft, edit, invalidate });
         add(settings, 'summary', '', '语音引擎与对话、旁白设置');
         const panel = add(settings, 'div', 'stack panel');
         const engine = add(add(panel, 'label', 'field', '主动播放使用'), 'select', '', '', 'engine');

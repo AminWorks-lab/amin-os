@@ -1,12 +1,15 @@
 import {render} from './model.js';
 
-export function selectQuotes(items, budget = 4000) {
+export function selectQuotes(items, budget = 4000, included) {
     let text = '';
     const skipped = [];
     for(const source of items) {
         const next = (text ? '\n' : '') + '《' + source.title + '》' + source.text;
         if (next.length + text.length > budget) skipped.push(source.title);
-        else text += next;
+        else {
+            text += next;
+            included?.push({title:source.title,text:source.text});
+        }
     }
     return { text, skipped };
 }
@@ -131,10 +134,11 @@ export function researchBox(options, ui, take) {
                     const limit=Number(budget);
                     if(!Number.isInteger(limit)||limit<1||limit>4000){summary.textContent='引文预算请填 1 至 4000 的整数。';return;}
                     const selected=all.filter((_,i)=>chosen.has(i));
-                    const result=selectQuotes(selected,limit);
+                    const included=[];
+                    const result=selectQuotes(selected,limit,included);
                     summary.textContent='选中 '+selected.length+' 条 · 纳入 '+(selected.length-result.skipped.length)+' 条 · '+
                         result.text.length+' / '+limit+' 字'+(result.skipped.length?' · 超出预算未纳入 '+result.skipped.join('、'):'');
-                    return result;
+                    return {...result,included};
                 };
                 input(report,'budget','引文字符预算（含标题、网址）',budget,v=>{budget=v;plan();});
                 all.forEach((row,i)=>{
@@ -155,7 +159,7 @@ export function researchBox(options, ui, take) {
                     if(!await ask('预览实际引文',result.text,'采用引文',false,summary.textContent))return;
                     await guard?.verify();guard?.assertActive();check();
                     hits=null;opened=false;
-                    take(result.text,guard);
+                    take(result.text,guard,result.included);
                 });
             }
         }

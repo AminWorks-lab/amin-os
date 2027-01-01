@@ -308,6 +308,25 @@ export function mountEditor(root, options) {
                 await options.shortcuts.open(id, p.id, check);
             }, 'quiet');
         }
+        const canCheck = !readOnly && options.shortcuts?.list('number').some(row => row.id === 'check');
+        function checks(box, kind, key, number, index, verify) {
+            if (!canCheck) return;
+            const bar = add(box, 'div', '', '', 'row');
+            const prefix = kind === 'bound' ? 'check-bound-' : 'check-';
+            for (const [mode, label] of [['dnd', 'D20 检定'], ['coc', 'CoC 7 检定']]) {
+                button(bar, label, prefix + mode + '-' + index, async () => {
+                    const stillHere = ticket();
+                    function assertSource() {
+                        if (!stillHere() || active !== p.id || !page.contains(bar)) throw Error('当前人物已变化，请重新选择。');
+                        if (!options.saved || JSON.stringify(value) !== JSON.stringify(options.saved))
+                            throw Error('请先保存人物草稿，再发起检定。');
+                        verify?.();
+                    }
+                    assertSource();
+                    await options.shortcuts.open('check', p.id, assertSource, { kind, key, mode, expected: number });
+                }, 'quiet');
+            }
+        }
         const main = add(page, 'section', '', '', 'panel stack');
         function update(key, text) {
             p[key] = text;
@@ -338,6 +357,7 @@ export function mountEditor(root, options) {
             if (!readOnly) select(body, '类型', 'kind-' + i, [['text','文字'],['number','数字']], t.kind,
                 v => { t.kind = v; changed(); draw(); });
             field(body, '内容', 'value-' + i, t.value, v => { t.value = v; changed(); }, t.kind === 'number' ? 0 : 2);
+            if (t.kind === 'number') checks(body, 'trait', t.id, t.value, i);
         });
         collection(p, 'experiences', '经历', '经历', { when: '', text: '' }, (body, event, i) => {
             field(body, '时间（可选）', 'when-' + i, event.when, v => { event.when = v; changed(); });
@@ -345,7 +365,7 @@ export function mountEditor(root, options) {
         });
         if (p.links?.length || (!readOnly && options.batch?.open)) {
             const body = open(page, 'bindings', '世界状态数字 · ' + (p.links?.length ?? 0));
-            bindings(body, p, { add, button, field, select, changed, draw, remove, ticket, signal: frame.signal }, options);
+            bindings(body, p, { add, button, field, select, changed, draw, remove, ticket, checks, signal: frame.signal }, options);
         }
         excerpts(p);
         if (!readOnly) {

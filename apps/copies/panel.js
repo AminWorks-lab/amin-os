@@ -38,7 +38,31 @@ export function panel(parent, context) {
     }
     const saved = preferences?.read().value;
     const rule = ruleFor(item, saved);
-    const ui = { ...context, add, button, input, check, select, guard, rule };
+    const typed = context.inputs.get(item.id) ?? {};
+    if (!readOnly) context.inputs.set(item.id, typed);
+    function suggestNames(parent, target, key) {
+        const names = new Set();
+        const include = value => {
+            const name = typeof value === 'string' && value.trim();
+            if (name && name.length <= 100 && !/[\r\n\0]/.test(name)) names.add(name);
+        };
+        for (const copy of context.value.items) {
+            const prefs = ruleFor(copy, saved);
+            if (prefs.role === 'character') include(copy.title);
+            for (const editor of prefs.editors) include(editor.name);
+        }
+        include(saved?.ask?.by);
+        if (!names.size) return;
+        const list = select(parent, '填入已有姓名', key,
+            [['', '选择姓名（仍可手写）'], ...Array.from(names, name => [name, name])], '');
+        list.onchange = () => {
+            if (!active() || !names.has(list.value)) return;
+            target.value = list.value;
+            list.value = '';
+            target.oninput?.();
+        };
+    }
+    const ui = { ...context, typed, add, button, input, check, select, guard, rule, suggestNames };
     const sheet = item.sheet;
     if (!sheet) {
         pendingView(parent, ui);
@@ -63,9 +87,11 @@ export function panel(parent, context) {
     const only = check(toolbar, '只看变化', 'changes', false);
     const edit = !readOnly && check(toolbar, '编辑结构', 'edit', false);
     const defaultBy = typeof saved?.ask?.by === 'string' ? saved.ask.by : '';
-    const actor = !readOnly && input(parent, '本次改写署名（留空为用户手动，不授予权限）', 'by', defaultBy);
+    const actor = !readOnly && input(parent, '本次改写署名（留空为用户手动，不授予权限）', 'by', typed.by ?? defaultBy);
     if (actor) {
         actor.maxLength = 100;
+        actor.oninput = () => { if (active()) typed.by = actor.value; };
+        suggestNames(parent, actor, 'by-name');
         ui.actor = actor;
         ui.preferAppend = saved?.ask?.story === true;
     }

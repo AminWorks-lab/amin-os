@@ -127,6 +127,23 @@ export function manualOptions(parent, ui, { fields, host, check, initial, change
     details.ontoggle = state.onchange = query.oninput = changed;
     return {
         options, books, display,
+        loadRange(o) {
+            origin.value = o.origin;
+            delivery.value = o.delivery;
+            action.value = o.action;
+            position.value = o.position;
+            scene.checked = o.scene;
+            budget.checked = o.budget;
+            limit.disabled = !o.budget;
+            limit.value = String(o.limit);
+            for (const [id,item] of owners) item.via.value = o.via[id] ?? 'inherit';
+            for (const [id,toggle] of pins) toggle.checked = o.pinned.includes(id);
+            filter.value = query.value = '';
+            state.value = 'all';
+            filter.oninput();
+            books.clear();
+            describe();
+        },
         read() {
             const settings = options();
             const needsPreset = settings.origin === 'preset' || settings.delivery === 'preset' ||

@@ -54,6 +54,7 @@ export function createSettings(ui, parent, ctx, floor, initial, changed, signal,
         await saveSettings();
         if (!signal.aborted) settings.open = false;
     }, 'primary');
+    ui.button(actions, '载入本聊天设置', 'load-settings', ui.loadSettings, 'quiet');
     ui.button(actions, '返回候选', 'back', () => { settings.open = false; }, 'quiet');
     add(options, 'span', 'muted', '修改立即用于生成。记住设置只保存创作选项和当前风格选择，不保存草稿或触发朗读。预设正文请在预设库中保存。');
 

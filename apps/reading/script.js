@@ -1,6 +1,6 @@
 import { DEFAULT_QUOTES, quotePairs, sections, segments } from './speech.js';
 
-// Only the two parsing preferences survive a view. Corrections and exclusions
+// Only the two parsing preferences are stored here. Corrections and exclusions
 // belong to this copy, never to the source message or another candidate.
 export function mountScript({ page, floor, draft, add, button, edit, invalidate, preferences, signal }) {
     const source = add(page, 'label', 'field', floor ? '第 ' + (floor.index + 1) + ' 楼 · 只读' : '本聊天的朗读文本', 'source');
@@ -26,7 +26,7 @@ export function mountScript({ page, floor, draft, add, button, edit, invalidate,
         add(row, 'span', 'muted', '改动只在本窗口有效，聊天原文不变。');
     }
     const stored = preferences?.read();
-    let version = stored?.version ?? 0, rules = stored?.value?.quotes ?? DEFAULT_QUOTES;
+    let rules = stored?.value?.quotes ?? DEFAULT_QUOTES;
     try { quotePairs(rules); } catch { rules = DEFAULT_QUOTES; }
     const range = add(add(page, 'label', 'field', '朗读范围'), 'select', '', '', 'range');
     const ranges = { all: '全部', dialogue: '只读对话', narration: '只读旁白' };
@@ -44,8 +44,7 @@ export function mountScript({ page, floor, draft, add, button, edit, invalidate,
             while (pending && !signal.aborted) {
                 const value = pending;
                 pending = undefined;
-                const saved = await preferences.write(value, version);
-                version = saved.version;
+                await preferences.write(value);
             }
             if (!signal.aborted) receipt.textContent = '已记住本聊天的范围与引号。';
         } catch {

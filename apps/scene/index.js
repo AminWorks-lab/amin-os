@@ -123,12 +123,20 @@ export function mountEditor(root,options) {
         if(!v.places.length){note(page,'可以只记录一个地点，无需时钟或地图。');return;}
         const p=v.places.find(x=>x.id===chosen)||v.places[0];chosen=p.id;
         field(page,'选择场景','place',p.id,x=>{chosen=x;draw();},names(),true);
+        const leaving=p.id===v.current;
+        const shortcuts=row(page);
+        if(!leaving && v.current)button(shortcuts,'查看当前场景','current',()=>{chosen=v.current;draw();},'quiet',true);
+        if(!leaving)button(shortcuts,'进入此场景','enter',async()=>{
+            if(due(v).some(e=>e.place===p.id) && !await ask('仍有到期的离场变化','重访将结束本次离场。未确认的变化不会写入。','继续进入'))return;
+            apply(enter(v,p.id));
+        },'primary');
         const box=card(page,p.id===v.current?'当前场景':'已存场景');
         for(const [k,title] of Object.entries({name:'场景名称',description:'地点与描述',people:'已确认在场的人物',weather:'天气与环境',objects:'场景物件'})) {
             const input=field(box,title,k,p[k],change(x=>p[k]=x),k==='description'?'textarea':'input');
             if(k==='people')pickName(box,k,input,true);
         }
-        if(p.nodeId)note(box,'已关联地图地点 '+p.nodeId+'。单独切换场景不会移动地图。');
+        if(p.nodeId)note(box,'地图引用 · '+p.mapId+' / '+p.nodeId+'。单独切换场景不会移动地图。');
+        if(!readOnly)mapReference(box,p);
         field(box,'为正文提供该场景的已确认资料（仅当前场景）','share',p.share,change(x=>p.share=x),'checkbox');
         const actions=row(box);
         const route=!readOnly && options.shortcuts?.list('scene').find(r=>r.id==='travel');
@@ -142,17 +150,38 @@ export function mountEditor(root,options) {
             check();
             await options.shortcuts.open(route.id,p.id,check);
         },'quiet');
-        const leaving=p.id===v.current;
-        button(actions,leaving?'离开当前场景':'进入此场景','enter',async()=>{
-            if(!leaving && due(v).some(e=>e.place===p.id) && !await ask('仍有到期的离场变化','重访将结束本次离场。未确认的变化不会写入。','继续进入'))return;
-            apply(enter(v,leaving?'':p.id));
-        });
+        if(leaving)button(actions,'离开当前场景','enter',()=>apply(enter(v,'')));
         button(actions,'删除场景','delete',async()=>{
             if(v.plans.some(r=>r.place===p.id)||v.events.some(r=>r.place===p.id))throw Error('请先移动或移除引用该场景的日程和离场事件。');
             if(!await ask('删除场景',p.name,'删除',true))return;
             const next=structuredClone(v);next.places=next.places.filter(x=>x.id!==p.id);
             if(leaving)next.current='';chosen=next.current;apply(next);
         },'danger-text');
+    }
+    function mapReference(box,p) {
+        const refs=options.references;
+        const enabled=refs?.pickLocation && (refs.canPickLocation?.() ?? true);
+        if(!enabled && !p.nodeId)return;
+        const bar=row(box);
+        const prior=p.nodeId ? p.mapId+' / '+p.nodeId : '尚未关联';
+        function update(mapId,nodeId,name) {
+            options.assertActive?.();
+            const next=structuredClone(v);
+            Object.assign(next.places.find(x=>x.id===p.id),{mapId,nodeId});
+            apply(next,(name?'已关联「'+name+'」':'已解除地图关联')+'，请保存。地图位置和时间未改变。');
+        }
+        if(enabled)button(bar,p.nodeId?'更换地图地点':'关联地图地点','bind-location',async()=>{
+            const before=JSON.stringify(v);
+            const location=await refs.pickLocation({signal:options.signal});
+            if(!location || !active() || !page.contains(bar) || before!==JSON.stringify(v))return;
+            location.verify();
+            if(location.id===p.nodeId && location.mapId===p.mapId)return notice('已关联这个地点。');
+            // The single-choice location picker already confirmed this exact saved point.
+            update(location.mapId,location.id,location.name);
+        },'quiet');
+        if(p.nodeId)button(bar,'解除地图关联','unbind-location',async()=>{
+            if(await ask('解除场景与地图的关联？',p.name+' · '+prior,'解除关联'))update('','');
+        },'quiet');
     }
     function advanceBy(n,why) {
         const before=structuredClone(v),next=advance(v,n,why);

@@ -16,7 +16,7 @@ export function mountEditor(root, options) {
     let closed = false, busy = false;
     let dirty = !!options.dirty || (options.saved !== undefined && JSON.stringify(options.saved) !== JSON.stringify(value));
     let tab = sections.get(root) || 'items', owner = '', filter = '', limit = 30;
-    let focusCard;
+    let focusCard, search = '';
     if (options.focusId) {
         if (value.items.some(it => it.id === options.focusId)) tab = 'items';
         else if (value.accounts.some(a => a.id === options.focusId)) tab = 'accounts';
@@ -41,7 +41,7 @@ export function mountEditor(root, options) {
         const node = add(parent, 'button', title, cls, id);
         node.type = 'button';
         node.onclick = async () => {
-            if (busy || !active() || !page.contains(node)) return;
+            if (busy || !active() || !page.contains(node) || node.disabled || root.inert) return;
             busy = true;
             try { await run(); }
             catch (error) { if (active()) notice(error.message || '操作未完成，请核对内容。', true); }
@@ -220,6 +220,24 @@ export function mountEditor(root, options) {
             current.notice('已保存使用记录。请核对输入框，需要时从流水重试追加，不要再次使用。' + error.message, true);
         }
     }
+    function quickCounts(card, it, key) {
+        const charge = it.mode === 'charges' && it.quantity > 0;
+        if (it.worn || (!charge && it.slot && it.quantity)) return;
+        const current = charge ? it.charges : it.quantity;
+        const bar = add(card, 'div', '', 'row');
+        add(bar, 'span', charge ? '校正次数' : '校正库存', 'muted');
+        for (const delta of [-1, 1]) {
+            const next = current + delta;
+            const max = !charge && (it.slot || it.mode === 'charges') ? 1 : 999999999;
+            const changeCount = button(bar, key + (delta < 0 ? '-minus' : '-plus'),
+                (delta < 0 ? '−1' : '+1') + (charge ? ' 次' : ' 件'), () => {
+                    options.assertActive?.();
+                    run(charge ? { type: 'charge', id: it.id, count: next, reason: '快捷校正' }
+                        : { type: 'stock', id: it.id, quantity: next, reason: '快捷校正' });
+                }, 'quiet');
+            changeCount.disabled = next < 0 || next > max;
+        }
+    }
     function itemCard(it, i) {
         if (owner && it.owner !== owner) return;
         const key = 'item-' + i, id = it.id;
@@ -229,8 +247,9 @@ export function mountEditor(root, options) {
         if (it.locked) add(card, 'div', '联动已锁定', 'muted');
         if (readOnly) {
             if (it.action) add(card, 'p', it.action);
-            return;
+            return card;
         }
+        quickCounts(card, it, key);
         if (it.slot && it.quantity) {
             const old = value.items.find(other => other.worn && other.owner === it.owner &&
                 other.slot === it.slot && other.layer === it.layer);
@@ -276,6 +295,7 @@ export function mountEditor(root, options) {
         button(edit, key + '-apply', '应用修改', () => run({ type: 'profile', id, data: read() }));
         button(edit, key + '-remove', '移除物品', () => destructive('移除「' + it.name + '」？',
             '将从 ' + it.owner + ' 的背包移除 ' + it.quantity + ' 件。既有流水保留。', { type: 'remove', id }), 'danger-text');
+        return card;
     }
     function accounts(person) {
         if (!readOnly) {
@@ -384,7 +404,25 @@ export function mountEditor(root, options) {
         if (tab === 'items') {
             if (!readOnly) button(page, 'add-item', '登记物品', () => create(fresh));
             if (!value.items.length) add(page, 'p', '登记随身物品，或在模板中选择常用道具。', 'muted');
-            value.items.forEach(itemCard);
+            if (value.items.length) {
+                const query = field(page, 'search', '查找物品、持有人、部位或外观', search);
+                const count = add(page, 'span', '', 'muted', 'matches');
+                const cards = value.items.map(itemCard);
+                query.oninput = () => {
+                    if (!active() || !page.contains(query)) return;
+                    search = query.value;
+                    const term = search.trim().toLowerCase();
+                    let matches = 0;
+                    cards.forEach((card, i) => {
+                        if (!card) return;
+                        const it = value.items[i];
+                        card.hidden = ![it.name, it.owner, it.slot, it.appearance].some(s => s.toLowerCase().includes(term));
+                        if (!card.hidden) matches++;
+                    });
+                    count.textContent = '匹配 ' + matches + ' 条记录';
+                };
+                query.oninput();
+            }
         } else if (tab === 'accounts') accounts(accountFor);
         else if (tab === 'templates') templates();
         else journal();

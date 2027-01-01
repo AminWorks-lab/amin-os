@@ -18,7 +18,8 @@ export function sourceFor(floor, selected) {
 function describe(item) {
     const { floorIndex, messageId, candidateId, version } = item.source ?? {};
     const floor = Number.isInteger(floorIndex) ? '原第 ' + (floorIndex + 1) + ' 楼' : '独立朗读';
-    return [floor, messageId != null && '消息 ' + messageId, candidateId != null && '候选 ' + candidateId,
+    return [floor, item.position && '第 ' + item.position + ' 段 / 共 ' + item.total + ' 段',
+        messageId != null && '消息 ' + messageId, candidateId != null && '候选 ' + candidateId,
         version && '稿件 ' + version, item.temporary && '仅本次会话'].filter(Boolean).join(' · ');
 }
 
@@ -28,7 +29,7 @@ export function mountHistory({ page, library = page, floor, voice, add, button, 
     // host/floors.js uses numeric swipe positions when no stable marker exists.
     const marked = typeof floor?.candidateId === 'string' && !!floor.candidateId.trim() &&
         typeof floor.messageId === 'string' && !!floor.messageId.trim();
-    let candidateOnly = marked;
+    let candidateOnly = marked, batch;
     const details = add(library, 'details', '', '', 'history');
     add(details, 'summary', '', marked ? '本条候选录音与本聊天音频库' : '本聊天的本机音频库');
     const layout = add(details, 'div', 'stack');
@@ -44,6 +45,7 @@ export function mountHistory({ page, library = page, floor, voice, add, button, 
         }
         function choose(value) {
             candidateOnly = value;
+            batch = undefined;
             indicate();
             limit = 15;
             show();
@@ -58,7 +60,20 @@ export function mountHistory({ page, library = page, floor, voice, add, button, 
     search.type = 'search';
     search.placeholder = '查文字、原楼层、候选、稿件或声线';
     search.setAttribute('aria-label', search.placeholder);
+    const type = add(actions, 'select', '', '', 'history-type');
+    type.setAttribute('aria-label', '录音分类');
+    for (const [key, label] of [['all','全部分类'],['dialogue','只看对话'],['narration','只看旁白']]) {
+        add(type, 'option', '', label).value = key;
+    }
+    type.value = 'all';
+    type.onchange = () => { limit = 15; show(); };
     button(actions, '刷新', 'history-refresh', refresh);
+    const reset = button(actions, '全部批次', 'history-reset', () => {
+        batch = undefined;
+        limit = 15;
+        show();
+    });
+    reset.hidden = true;
     const receipt = add(layout, 'span', 'muted', '', 'history-status');
     receipt.setAttribute('role', 'status');
     const list = add(layout, 'div', 'stack');
@@ -102,14 +117,18 @@ export function mountHistory({ page, library = page, floor, voice, add, button, 
         if (!current()) return;
         list.replaceChildren();
         const term = search.value?.trim().toLowerCase();
+        reset.hidden = !batch;
         const found = items.filter(item => {
+            if ((batch && item.batch !== batch) || (type.value !== 'all' && item.type !== type.value)) return false;
             if (candidateOnly && (item.source?.messageId !== floor.messageId ||
                 item.source?.candidateId !== floor.candidateId)) return false;
             return !term || [describe(item), item.text, item.voiceName, PROVIDERS[item.provider], item.emotion]
                 .join(' ').toLowerCase().includes(term);
         });
-        receipt.textContent = found.length ? '共 ' + found.length + ' 段' :
-            term ? '没有匹配的音频。' : candidateOnly ? '未找到本条候选的录音，可切换到「本聊天」查找。' :
+        if (batch) found.sort((a, b) => a.position - b.position);
+        receipt.textContent = found.length ? (batch ? '本批按原稿顺序 · ' + found.length + ' 条录音' : '共 ' + found.length + ' 段') :
+            term || batch || type.value !== 'all' ? '没有匹配的音频。' :
+                candidateOnly ? '未找到本条候选的录音，可切换到「本聊天」查找。' :
                 '还没有本机音频。浏览器本机朗读不生成文件。';
         more.hidden = found.length <= limit;
         for (const [i, item] of found.slice(0, limit).entries()) {
@@ -124,20 +143,28 @@ export function mountHistory({ page, library = page, floor, voice, add, button, 
             ].filter(Boolean).join(' · '));
             const row = add(card, 'div', 'row');
             button(row, '重听', 'replay-' + i, () => current() && run('replay', item.id));
-            button(row, '下载', 'download-' + i, () => current() && download(item.id));
+            button(row, '下载', 'download-' + i, () => current() && download(item));
+            if (!batch && item.batch && item.total > 1) button(row, '同批原序', 'batch-' + i, () => {
+                batch = item.batch;
+                search.value = '';
+                type.value = 'all';
+                limit = 15;
+                show();
+            });
             button(row, '重新生成', 'regenerate-' + i, () => current() && run('regenerate', item.id));
             button(row, '删除', 'remove-' + i, () => current() && remove(item));
         }
     }
-    async function download(id) {
+    async function download(item) {
         try {
-            const blob = await voice.download(id);
+            const blob = await voice.download(item.id);
             ensure();
             const url = URL.createObjectURL(blob);
             try {
                 const link = doc.createElement('a');
                 link.href = url;
-                link.download = '朗读-' + Date.now() + (blob.type.includes('mpeg') ? '.mp3' : '.wav');
+                const part = Number.isSafeInteger(item.position) ? '第' + String(item.position).padStart(3, '0') + '段-' : '';
+                link.download = '朗读-' + part + Date.now() + (blob.type.includes('mpeg') ? '.mp3' : '.wav');
                 link.click();
                 receipt.textContent = '已请求下载，请查看浏览器下载记录。';
             } finally { setTimeout(() => URL.revokeObjectURL(url), 10000).unref?.(); }

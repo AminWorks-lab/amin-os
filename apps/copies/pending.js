@@ -1,4 +1,4 @@
-import { createSheet, entries, fieldValid, isId, singleLine } from './tree.js';
+import { blankPanel, createSheet, entries, fieldValid, isId, singleLine } from './tree.js';
 import { ruleFor, unlocked } from './rules.js';
 
 const hash = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
@@ -97,7 +97,7 @@ export function pendingView(parent, ui) {
                 if (!row || row.title !== title || row.node.value !== before) throw Error('原字段或锁定已变化，结果仅供查看。');
                 return {row,before,after};
             });
-        } else if (item.sheet) throw Error('资料已分区，结果仅供查看。');
+        } else if (item.sheet && !blankPanel(item)) throw Error('资料已分区，结果仅供查看。');
     } catch (error) {
         add(body, 'p', error.message, 'muted');
         return;

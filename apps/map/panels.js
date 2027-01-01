@@ -1,5 +1,6 @@
 import { byId, check, estimate, speedKmh, units, routes, destinations, currentLocation, summary, validate, move, visible } from './model.js';
 import { serialize, parse, addTemplate, promptFor, generateDraft } from './exchange.js';
+import { originalPanel } from './originals.js';
 
 export function travelCommands(value,route,to,sceneId,minutes,reason) {
     const next=move(value,route), live=currentLocation(next);
@@ -150,9 +151,103 @@ export function showLibrary(ui) {
     }
 }
 
+// References live only in this editor. A previous selection is never active
+// input until the user has reviewed it again.
+function referencePanel(ui) {
+    const {side,ai,options,button,el,row,note,guard}=ui;
+    const {references,signal,floor,confirm}=options;
+    const box=el(side,'div','mp-col');
+    let busy=false;
+    function forget() {
+        delete ai.reference;
+        delete ai.retry;
+    }
+    function clear(ref) {
+        if (ai.reference!==ref) return;
+        forget();
+        draw();
+    }
+    function assertCurrent(ref) {
+        options.assertActive?.();
+        floor?.assertActive?.();
+        ref?.assertActive();
+    }
+    function checkRef(ref) {
+        try { assertCurrent(ref); }
+        catch (error) { if (ref) clear(ref);throw error; }
+    }
+    async function verifyRef(ref) {
+        if (!ref) return;
+        try { await ref.verify(); }
+        catch (error) { clear(ref);throw error; }
+    }
+    async function choose(last) {
+        if (busy) return;
+        const active=guard();
+        busy=true;box.inert=true;
+        try {
+            let next;
+            if (last) {
+                const checkLast=()=>{
+                    active();checkRef(last);
+                    check(last===ai.reference && ai.retry,'上次选材已变化，请重新选择。');
+                };
+                checkLast();await verifyRef(last);checkLast();
+                const ok=await confirm({title:'重新选中上次制图参考？',
+                    description:'只为下一次制图选中以下内容。制图要求、最近聊天和地图草稿保持不变。',
+                    preview:last.items.map(item=>item.title+'\n'+item.text).join('\n\n'),accept:'重新选中',signal});
+                if (!ok) return;
+                checkLast();await verifyRef(last);checkLast();
+                next=last;
+            } else {
+                assertCurrent();
+                next=await references.pick({signal,floor});
+                if (!next) return;
+                active();checkRef(next);
+            }
+            ai.reference=next;
+            delete ai.retry;
+            draw();
+        } finally { busy=false;box.inert=false; }
+    }
+    function draw() {
+        box.replaceChildren();
+        let ref=ai.reference;
+        if (ref) {
+            try { assertCurrent(ref); }
+            catch { forget();ref=undefined;note(box,'参考已失效，请重新选择。'); }
+        }
+        if (references?.pick) button(box,ref&&!ai.retry?'重新选择已保存的应用资料':'选择已保存的应用资料','pick',()=>choose());
+        if (!ref) return;
+        if (ai.retry) button(box,'复核并重选上次参考','retry-reference',()=>choose(ref));
+        else ref.items.forEach((item,i)=>{
+            const line=row(box), details=el(line,'details','mp-flex');
+            el(details,'summary','',item.title+' · '+item.text.length+' 字符');
+            note(details,item.text);
+            button(line,'移除这项','reference-remove-'+i,()=>{
+                if (busy || ai.reference!==ref) return;
+                const items=ref.items.filter((_,index)=>index!==i);
+                if (!items.length) return clear(ref);
+                ai.reference={...ref,items};
+                draw();
+            });
+        });
+        button(box,ai.retry?'忘记上次参考':'清除参考','clear-reference',()=>{if(!busy) clear(ref);});
+    }
+    draw();
+    return { checkRef,verifyRef,
+        begin() { check(!busy,'请先完成参考选择。');busy=true;box.inert=true; },
+        consumed(ref) {
+            if (ref) ai.retry=true;
+            else forget();
+        },
+        finish() { busy=false;box.inert=false;draw(); },
+    };
+}
+
 export function showGeneration(ui) {
     const {side,options,m,p,ai,value,title,note,field,button,toggle,select,guard,newId,replace,active}=ui;
-    const {host,signal,floor,references,confirm}=options;
+    const {host,signal,floor,confirm}=options;
     title(side,'AI 制图');
     if (!visible(value,m)) {note(side,'请先发现父图入口。');return;}
     note(side,'按当前图的已发现地点、坐标和道路制图。只有手动确认才交给酒馆，生成结果先预览。');
@@ -165,36 +260,44 @@ export function showGeneration(ui) {
     toggle(side,'生成路名','ai-roads',ai.roads,v=>{ai.roads=v;});
     toggle(side,'估算道路距离','ai-distance',ai.distance,v=>{ai.distance=v;});
     field(side,'制图要求','request',ai.request,v=>{ai.request=v;},'area');
-    if (host.recent) select(side,'最近聊天','ai-chat',ai.count,['0','2','5','10'].map(s=>[s,s==='0'?'不包含':s+' 条']),v=>{ai.count=v;});
-    if (references?.pick) button(side,'选择角色、世界或其他参考','pick',async()=>{
-        const verify=guard(),ref=await references.pick({signal,floor});
-        if (!ref) return;
-        verify();ref.assertActive();ai.reference=ref;ui.draw();
-    });
-    if (ai.reference) {
-        for (const item of ai.reference.items) note(side,item.title+' · '+item.text.length+' 字符');
-        button(side,'清除参考','clear-reference',()=>{delete ai.reference;ui.draw();});
-    }
+    const quantity=host.recent && select(side,'最近聊天','ai-chat',ai.count,Array.from({length:31},(_,n)=>[String(n),n?n+' 条':'不包含']),v=>{ai.count=v;});
+    const originals=originalPanel(ui,quantity);
+    const refs=referencePanel(ui);
     const generate=button(side,'核对材料并生成','generate',async()=>{
-        const verify=guard(),gate=p?.id, ref=ai.reference;
+        const verify=guard(),gate=p?.id, ref=ai.retry?undefined:ai.reference;
         check(ai.mode!=='child'||p?.found,'请先在图上选择已发现的入口。');
-        const build=()=>promptFor(m,ai,gate,ref?.items,Number(ai.count)?host.recent(Number(ai.count),floor?.index):[]);
+        const selected=originals?.capture();
+        const items=[...(ref?.items??[]),...(selected?.items??[])];
+        const build=()=>promptFor(m,ai,gate,items,Number(ai.count)?host.recent(Number(ai.count),floor?.index):selected?.chat);
         const {prompt,budget}=build();
         const control=new AbortController();
         function checkSource() {
-            verify();ref?.assertActive();floor?.assertActive?.();
-            check(!control.signal.aborted && ref===ai.reference && build().prompt===prompt,'参考或要求已变化，请重新生成。');
+            verify();
+            try { refs.checkRef(ref);selected?.assertActive(); }
+            catch (error) { if (!control.signal.aborted) originals?.consume();throw error; }
+            check(!control.signal.aborted && (!ref || ref===ai.reference) && build().prompt===prompt,'参考或要求已变化，请重新生成。');
         }
         async function verifySource() {
-            checkSource();await ref?.verify();checkSource();
+            checkSource();await refs.verifyRef(ref);checkSource();
+            if (selected?.items.length) {
+                try { await selected.verify(checkSource); }
+                catch (error) {
+                    if (!control.signal.aborted) originals.consume();
+                    throw error;
+                }
+                checkSource();
+            }
         }
         const abort=()=>control.abort();
+        refs.begin();originals?.begin();
         signal?.addEventListener('abort',abort,{once:true});
         generate.disabled=true;stop.hidden=false;ui.setPending(control);
         try {
             await verifySource();
             if (!await confirm({title:'本次制图材料',description:budget+'。共 '+prompt.length+' / 40000 字符。',preview:prompt,accept:'下一步'})) return;
             await verifySource();
+            refs.consumed(ref);
+            originals?.consume();
             const raw=await host.generate(prompt,{signal:control.signal,assertActive:checkSource,verify:verifySource});
             await verifySource();
             const next=generateDraft(value,m.id,gate,ai,raw,newId);
@@ -208,9 +311,9 @@ export function showGeneration(ui) {
         } finally {
             signal?.removeEventListener('abort',abort);
             if (!control.signal.aborted) ui.setPending(null);
-            if (active() && !control.signal.aborted) {generate.disabled=false;stop.hidden=true;}
+            if (active() && !control.signal.aborted) {generate.disabled=false;stop.hidden=true;refs.finish();originals?.finish();}
         }
     },'primary');
-    const stop=button(side,'停止生成','stop',()=>{ui.stop();generate.disabled=false;stop.hidden=true;});
+    const stop=button(side,'停止生成','stop',()=>{ui.stop();generate.disabled=false;stop.hidden=true;refs.finish();originals?.finish();});
     stop.hidden=true;
 }

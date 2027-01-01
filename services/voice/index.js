@@ -2,6 +2,7 @@ import { route, engine } from './engine.js';
 import { createArchive } from './archive.js';
 import { safeSource } from './config.js';
 import { gainChannel } from './gain.js';
+import { uuid } from './cloud.js';
 
 export function createVoiceService({
     getSettings, confirm, assertActive, signal: lifetime, scopeKey, library, session = {}, voiceEpoch, verifyVoice,
@@ -166,8 +167,8 @@ export function createVoiceService({
             }
             if (regenerateId !== undefined) {
                 const item = await wait(() => archive.lookup(regenerateId, signal));
-                const { text, type, speed, volume, pauseMs } = item;
-                input = [{ text, type, speed, volume, pauseMs }];
+                const { text, type, speed, volume, pauseMs, batch, position, total } = item;
+                input = [{ text, type, speed, volume, pauseMs, batch, position, total }];
                 source = item.source;
                 retryId = null;
                 generateOnly = true;
@@ -180,11 +181,17 @@ export function createVoiceService({
             source = safeSource(source);
             snapshot = JSON.stringify(archive.read());
             const config = { voicePrompt: '', ...JSON.parse(snapshot) };
-            const parts = structuredClone(input);
+            let parts = structuredClone(input);
             if (!Array.isArray(parts) || !parts.length || parts.some(p =>
                 !['dialogue', 'narration'].includes(p.type) || typeof p.text !== 'string' || !p.text.trim() ||
                 ![p.speed, p.volume, p.pauseMs].every(Number.isFinite) || p.speed < .5 || p.speed > 2 ||
                 p.volume < 0 || p.volume > 2 || p.pauseMs < 0 || p.pauseMs > 60000)) throw Error();
+            // Preserve submitted order across parallel completion and retries.
+            // Batch ids are created here, not trusted from caller-provided parts.
+            if (!retryId && regenerateId === undefined && !probe) {
+                const batch = uuid();
+                parts = parts.map((p, i) => ({ ...p, batch, position: i + 1, total: parts.length }));
+            }
             await wait(() => archive.begin(signal));
             const service = engine(config, parts, {
                 wait, delay, signal, confirm, generateOnly, retry: Boolean(retryId),

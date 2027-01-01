@@ -1,10 +1,11 @@
 import { checkLive, connect, ensure, failure, uniqueId, untilAborted } from '../../core/guard.js';
-import { assemble, independent, kinds, modes, parameters, profile, readConfig } from './config.js';
+import { assemble, independent, kinds, modes, parameters, profile, readConfig, baseURL } from './config.js';
 import { independentRequest, listModels, requestBody } from './transport.js';
 import { sha256HexSync } from '../progress/digest.js';
 import { hostBinding, profileBinding } from './route.js';
 import { clearLocalKeys, keepLocalKeys, localEntry, replaceLocal, seal, unseal,
-    publishTemplate, readTemplate, copyTemplate } from './local.js';
+    publishTemplate, readTemplate, copyTemplate, libraryOf, saveLibrary } from './local.js';
+import { appendDraft, editLibrary, fromHost, portable } from './library.js';
 
 // Page-only, outside all chat records, history, previews and exports.
 const credentials = new Map(), histories = new Map(), queues = new Map(), pending = new Map();
@@ -114,7 +115,7 @@ const publicErrors = new Set(['EXPIRED','DECLINED','PROMPT_SIZE','MODEL_CHANGED'
 export function createAI({ scope, manifest, assertActive, signal, confirm, settings = () => null,
     aiIdentity = () => ({ instance: 'local', version: 0 }), verifyAI,
     apps = () => [], fetchImpl = globalThis.fetch, hasRelay = () => typeof globalThis.__TAURITAVERN__?.invoke?.safeInvoke === 'function' }) {
-    const key = scope.key, app = manifest.id;
+    const key = scope.key, app = manifest.id, account = scope.accountKey;
     const active = () => { checkLive(signal); assertActive(); ensure(scope.key === key, 'EXPIRED', '聊天已切换。'); };
     const context = () => { active(); return scope.context(); };
     const config = () => { active(); return readConfig(settings()); };
@@ -234,7 +235,8 @@ export function createAI({ scope, manifest, assertActive, signal, confirm, setti
             guard();
             const list = histories.get(key) ?? [];
             histories.set(key, list);
-            task = { id: uniqueId(), app: manifest.name || app, name: p.name, state: '排队中', controller: control };
+            task = { id: uniqueId(), app: manifest.name || app, name: p.name, state: '排队中', controller: control,
+                started: Date.now(), channel: modes[p.mode], model: p.model || target.selected?.model || target.model || '' };
             list.unshift(task);
             deadline = Date.now()+p.timeout*1000;
             timer = setTimeout(expire, p.timeout * 1000);
@@ -272,6 +274,7 @@ export function createAI({ scope, manifest, assertActive, signal, confirm, setti
             clearTimeout(timer);
             for (const release of detach) release();
             if (task) {
+                task.ended = Date.now();
                 delete task.controller;
                 const list = histories.get(key);
                 if (list) histories.set(key, list.filter((item,i) => i < 30 || item.controller));
@@ -323,6 +326,25 @@ export function createAI({ scope, manifest, assertActive, signal, confirm, setti
             }
         } finally { release.forEach(fn => fn()); }
     }
+    function accountActive() {
+        active();
+        ensure(account && scope.accountKey === account,'EXPIRED','账号不可用或已切换，请重新打开。');
+    }
+    async function confirmLocal(caller,options) {
+        const before = identity(), original = JSON.stringify(config());
+        const check = () => {
+            active(); checkLive(caller);
+            ensure(identity() === before && JSON.stringify(config()) === original,'CONFLICT','连接配置已变化，请重新载入。');
+        };
+        check();
+        const ok = await confirm({...options,signal:caller ?? signal});
+        check();
+        if (ok !== true) return null;
+        await verifyAI?.(caller ?? signal);
+        check();
+        return check;
+    }
+    const describe = item => item && ({连接:item.profile,静态预设:item.preset,应用分配:item.apps});
     const admin = app === 'amin.ai' ? Object.freeze({
         read: readConfig, modes: { ...modes }, kinds: { ...kinds }, parameters, newProfile: () => profile(), newId: uniqueId,
         apps: () => { active(); return apps().map(({id,name}) => ({id,name})); },
@@ -358,20 +380,72 @@ export function createAI({ scope, manifest, assertActive, signal, confirm, setti
             return {available:!!hasRelay(),hasKey:!!credential(p),base:p.base,model:p.model,timeout:p.timeout};
         },
         template() { active(); return readTemplate(scope.accountKey); },
+        library() { accountActive(); return libraryOf(account); },
+        async editLibrary(command,caller) {
+            accountActive();
+            const {token,op,id} = command;
+            ensure(typeof token === 'string','CONFLICT','请刷新本机连接库。');
+            const before = libraryOf(account,token);
+            const next = editLibrary(before,command,config());
+            const previous = op==='new' ? undefined : before.items.find(item=>item.id===id);
+            const entry = op==='new' ? next.items.at(-1) : next.items.find(item=>item.id===id);
+            const verb = {new:'保存',update:'覆盖',rename:'重命名',remove:'删除'}[op];
+            const check = await confirmLocal(caller,{
+                title:verb+'本机连接配置？',accept:verb,dangerous:op==='remove'||op==='update',
+                description:'同账号下本机明文保存。请检查下方内容，确保不含密钥或私人聊天资料。其他聊天的已有副本不会跟随修改。',
+                preview:JSON.stringify({原配置:describe(previous),变更后:describe(entry)},null,2),
+            });
+            if (!check) return null;
+            await saveLibrary(account,before,next,()=>{accountActive();check();});
+            return {id:entry?.id,library:next};
+        },
+        async applyLibrary(command,value,caller) {
+            accountActive();
+            const {token,id,asDefault=false,preset=false,apps:includeApps=false} = command;
+            ensure(typeof token === 'string','CONFLICT','请刷新本机连接库。');
+            const before = libraryOf(account,token);
+            const entry = before.items.find(row=>row.id===id);
+            ensure(entry,'CONFLICT','配置已移除，请刷新。');
+            const next = appendDraft(value,entry,{asDefault,preset,apps:includeApps});
+            const applied = next.profiles.at(-1);
+            const assignments = next.routes.filter(r=>r.id===applied.id).map(({app})=>{
+                const old = value.routes.find(r=>r.app===app);
+                return {应用:app,原分配:value.profiles.find(p=>p.id===old?.id)?.name ?? '跟随默认',新分配:applied.name};
+            });
+            const check = await confirmLocal(caller,{
+                title:'复制到本聊天草稿？',accept:'新增到草稿',
+                description:'新增独立连接与消息预设。不会复制凭据或授权，也不会立即调用模型。保存本聊天设置后生效。',
+                preview:JSON.stringify({连接:{...entry.profile,name:applied.name},
+                    新默认:asDefault ? applied.name : '保持原样',预设:next.presets.at(-1).blocks,应用分配:assignments},null,2),
+            });
+            if (!check) return null;
+            accountActive();
+            ensure(JSON.stringify(libraryOf(account,token)) === JSON.stringify(before),'CONFLICT','连接库已变更，请刷新。');
+            return next;
+        },
+        async copyHost(value,caller) {
+            const p = fromHost(context());
+            const next = appendDraft(value,{profile:p});
+            const check = await confirmLocal(caller,{
+                title:'复制酒馆当前地址与模型？',accept:'新增到草稿',
+                description:'按独立直连新建，不读取酒馆密钥、聊天内容或预设，不更换默认连接。请核对下方地址。',
+                preview:JSON.stringify({地址:p.base,模型:p.model},null,2),
+            });
+            if (!check) return null;
+            ensure(JSON.stringify(p) === JSON.stringify(fromHost(context())),'MODEL_CHANGED','酒馆模型或地址已变化。');
+            return next;
+        },
         async publish(caller) {
-            checkLive(caller);
-            ensure(scope.accountKey,'LOCAL','当前账号无法辨认，未启用跨聊天模板。');
-            const p = plan(config(),'').p, before = identity();
-            const ok = await confirm({title:'保存本机默认连接模板？',signal:caller ?? signal,
+            accountActive();
+            const p = plan(config(),'').p, previous = readTemplate(account);
+            const check = await confirmLocal(caller,{title:'保存本机默认连接模板？',
                 description:'覆盖此账号的本机模板。明文保存连接和参数，不含专用密钥、消息预设或应用分配。其他聊天需手动复制。',
-                preview:JSON.stringify({...p,id:undefined,preset:undefined},null,2),accept:'保存模板'});
-            checkLive(caller);
-            if (ok !== true) return false;
-            await verifyAI?.(caller ?? signal);
-            checkLive(caller);
-            ensure(identity() === before && JSON.stringify(plan(config(),'').p) === JSON.stringify(p),
-                'MODEL_CHANGED','默认连接已变化。');
-            publishTemplate(scope.accountKey,p);
+                preview:JSON.stringify(portable(p,p.name),null,2),accept:'保存模板'});
+            if (!check) return false;
+            accountActive();
+            ensure(JSON.stringify(previous) === JSON.stringify(readTemplate(account)),
+                'CONFLICT','本机默认模板已在其他窗口修改，请重新核对。');
+            publishTemplate(account,p);
             return true;
         },
         copyTemplate(previous,value) { active(); return copyTemplate(scope.accountKey,previous,value); },
@@ -386,21 +460,27 @@ export function createAI({ scope, manifest, assertActive, signal, confirm, setti
             }, {id,kind,label:probeKinds[kind]});
         },
         tasks() { active(); return (histories.get(key) ?? []).map(({ controller, ...item }) => ({ ...item, running: !!controller })); },
+        clearCompleted() { active(); histories.set(key,(histories.get(key)??[]).filter(task=>task.controller)); },
         cancel(id) { active(); histories.get(key)?.find(item => item.id === id)?.controller?.abort(); },
-        async models(id, caller) {
-            const p = saved(id), secret = forRequest(p), install = identity();
+        async models(id, caller, draft) {
+            active();
+            const p = draft ? {mode:'direct',base:baseURL(draft.base),timeout:30} : saved(id);
+            if (draft) ensure(!draft.once || typeof draft.once==='string' && /^[\x21-\x7e]{1,4096}$/u.test(draft.once),
+                'AI_CONFIG','单次密钥含无效字符。');
+            const secret = draft ? (draft.once ? {value:draft.once} : null) : forRequest(p), install = identity();
             ensure(p.mode === 'direct', 'UNAVAILABLE', '仅支持从已保存的直连接口获取模型列表。');
             const control = new AbortController(), stopped = control.signal;
             const detach = [connect(signal, control), connect(caller, control), track(key, id, control)];
             let timer;
             try {
                 const guard = () => {
-                    checkLive(stopped);
-                    ensure(identity() === install && JSON.stringify(saved(id)) === JSON.stringify(p) && forRequest(p) === secret,
+                    active(); checkLive(stopped);
+                    ensure(identity() === install && (draft || JSON.stringify(saved(id)) === JSON.stringify(p) && forRequest(p) === secret),
                         'MODEL_CHANGED', '连接或密钥已变化。');
                 };
                 guard();
-                const ok = await untilAborted(confirm({ title: '读取可用模型', description: secret ? '将携带该接口的本页密钥。' : '不携带密钥。',
+                const ok = await untilAborted(confirm({ title: '读取可用模型', description: secret ?
+                    (draft ? '只使用本次填写的密钥，读取后不保存。' : '将携带该接口的本页密钥。') : '不携带密钥。',
                     preview: 'GET ' + p.base + '/models', accept: '读取列表', signal: stopped }), stopped);
                 guard();
                 ensure(ok === true, 'DECLINED', '已取消读取。');

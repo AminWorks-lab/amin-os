@@ -10,7 +10,7 @@ export function movedFloorOrder(order,source,target) {
 // Do not turn a cancelled drag into a delayed click on a different application.
 export function floorSort(node,{order,reveal,save,report}) {
     const win=node.ownerDocument.defaultView;
-    let drag, busy=false;
+    let drag, busy=false, editing=false, selected, edit, hint;
     function clear() {
         if (!drag) return;
         win.clearTimeout(drag.timer);
@@ -25,6 +25,39 @@ export function floorSort(node,{order,reveal,save,report}) {
         catch(error){report(error);}
         finally {busy=false;}
     }
+    function editingMode(next) {
+        if (!edit) return;
+        selected?.removeAttribute('data-moving');
+        selected=null;
+        editing=next;
+        edit.setAttribute('aria-pressed',String(editing));
+        edit.textContent=editing?'取消排列':'调整排列';
+        hint.hidden=!editing;
+        if (editing) hint.textContent='先点要移动的应用，再点目标位置。';
+    }
+    function controls(parent) {
+        edit=node.ownerDocument.createElement('button');
+        edit.type='button';
+        edit.dataset.testid='floor-reorder';
+        edit.onclick=()=>{if (!busy) editingMode(!editing);};
+        hint=node.ownerDocument.createElement('span');
+        hint.setAttribute('role','status');
+        editingMode(false);
+        parent.append(edit,hint);
+    }
+    function choose(button,id) {
+        if (busy) return;
+        if (!selected || selected===button) {
+            editingMode(true);
+            selected=button;
+            button.dataset.moving='true';
+            hint.textContent='移动「'+button.textContent+'」到哪个位置？';
+            return;
+        }
+        const source=selected.dataset.aminApp;
+        editingMode(false);
+        return move(source,id);
+    }
     function bind(button,id) {
         let suppress=false;
         button.title='长按拖动排序，或按 Alt + 方向键。';
@@ -33,7 +66,7 @@ export function floorSort(node,{order,reveal,save,report}) {
         button.onclick=event=>{
             const allowed=!suppress || event?.detail===0;
             suppress=false;
-            if (allowed) return click(event);
+            if (allowed && !busy) return editing ? choose(button,id) : click(event);
         };
         button.onkeydown=event=>{
             if (event.key==='Escape' && drag) {clear();event.stopPropagation();return;}
@@ -45,7 +78,7 @@ export function floorSort(node,{order,reveal,save,report}) {
             void move(id,order[at[event.key]]);
         };
         button.onpointerdown=event=>{
-            if (busy || drag || event.button!==0 || event.isPrimary===false) return;
+            if (busy || editing || drag || event.button!==0 || event.isPrimary===false) return;
             suppress=false;
             const current=drag={start:button,pointer:event.pointerId,x:event.clientX,y:event.clientY};
             button.setPointerCapture?.(event.pointerId);
@@ -83,5 +116,10 @@ export function floorSort(node,{order,reveal,save,report}) {
             if (drag?.pointer===event.pointerId) clear();
         };
     }
-    return {bind,dispose:clear};
+    function cancel() {
+        if (!editing) return false;
+        editingMode(false);
+        return true;
+    }
+    return {bind,controls,cancel,dispose(){clear();cancel();}};
 }

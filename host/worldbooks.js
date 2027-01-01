@@ -34,7 +34,7 @@ function directory(ctx, wi, library = false) {
         group.members.includes(c.avatar)) : [ctx.characters?.[ctx.characterId]];
     for (const card of cards) {
         if (!valid(card?.avatar)) continue;
-        const who = library && group && card.name && card.name !== card.avatar
+        const who = group && card.name && card.name !== card.avatar
             ? card.name + ' · ' + card.avatar : card.name || card.avatar;
         const primary = card.data?.extensions?.world;
         add(primary, '角色 · ' + who, null, card.avatar);

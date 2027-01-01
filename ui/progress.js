@@ -82,7 +82,7 @@ export function mountRecovery(root, { view, report, alive, current }) {
 }
 
 export function mountWorkspace(root, { view, mountEditor, signal, confirm, host, newId, name,
-    preferences, references, batch, floor, prompt, focusId, historyVersion, historyOnly = false }) {
+    preferences, references, batch, floor, prompt, focusId, historyVersion, historyOnly = false, reopen }) {
     const { add, button } = elements(root);
     const page = add(root, 'div', 'stack');
     const top = add(page, 'div', 'progress-header');
@@ -92,6 +92,19 @@ export function mountWorkspace(root, { view, mountEditor, signal, confirm, host,
     const tools = add(top, 'div', 'row');
     const message = add(top, 'div', 'notice', '', 'notice');
     message.setAttribute('role', 'status');
+    const updates = add(top, 'div', 'row notice', '', 'newer');
+    updates.hidden = true;
+    add(updates, 'span', 'stretch', view.refreshForChecks
+        ? '进度有更新。只新增了检定时，可在原表单重读检定。重开会重置临时表单。'
+        : '进度有更新。重开会保留暂存的编辑，临时表单将重置。');
+    button(updates, 'reopen', '读取新进度', async () => {
+        if (working || closed || signal.aborted || updates.hidden) return;
+        working = true;
+        refresh();
+        try { await reopen(); }
+        catch (error) { notice(error.message || '无法读取新进度。', true); }
+        finally { working = false; refresh(); }
+    }, 'quiet');
     const history = add(page, 'details', 'progress-records', '', 'history');
     if (historyOnly) history.open = true;
     let clearBackups;
@@ -350,6 +363,7 @@ export function mountWorkspace(root, { view, mountEditor, signal, confirm, host,
     }
     function draw() {
         const epoch = ++generation;
+        updates.hidden = true;
         const live = () => !closed && !signal.aborted && epoch === generation;
         release?.();
         state = view.read();
@@ -359,8 +373,23 @@ export function mountWorkspace(root, { view, mountEditor, signal, confirm, host,
         editor.replaceChildren();
         release = mountEditor(editor, { value, saved: structuredClone(state.saved), signal, host, newId,
             focusId: epoch === 1 ? focusId : undefined,
-            previousSaved: structuredClone(state.previousSaved ?? null),
+            previousSaved: structuredClone(state.previousSaved ?? null), floorRecords: view.floorRecords,
             draftScope: state.draftScope && { ...state.draftScope, digest: sha256HexSync },
+            refreshForChecks: !historyOnly && historyVersion === undefined && view.refreshForChecks && (async () => {
+                if (!live() || working) return false;
+                working = true;
+                refresh();
+                try {
+                    const next = await view.refreshForChecks();
+                    if (!live()) return false;
+                    if (next) {
+                        state = next;
+                        updates.hidden = true;
+                        records();
+                    }
+                    return true;
+                } finally { working = false; refresh(); }
+            }),
             refreshSaved: view.reload && (async () => {
                 if (!live() || working) return false;
                 if (dirty || view.read().draft) throw Error('请先保存或放弃编辑，再刷新已保存的资料。');
@@ -441,5 +470,15 @@ export function mountWorkspace(root, { view, mountEditor, signal, confirm, host,
         }
     }
     draw();
-    return () => { closed = true; clearBackups?.(); release?.(); page.remove(); };
+    const dispose = () => { closed = true; clearBackups?.(); release?.(); page.remove(); };
+    dispose.resume = options => {
+        if (closed || signal.aborted) return;
+        if (options?.panelRole && !state.readOnly) release?.selectPanel?.(options.panelRole);
+        if (!reopen) return;
+        try { view.check(); updates.hidden = true; }
+        catch (error) {
+            if (error.code === 'CONFLICT') updates.hidden = false;
+        }
+    };
+    return dispose;
 }

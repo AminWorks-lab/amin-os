@@ -9,6 +9,7 @@ import { selection } from '../host/selection.js';
 import { emptyGraph, apply, encode, decode, locate, content } from '../services/progress/model.js';
 import * as status from '../apps/status/model.js';
 import * as copies from '../apps/copies/model.js';
+import { withRule, defaults } from '../apps/copies/rules.js';
 
 const S = 'amin.status', C = 'amin.copies', W = 'amin.writing', R = 'amin.reading';
 const models = new Map([[S, { ...status, schema: 1 }], [C, { ...copies, schema: 1 }]]);
@@ -89,6 +90,43 @@ test('联动页只预览已选和已授权字段，开启、取消、切候选�
     await session.revoke(S,'prompt');
     assert.throws(shown.check,{code:'EXPIRED'});
     assert.deepEqual((await session.materials({review:true})).reminders,[]);
+    h.life.abort();
+});
+
+test('成组开启正文来源先复核当前内容，取消或换候选零写入，同意一次提交且能单独撤销', async () => {
+    const h = await harness({ initial({ record }) {
+        record.preferences = {
+            [S]: { version: 1, value: { remind: ['balance'] } },
+            [C]: { version: 1, value: withRule(null,
+                { ...defaults(card.items[0]), send: true }, card.items[0]) },
+        };
+    } });
+    const { session, memory } = h;
+    const review = [C, S];
+    await assert.rejects(session.enablePrompts([S, S]), { code: 'DENIED' });
+    await assert.rejects(session.enablePrompts([S, W]), { code: 'DENIED' });
+    let shown = 0;
+    memory.confirm = async p => {
+        shown++;
+        assert.match(p.preview, /林岚[\s\S]*同行[\s\S]*余额.*70/);
+        assert.doesNotMatch(p.preview, /不分享|原名|隐藏|source-id|private/);
+        return false;
+    };
+    assert.equal(await session.enablePrompts(review), false);
+    assert.equal(shown, 1);
+    memory.confirm = async () => { h.ctx.chat[0].mes = '另一回复'; return true; };
+    await assert.rejects(session.enablePrompts(review), { code: 'EXPIRED' });
+    h.ctx.chat[0].mes = '车站';
+    assert.equal(memory.attempts, 0);
+    memory.confirm = async () => true;
+    assert.equal(await session.enablePrompts(review), true);
+    assert.equal(memory.attempts, 1);
+    for (const id of review) assert.equal(memory.record.apps[id].prompt, true);
+    await assert.rejects(session.enablePrompts(review), { code: 'DENIED' });
+    await session.revoke(S, 'prompt');
+    assert.deepEqual((await session.materials({ review: true })).reminders, []);
+    assert.equal(memory.record.apps[C].prompt, true);
+    assert.equal(h.calls.length, 0);
     h.life.abort();
 });
 

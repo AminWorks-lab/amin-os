@@ -1,8 +1,11 @@
+import { showLibrary } from './library.js';
+import { formDraft } from './scratch.js';
+
 export function activate(ctx) {
-    return { mount: root => mount(root, ctx) };
+    return { mount: (root,options) => mount(root, ctx,options) };
 }
 
-function mount(root, ctx) {
+function mount(root, ctx,{reload:reset=false}={}) {
     const admin = ctx.host.ai, doc = root.ownerDocument;
     const life = new AbortController();
     const assertCurrent = () => {
@@ -12,8 +15,23 @@ function mount(root, ctx) {
     assertCurrent();
     let saved = ctx.store.read();
     let config = admin.read(saved.value);
+    const scratch = ctx.scratch ?? {};
+    if (reset) delete scratch.draft;
+    // A session can be replaced between committing a write and returning its
+    // receipt. Don't restore that exact completed edit as an obsolete draft.
+    if (scratch.draft && !scratch.draft.missing && saved.version === scratch.draft.version + 1) {
+        const latest = formDraft(config,admin,scratch.draft);
+        if (!latest.missing && JSON.stringify(latest.value) === JSON.stringify(scratch.draft.value)) delete scratch.draft;
+    }
+    const pending = scratch.draft;
+    if (pending) config = structuredClone(pending.value);
     let selected = config.defaultId, preset = config.profiles.find(p => p.id === selected).preset;
-    let changed = false, busy = false, page = 'profiles', secretInput, passInput, testing;
+    if (config.profiles.some(p=>p.id===pending?.selected)) selected = pending.selected;
+    if (config.presets.some(p=>p.id===pending?.preset)) preset = pending.preset;
+    let changed = !!pending, busy = false, page = pending?.page ?? 'profiles', secretInput, passInput, testing;
+    let version = pending?.version ?? saved.version, stale = version !== saved.version;
+    let missing = !!pending?.missing;
+    let modelLookup, modelList, onceInput, selectedEntry;
     const optionList = options => options.map(row => [row.id, row.name]);
     const isAPI = p => ['direct','relay'].includes(p.mode);
     const current = () => config.profiles.find(p => p.id === selected);
@@ -44,14 +62,22 @@ function mount(root, ctx) {
         status.textContent = text;
         status.classList.toggle('error', error);
     }
+    function remember() {
+        if (!changed || life.signal.aborted || ctx.signal.aborted) return;
+        scratch.draft = formDraft(config,admin,{version,selected,preset,page,missing});
+    }
     function dirty() {
+        stopLookup();
         changed = true;
+        remember();
         report();
         update();
     }
     function update() {
-        footer.textContent = changed ? '尚未保存。生成仍使用上一次保存的设置。' : '仅此聊天使用。切换模型前会展示本次提交内容。';
-        save.disabled = busy || !changed;
+        footer.textContent = (stale ? '已保存版本有变化，旧草稿仅供核对。请放弃修改并重读后再编辑。' :
+            changed ? '尚未保存。生成仍使用上一次保存的设置。' : '仅此聊天使用。切换模型前会展示本次提交内容。') +
+            (scratch.draft?.missing ? ' 部分字段未暂存，请核对地址、参数或敏感文字并重新填写。' : '');
+        save.disabled = busy || !changed || stale;
         reload.disabled = busy;
     }
     function button(parent, id, title, action, cls = '') {
@@ -77,8 +103,9 @@ function mount(root, ctx) {
         for (const [key, label] of items) add(el, 'option', label).value = key;
         el.value = value;
         el.onchange = () => {
-            if (edit) dirty();
+            if (edit) changed = true;
             change(el.value);
+            if (edit) dirty();
         };
         return el;
     }
@@ -94,10 +121,66 @@ function mount(root, ctx) {
         if (changed) throw Error('请先保存连接，或重新载入已保存的配置。');
         if (saved.version !== ctx.store.read().version) throw Error('已保存的地址或配置发生变化，请重读后确认。');
     }
+    async function locked(work) {
+        busy = true; body.inert = true; update();
+        try { await work(); }
+        finally { busy = false; body.inert = false; update(); }
+    }
+    function useDraft(next) {
+        assertCurrent();
+        config = next;
+        selected = next.profiles.at(-1).id;
+        preset = current().preset;
+        page = 'profiles'; dirty(); render();
+        report('已新增草稿。请核对连接、模型和应用分配后保存本聊天设置。');
+    }
+    function stopLookup() {
+        modelLookup?.abort();
+        modelLookup = null;
+        modelList?.replaceChildren();
+        if (onceInput) onceInput.value = '';
+    }
+    function modelPicker(target,p,storedInput) {
+        const box = panel(target,'读取直连模型');
+        const draft = !storedInput;
+        if (draft) {
+            note(box,'可先读取再保存。只使用此处填写的单次密钥，不读取原连接密钥。保存后需单独应用本页密钥。');
+            onceInput = field(box,'model-once','读取列表专用密钥（可选）','',null,'password');
+            onceInput.autocomplete = 'off';
+            onceInput.spellcheck = false;
+        }
+        const row = group(box);
+        button(row,'models','拉取模型列表',async () => {
+            if (!draft) {
+                savedOnly();
+                if (storedInput.value) throw Error('请先应用或清空刚填写的密钥。');
+            }
+            const options = draft ? {base:p.base,once:onceInput.value.trim()} : undefined;
+            stopLookup();
+            const job = modelLookup = new AbortController();
+            report('正在读取模型列表…');
+            try {
+                const models = await admin.models(p.id,job.signal,options);
+                if (modelLookup !== job || job.signal.aborted || selected !== p.id || !box.isConnected) return;
+                assertCurrent();
+                if (!models.length) return report('接口没有返回可选模型，请手动输入。');
+                select(list,'model-list','可用模型',[['','请选择模型'],...models.map(id=>[id,id])],
+                    models.includes(p.model)?p.model:'',id=>{
+                        if (id) { p.model = id; dirty(); render(); }
+                    },false);
+                report('已读取 '+models.length+' 个模型，选择并保存后生效。');
+            } catch (error) {
+                if (modelLookup === job && !job.signal.aborted) throw error;
+            } finally { if (modelLookup === job) modelLookup = null; }
+        });
+        button(row,'models-stop','停止读取',()=>{ stopLookup(); report('已停止读取模型列表。'); },'quiet');
+        const list = modelList = add(box,'div');
+    }
     function credentials(target, p) {
         const box = panel(target, '本页密钥');
         if (!saved.value || changed || !saved.value.profiles.some(x => x.id === p.id && x.base === p.base && x.mode === p.mode)) {
             note(box, '请先保存连接，再为该地址设置密钥。');
+            if (p.mode === 'direct') modelPicker(target,p);
             return;
         }
         let local = false, usable = false, readable = true;
@@ -187,21 +270,7 @@ function mount(root, ctx) {
         });
         const result = add(tests,'pre','','muted','probe-result');
         result.style.whiteSpace='pre-wrap';
-        if (p.mode === 'direct') {
-            button(actions, 'models', '拉取模型列表', async () => {
-                savedOnly();
-                if (input.value) throw Error('请先应用或清空刚填写的密钥。');
-                const models = await admin.models(p.id, life.signal);
-                assertCurrent();
-                if (!box.isConnected || changed) return;
-                list.replaceChildren();
-                if (models.length === 0) return report('接口没有返回可选模型，请手动输入。');
-                select(list, 'model-list', '可用模型', [['','请选择模型'], ...models.map(id => [id, id])], '', id => {
-                    if (id) { p.model = id; render(); }
-                });
-            });
-            const list = add(box, 'div');
-        }
+        if (p.mode === 'direct') modelPicker(target,p,input);
     }
     function profiles() {
         const p = current();
@@ -219,6 +288,11 @@ function mount(root, ctx) {
             dirty(); render();
         });
         button(actions, 'as-default', '设为默认', () => { config.defaultId = selected; dirty(); render(); });
+        button(actions,'host-copy','读取酒馆地址与模型',()=>locked(async()=>{
+            const draft = await admin.copyHost(config,life.signal);
+            if (draft) useDraft(draft);
+        }));
+        button(actions,'to-library','打开本机连接库',()=>{ page='library'; render(); });
         button(actions, 'remove', '删除连接', () => {
             if (config.defaultId === p.id || config.routes.some(r => r.id === p.id)) throw Error('请先更换默认连接和应用分配，避免请求误发。');
             config.profiles = config.profiles.filter(row => row !== p);
@@ -236,6 +310,7 @@ function mount(root, ctx) {
         select(editor, 'mode', '生成通道', Object.entries(admin.modes), p.mode, mode => {
             p.mode = mode;
             if (!isAPI(p)) { p.base = ''; p.model = ''; }
+            if (mode !== 'profile') p.connection = '';
             render();
         });
         if (p.mode === 'current') note(editor, '通过酒馆当前连接提交文字。酒馆可能另附设置。');
@@ -252,7 +327,7 @@ function mount(root, ctx) {
             base.placeholder = 'https://example.org/v1';
             base.autocomplete = 'off';
             field(editor, 'model', '模型名称', p.model, value => { p.model = value.trim(); });
-            if (p.mode === 'direct') note(editor, '可先留空模型名称，保存后拉取列表。未选模型的连接不能生成。');
+            if (p.mode === 'direct') note(editor, '填好根地址后即可读取模型，也可手填。选好模型并保存后才能生成。');
             note(editor, '地址、模型、预设和参数会随普通应用资料保存，请勿填入密钥。');
             if (p.mode === 'relay') note(editor, admin.hasRelay() ? 'TT 后台需本页密钥与宿主授权。' : '未检测到 TT 后台通道，不会自动直连。');
             credentials(body, p);
@@ -362,17 +437,27 @@ function mount(root, ctx) {
     }
     function tasks() {
         const box = panel(body, '本页近期任务');
-        note(box, '只显示本聊天的应用、连接名和状态。停止等待后，服务端可能仍在运行并计费。');
+        note(box, '仅显示本聊天的任务摘要。停止等待后，服务端可能仍在运行并计费。');
         button(box, 'refresh-tasks', '刷新任务', render);
+        button(box, 'clear-tasks', '清除已结束任务', () => { admin.clearCompleted();render(); });
         const items = admin.tasks();
         if (!items.length) note(box, '暂时没有任务。');
         for (const item of items) {
             const row = group(box);
-            add(row, 'span', [item.app,item.name,item.state].join(' · '));
+            const duration = Math.max(0,(item.ended ?? Date.now())-item.started);
+            add(row, 'span', [item.app,item.name,item.channel,item.model,item.state,
+                new Date(item.started).toLocaleTimeString(),(duration/1000).toFixed(1)+' 秒'].filter(Boolean).join(' · '));
             if (item.running) button(row, 'cancel-' + item.id, '取消任务', () => { admin.cancel(item.id); render(); });
         }
     }
+    function library() {
+        showLibrary(body,{admin,config,selected,selectedEntry,add,note,group,button,field,select,panel,
+            savedOnly,locked,useDraft,signal:life.signal,
+            choose(id,message) { selectedEntry=id;render();if(message)report(message); },
+        });
+    }
     function defaults() {
+        button(body,'defaults-library','打开多份命名配置库',()=>{page='library';render();});
         const box = panel(body,'同账号的本机默认连接模板');
         note(box,'只共享一条连接及其请求选项。不会包含密钥、预设正文或应用分配，不会自动应用。复制时会新增连接并设为本聊天默认，消息预设只包含本次要求。');
         let previous;
@@ -387,21 +472,23 @@ function mount(root, ctx) {
                 page = 'profiles'; dirty(); render();
             });
         } else note(box,'暂无可用模板。');
-        button(box,'template-save','将已保存的本聊天默认连接设为模板',async () => {
+        button(box,'template-save','将已保存的本聊天默认连接设为模板',() => locked(async () => {
             savedOnly();
             if (await admin.publish(life.signal)) { render(); report('已保存模板。其他聊天保持原样。'); }
-        });
+        }));
         button(box,'template-clear','删除本机模板',() => { admin.clearTemplate(); render(); report('本机模板已删除。'); });
         const keys = panel(body,'本聊天密钥');
         button(keys,'erase-all','清除本聊天全部本页及本机密钥',() => {
             admin.eraseAll(); render(); report('已清除本聊天密钥并取消等待中的请求。');
         });
     }
-    const pages = { profiles, presets, routes, tasks, defaults };
-    const tabs = Object.entries({profiles:'连接', presets:'预设', routes:'应用分配', defaults:'本机模板', tasks:'任务'}).map(([id,title]) =>
+    const pages = { profiles, presets, routes, tasks, defaults, library };
+    const tabs = Object.entries({profiles:'连接', library:'配置库', presets:'预设', routes:'应用分配', defaults:'本机模板', tasks:'任务'}).map(([id,title]) =>
         [id,button(nav, id, title, () => { page = id; render(); })]);
     function render() {
         assertCurrent();
+        stopLookup();
+        modelList = null; onceInput = null;
         testing?.abort();
         if (passInput) passInput.value = '';
         passInput = null;
@@ -410,9 +497,15 @@ function mount(root, ctx) {
         for (const [id,tab] of tabs) tab.setAttribute('aria-pressed', String(id === page));
         body.replaceChildren();
         pages[page]();
+        remember();
         update();
     }
     const save = button(controls, 'save', '保存本聊天设置', async () => {
+        if (version !== ctx.store.read().version) {
+            stale = true;
+            update();
+            throw Error('设置版本冲突，请先核对并重读。');
+        }
         const next = admin.read(config);
         const before = admin.read(saved.value);
         busy = true; body.inert = true; update();
@@ -424,6 +517,9 @@ function mount(root, ctx) {
             }
             config = next;
             saved = { value:next, version:outcome.version };
+            version = saved.version;
+            delete scratch.draft;
+            stale = missing = false;
             changed = false;
             render();
             report('已保存到本聊天。');
@@ -434,12 +530,17 @@ function mount(root, ctx) {
         config = admin.read(saved.value);
         selected = config.defaultId;
         preset = current().preset;
+        version = saved.version;
+        delete scratch.draft;
+        stale = missing = false;
         changed = false;
         render();
     }, 'quiet');
     render();
+    if (pending) report(stale ? '其他窗口更新过设置，请核对旧草稿。' : '已恢复本聊天的临时草稿。密钥和口令输入框不会恢复。',stale);
     function close() {
         life.abort();
+        stopLookup();
         testing?.abort();
         if (passInput) passInput.value = '';
         if (secretInput) secretInput.value = '';

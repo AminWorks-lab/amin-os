@@ -2,6 +2,7 @@ import { fieldsOf, automaticPlan, defaultAutoLimit, sourceOf, evaluate, selected
 import { mountGeneration } from './generation.js';
 import { manualOptions, copyPreview } from './manual.js';
 import { planRequest } from './selection.js';
+import { mountRangePresets } from './range-presets.js';
 import { verifyWorld } from './books.js';
 import { recoverEvents } from './recovery.js';
 
@@ -114,6 +115,13 @@ function fieldSelector(root, fields, ui, options) {
     }
     run(tools, 'all', '全部设为核对', () => change('review'));
     run(tools, 'none', '全部不提供', () => change('skip'), 'quiet');
+    if (!automatic) options.loadModes = modes => {
+        filter.value = '';
+        for (const [field,select] of selected) {
+            select.value = !select.disabled && Object.hasOwn(modes,field.owner) ? modes[field.owner] : 'skip';
+        }
+        stats();
+    };
     stats();
     return () => [...selected].filter(([, s]) => !s.disabled && s.value !== 'skip')
         .map(([field, select]) => ({ ...field, mode: select.value }));
@@ -476,6 +484,7 @@ export function activate(ctx) {
                 });
                 const statusRules = fields.some(f => f.owner === 'amin.status' && !f.applied) ?
                     statusRulePicker(pane,tx,choices,ui,ensureActive,()=>refreshManual()) : undefined;
+                const rangeArea = ctx.rangePresets && add(pane,'div','','stack');
                 if (template) {
                     run(actions, 'template', '记住本聊天选项', async () => {
                         tx.assertActive();
@@ -491,20 +500,22 @@ export function activate(ctx) {
                         notice('已记住手动核对选项和字段标识，不保存参考正文或授权自动分析。');
                     }, 'quiet');
                 }
-                let reference = null, refMessage;
+                let reference = null, refMessage, referenceEpoch = 0;
                 if (ctx.references?.available()) {
                     const row = add(pane, 'div', '', 'row');
                     refMessage = add(pane, 'small', '可另选本楼参考，包括已登记的骰点。参考项只读。', 'muted');
                     run(row, 'reference', '带入本次参考', async () => {
+                        const epoch = ++referenceEpoch;
                         const chosen = await ctx.references.pick({ signal });
                         check();
                         tx.assertActive();
-                        if (!chosen) return;
+                        if (!chosen || epoch !== referenceEpoch) return;
                         reference = chosen;
                         refreshManual();
                         refMessage.textContent = '仅下次核对使用 · ' + chosen.items.map(r => r.title).join('、');
                     });
                     run(row, 'forget', '移除参考', () => {
+                        referenceEpoch++;
                         reference = null;
                         refreshManual();
                         refMessage.textContent = '已移除本次参考。';
@@ -601,6 +612,29 @@ export function activate(ctx) {
                     },'quiet');
                 }
                 let analyzing = false;
+                if (rangeArea) mountRangePresets(rangeArea,ui,ctx.rangePresets,{
+                    signal, fields, verify:()=>tx.verify(),
+                    check() {
+                        ensureActive();
+                        if (analyzing || pane.hidden) throw Error('请先结束当前分析再使用模板。');
+                    },
+                    capture:()=>({includeUser:include.checked,choices:choices(),options:controls.options()}),
+                    apply(item) {
+                        if (pasted.value.trim()) throw Error('请先核对或清空粘贴的结果，再替换范围。');
+                        referenceEpoch++;
+                        reference = null;
+                        if (refMessage) refMessage.textContent = '套用模板后请重新选择本次参考。';
+                        statusRules?.clear();
+                        controls.loadRange(item.options);
+                        include.checked = item.includeUser;
+                        extra.value = item.extra ?? '';
+                        more.open = !!item.extra;
+                        inputBinding = originalCheck = undefined;
+                        rawView.textContent = '';
+                        raw.hidden = true;
+                        picker.loadModes(item.modes);
+                    },
+                });
                 async function analyze(manual, partial = false) {
                     if (analyzing) return;
                     if (manual && inputBinding && inputBinding !== binding()) {

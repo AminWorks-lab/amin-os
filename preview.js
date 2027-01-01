@@ -50,6 +50,18 @@ const ctx = {
     getCurrentChatId: () => rooms[current].label,
     async generateRaw({ prompt }) {
         const origin = current;
+        if (prompt.startsWith('按指定对象从编号材料中整理可核实的新字段')) {
+            return JSON.stringify({ name: '灯塔', fields: [
+                { group: '地理', label: '位置', value: '码头北侧', source: 1 },
+                { group: '外观', label: '颜色', value: '白色', source: 1 },
+            ] });
+        }
+        if (prompt.startsWith('从编号材料补齐缺少的对象')) {
+            return JSON.stringify([
+                { kind: 'organization', name: '白帆船行', date: '', situation: '准备出航', source: 1 },
+                { kind: 'region', name: '南岸', date: '', situation: '潮水上涨', source: 1 },
+            ]);
+        }
         if (prompt.split('\n').some(line => line.startsWith('AminOS 剧情核对 v1'))) {
             const { reply, fields } = JSON.parse(prompt.split('\n').find(line => line.startsWith('{"floor":')));
             const events = [], ready = fields.find(f => f.usage === '仅可购入');
@@ -70,6 +82,10 @@ const ctx = {
             if (fields?.length) return JSON.stringify({ items: fields.map(({ owner, field, kind }) =>
                 ({ owner, field, value: kind === 'number' ? '2' : '按依据核对后更新' })) });
             return JSON.stringify({ items: list.map(row => ({ owner: row.owner, data: row.example })) });
+        }
+        if (prompt.startsWith('只转换原文的文风')) {
+            const text = JSON.parse(prompt.split('\n').at(-1)).原文;
+            return JSON.stringify([text + '。', '「' + text + '」', text + '……']);
         }
         if (!prompt.includes('草稿') && !prompt.includes('本次参考')) throw Error('本例没有模拟此类生成。');
         const material = JSON.parse(prompt.split('\n').at(-1));

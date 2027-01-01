@@ -85,6 +85,8 @@ export function quickPanel(parent,session,choices,readFloor) {
     function update() {
         for (const el of controls) el.disabled=state.busy;
         result.replaceChildren();
+        try { state.receipt?.check?.(); }
+        catch { state.receipt=null; }
         const receipt=state.receipt;
         const visible=receipt && choices.some(c=>c.id===receipt.id);
         const text=state.busy?'正在处理…':state.error || (visible ? receipt.message : '');
@@ -104,7 +106,7 @@ export function quickPanel(parent,session,choices,readFloor) {
         if (receipt.undo) button(result,'undo','撤销时间变化',async()=>{
             state.error='';
             readFloor?.().assertActive();
-            if (await receipt.undo()) state.receipt={id:receipt.id,message:'已撤销时间变化。'};
+            if (await receipt.undo()) state.receipt={id:receipt.id,check:receipt.check,message:'已撤销时间变化。'};
         });
     }
     state.updates.add(update);

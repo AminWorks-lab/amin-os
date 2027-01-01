@@ -1,7 +1,7 @@
 // App-local UI bindings. Every delayed action verifies its editor and draft again.
 export function controls(root, options) {
     const {value,change,notice,readOnly,signal,host,confirm}=options;
-    let closed=false,rev=0,session=0,job=null,confirming=false;
+    let closed=false,rev=0,session=0,job=null,confirming=false,lookup=null;
     const doc=root.ownerDocument;
     function add(parent,tag,text='',cls='',id='') {
         const el=doc.createElement(tag);
@@ -17,6 +17,8 @@ export function controls(root, options) {
         rev++;
         job?.abort();
         job=null;
+        lookup?.abort();
+        lookup=null;
     }
     function dispose(){
         closed=true;
@@ -58,6 +60,13 @@ export function controls(root, options) {
         return el;
     }
     function mark(){if(!readOnly && active()){invalidate();change(value);}}
+    async function linkedAction(work){
+        if(!active()||readOnly||lookup)return;
+        const current=lookup=new AbortController();
+        try{await work(current.signal);}
+        catch(error){if(!current.signal.aborted)throw error;}
+        finally{if(lookup===current)lookup=null;}
+    }
     async function ask(title,preview,accept='确定',dangerous=false,description='确认后更新本页草稿，保存后生效。'){
         if(!active()||readOnly||confirming)return false;
         const key=rev;
@@ -92,12 +101,18 @@ export function controls(root, options) {
         button(form,'核对选段','preview',()=>{preview.textContent=chosen().map(r=>r.floor+' 楼 · '+r.name+'  '+r.text).join('\n');});
         if(!host.canGenerate?.()||!host.generate){note(parent,'模型不可用，可以手写。');return;}
         const bar=row(form);
-        const go=button(bar,title,'generate',async()=>{
-            const selected=chosen(), token=rev, frame=session, ctrl=new AbortController();
+        generateRange(bar,title,'generate',chosen,action);
+    }
+    function generateRange(bar,title,id,chosen,action) {
+        if(readOnly||!host?.canGenerate?.()||!host.generate)return;
+        const go=button(bar,title,id,async()=>{
+            const selected=structuredClone(chosen()), token=rev, frame=session, ctrl=new AbortController();
             job?.abort(); job=ctrl;
             const body=JSON.stringify(selected.map(r=>({floor:r.floor,name:r.name,text:r.text})));
             const check=()=>{
                 if(ctrl.signal.aborted||!active()||token!==rev||frame!==session||job!==ctrl)throw Error('页面或草稿已变化。');
+                options.assertActive?.();
+                action.check?.();
                 const current=timeline();
                 if(selected.some(r=>!current.some(x=>x.floor===r.floor && x.candidate===r.candidate && x.revision===r.revision && x.text===r.text)))
                     throw Error('来源消息或候选已变化，未采用结果。');
@@ -105,14 +120,14 @@ export function controls(root, options) {
             go.disabled=true;stop.hidden=false;notice('正在整理选定的剧情…');
             try{
                 check();
-                const result=await host.generate(action.prompt(body),{signal:ctrl.signal,assertActive:check});
+                const result=await host.generate(action.prompt(body,selected),{signal:ctrl.signal,assertActive:check});
                 check();
                 if(typeof result!=='string'||!result.trim())throw Error('模型没有返回内容。');
                 await action.done(result.trim(),selected,check);
             }catch(e){if(!ctrl.signal.aborted)throw e;}
             finally{if(job===ctrl)job=null;go.disabled=false;stop.hidden=true;}
         },'primary');
-        const stop=button(bar,'停止等待','cancel-ai',()=>{invalidate();notice('已停止等待。');});
+        const stop=button(bar,'停止等待',id==='generate'?'cancel-ai':id+'-cancel',()=>{invalidate();notice('已停止等待。');});
         stop.hidden=true;
     }
     function generateDraft(parent,current,spec,create,adopt) {
@@ -142,5 +157,5 @@ export function controls(root, options) {
             }
         },'生成资料草稿');
     }
-    return {page,add,clear,mark,field,button,ask,note,row,card,dispose,timeline,source,generateDraft,active};
+    return {page,add,clear,mark,field,button,ask,note,row,card,dispose,timeline,source,generateDraft,generateRange,active,linkedAction};
 }

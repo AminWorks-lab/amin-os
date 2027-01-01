@@ -64,6 +64,13 @@ export function createSheet(text, newId) {
     return { id: newId(), tree, initial: structuredClone(tree), log: [] };
 }
 
+// Only the untouched, empty sheet offered by the direct panel entry is a
+// new draft. A cleared panel can still have a baseline, a log or protected data.
+export function blankPanel(item) {
+    return !!item.sheet && !item.origin && !item.text && !item.sheet.tree.length &&
+        !item.sheet.initial.length && !item.sheet.log.length;
+}
+
 export function makeNode(type, name, value, newId) {
     if (!nameValid(name)) throw Error('请填写名称，避开星号、分隔符与方括号。');
     if (type === 'field' && !fieldValid(value)) throw Error('请填写单行内容，不能只有左括号。');

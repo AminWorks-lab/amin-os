@@ -2,6 +2,7 @@ import { asText, describe, difference, types, valueError } from './model.js';
 import { preferencesOf } from './templates.js';
 import { mountTools } from './tools.js';
 import { mountPermissions } from './permissions.js';
+import { mountFloorRecords } from './floor-records.js';
 
 function lines(text) {
     return text === '' ? [] : text.split(/\r\n?|\n/u);
@@ -75,10 +76,12 @@ export function mountEditor(root, options) {
         .status-workspace .status-compact > .badge { grid-column:2; justify-self:start; white-space:normal; }
         .status-workspace .status-profile .field { border-top:1px solid var(--line); padding-top:8px; }
     `);
+    const active = () => !closed && !signal?.aborted && root.contains(container) && root.isConnected !== false;
     const refreshArea = options.refreshSaved && add(container, 'div', 'row');
+    const releaseRecords = options.floorRecords && mountFloorRecords({ root: container, add, floorRecords: options.floorRecords,
+        floor: options.floor, active, assertActive: options.assertActive });
     const policyArea = !readOnly && add(container, 'div', 'stack');
     const page = add(container, 'div', 'stack');
-    const active = () => !closed && !signal?.aborted && root.contains(container) && root.isConnected !== false;
     const report = error => { if (active()) notice(error.message || '未完成操作，请重试。', true); };
     const { data, save: persist } = preferencesOf(preferences, notice, active);
     const folded = new Set(data.folded);
@@ -387,6 +390,18 @@ export function mountEditor(root, options) {
         group.fields.forEach((field, j) => editField(body, group, i, field, j));
         const actions = add(body, 'div', 'row');
         button(actions, '添加一项', 'add-' + i, () => addField(group, i));
+        button(actions, '复制分组', 'duplicate-group-' + i, () => {
+            const copy = structuredClone(group);
+            copy.id = newId();
+            for (const field of copy.fields) field.id = newId();
+            const base = group.title.trim() || '分组';
+            let count = 1;
+            do { copy.title = base + ' 副本 ' + count++; }
+            while (value.groups.some(row => row.title.trim() === copy.title));
+            value.groups.splice(i + 1, 0, copy);
+            revise('title-' + (i + 1));
+            notice('已复制分组、字段和当前值，请修改组名。原字段的引用、锁定和正文权限不会复制。');
+        }, 'quiet');
         add(actions, 'span', 'spacer');
         button(actions, '删除分组', 'remove-group-' + i, () => ask({
             title: '删除“' + (group.title || '未命名分组') + '”？',
@@ -411,6 +426,11 @@ export function mountEditor(root, options) {
         else revise('title-' + i);
     }
     function assistantShortcut(actions) {
+        button(actions, '状态模板', 'open-templates', () => {
+            const panel = container.querySelector('[data-testid="status-templates"]');
+            panel.open = true;
+            panel.scrollIntoView?.({ block: 'start' });
+        }, 'quiet');
         const update = saved.groups.length > 0;
         button(actions, update ? '按现有剧情更新状态' : '按设定建档', 'open-assistant', () => {
             const panel = container.querySelector('[data-testid="status-assistant"]');
@@ -485,6 +505,7 @@ export function mountEditor(root, options) {
         if (closed) return;
         closed = true;
         signal?.removeEventListener('abort', dispose);
+        releaseRecords?.();
         tools?.dispose();
         container.remove();
     }

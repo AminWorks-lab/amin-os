@@ -4,6 +4,24 @@ import { showBookPicker } from './book-view.js';
 export const modes = [['targeted','指定对象'], ['direct','直接发动，无指定目标']];
 const groupChoices = prefs => [['','未分组'], ...prefs.groups.map(g => [g.id, g.name])];
 
+export function originalRuleButton(ui, parent, rule, original) {
+    ui.button(parent, '用原文填提醒规则', 'rule-from-original', async () => {
+        const text = original(), before = rule.value;
+        if (!text?.trim()) throw Error('请先填写能力原文。');
+        if (text.length > 8000) throw Error('原文超过提醒规则的 8000 字符上限，请手动精简。未截断原文。');
+        if (text === before) return ui.notice('提醒规则已经与原文相同。');
+        const verify = ui.guard();
+        if (before.trim() && !await ui.ask('用能力原文替换提醒规则？',
+            '仅替换表单里的规则，保留现有提醒开关。取消会保留原规则。', text, '替换规则')) return;
+        verify();
+        ui.assertActive?.();
+        if (rule.value !== before || original() !== text) throw Error('原文或规则已变化，请重新核对。');
+        rule.value = text;
+        rule.oninput();
+        ui.notice('原文已填入提醒规则，可继续编辑。提醒开关未改变。');
+    }, 'quiet');
+}
+
 function editor(ui, item, verifySource) {
     const { page, panel, add, field, button, note, prefs, host, savePrefs, signal, guard, mark } = ui;
     const box = panel(page);
@@ -24,6 +42,7 @@ function editor(ui, item, verifySource) {
     input('policy', '同一使用者、目标与范围再次发动时', [['independent','独立记录'],['refresh','刷新时限'],['stack','叠层并刷新时限']]);
     input('cap', '叠层上限 · 1 到 99');
     input('rule', '提醒规则', 'textarea');
+    originalRuleButton(ui, box, fields.rule, () => fields.original.value);
     const current = () => ({ ...item, ...Object.fromEntries(Object.entries(fields).map(([k, el]) => [k, el.value])) });
     if (host.generate && host.canGenerate?.()) {
         const draft = ui.details(box, '用酒馆模型起草提醒');
@@ -148,12 +167,18 @@ export function renderLibrary(ui) {
     }
     button(tools, '管理分组', 'groups', () => go(groups));
     button(tools, '跨聊天导入导出', 'transfer-library', () => go(transfer));
-    const group = field(page, '分组', 'group-filter', '*', [['*','全部分组'], ...groupChoices(prefs)], draw);
-    const filter = field(page, '显示', 'view', 'visible', [['visible','可发动'],['hidden','隐藏'],['deleted','回收站']], draw);
+    const filters = ui.libraryFilters;
+    const choices = [['*','全部分组'], ...groupChoices(prefs)];
+    const group = field(page, '分组', 'group-filter', choices.some(([id]) => id === filters.group) ? filters.group : '*', choices, draw);
+    const filter = field(page, '显示', 'view', filters.view ?? 'visible', [['visible','可发动'],['hidden','隐藏'],['deleted','回收站']], draw);
+    const query = field(page, '搜索能力名称、原文或规则', 'skill-search', filters.query ?? '', 'input', draw);
     const list = ui.add(page, 'div', '', 'stack');
     function draw() {
+        Object.assign(filters, { group: group.value, view: filter.value, query: query.value });
+        const term = query.value.trim().toLowerCase();
         list.replaceChildren();
         const items = prefs.skills.filter(s => (group.value === '*' || s.group === group.value) &&
+            [s.name, s.original, s.rule].some(text => text.toLowerCase().includes(term)) &&
             (s.deleted ? 'deleted' : s.hidden ? 'hidden' : 'visible') === filter.value);
         if (!items.length) note(list, '这里还没有能力。');
         for (const [i,s] of items.entries()) {
@@ -173,7 +198,10 @@ export function renderLibrary(ui) {
             button(controls, '编辑', 'edit-' + i, () => go(next => editor(next, s)));
             if (i) button(controls, '上移', 'move-' + i, () => savePrefs({ ...prefs,
                 skills: swap(prefs.skills, index, prefs.skills.indexOf(items[i-1])) }));
-            button(controls, s.hidden ? '显示' : '隐藏', 'hide-' + i, () => update({ hidden: !s.hidden }));
+            button(controls, s.hidden ? '显示' : '隐藏', 'hide-' + i, () => {
+                if (s.hidden) filters.view = 'visible';
+                return update({ hidden: !s.hidden });
+            });
             button(controls, '移至回收站', 'delete-' + i, async () => {
                 if (await ask('回收能力？', '已发动的效果保持原状。', s.name, '回收', true)) await update({ deleted: true });
             }, 'danger-text');

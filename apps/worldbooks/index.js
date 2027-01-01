@@ -1,4 +1,4 @@
-import { manager, editBook, filterRows, parseShare, share, rules, shelfProfiles, updateShelf, readingList } from './model.js';
+import { manager, editBook, filterRows, parseShare, share, rules, shelfProfiles, updateShelf, readingList, compareSnapshot } from './model.js';
 
 const flag = value => value === null ? '保持' : value ? '开' : '关';
 const modes = [['keep', '保持原状'], ['on', '开启'], ['off', '关闭']];
@@ -25,6 +25,7 @@ function mount(root, ctx, model, floor) {
     const active = () => { view.signal.throwIfAborted(); ctx.assertActive(); };
     const ask = text => doc.defaultView.confirm(text);
     const selected = new Set();
+    const filters = new Map();
     let draft = ctx.scratch.draft?.value ?? model.snapshot().profiles[0] ?? { name: '常用组合', books: [] };
     let catalog, book, busy = false, limit = 40;
     function add(parent, tag, text = '', cls = '', id) {
@@ -105,6 +106,7 @@ function mount(root, ctx, model, floor) {
     }, 'save', 'primary');
     button(actions, '新建', () => load({ name: '', books: [] }, true), 'new');
     const dirty = add(actions, 'span', '', 'muted');
+    const scanHint = box(body, 'row');
     const saved = add(body, 'details');
     add(saved, 'summary', '切换与分享组合');
     const profiles = box(saved);
@@ -166,12 +168,15 @@ function mount(root, ctx, model, floor) {
     const browse = box(browser, 'row');
     button(browse, '打开所选书', async () => {
         if (!choices.value) throw Error('当前范围没有可打开的书。');
-        const data = await host.read(choices.value);
+        const key = choices.value;
+        const data = await host.read(key);
         active();
+        if (choices.value !== key || data.key !== key) throw Error('所选世界书已变化，请重新打开。');
         book = data;
         restoreChecks();
-        query.value = '';
-        filter.value = 'all';
+        const previous = filters.get(key);
+        query.value = previous && previous.id === book.id ? previous.query : '';
+        filter.value = previous && previous.id === book.id ? previous.filter : 'all';
         limit = 40;
         drawEntries();
     }, 'open', 'primary');
@@ -183,7 +188,17 @@ function mount(root, ctx, model, floor) {
     global.onchange = () => run(() => edit(undefined, selected, bool(global.value)));
     const query = input(editor, '搜索本书标题、编号、关键词或正文', 'query');
     const filter = select(editor, '显示条目', [['all', '全部条目'], ['on', '原件开启'], ['off', '原件关闭'], ['picked', '仅勾选']], 'filter');
-    filter.onchange = query.oninput = () => { limit = 40; drawEntries(); };
+    filter.onchange = query.oninput = () => {
+        if (!book || view.signal.aborted) return;
+        filters.set(book.key, { id:book.id, query:query.value, filter:filter.value });
+        limit = 40;
+        drawEntries();
+    };
+    button(editor, '重置本书筛选', () => {
+        query.value = '';
+        filter.value = 'all';
+        query.oninput();
+    }, 'reset-filter');
     const count = add(editor, 'span', '', 'muted', 'count');
     const reading=box(editor);
     const bulk = box(editor, 'row');
@@ -237,19 +252,47 @@ function mount(root, ctx, model, floor) {
         editor.hidden = !book;
         if (!book) return;
         drawReading();
-        const cfg = draft.books.find(b => b.key === book.key);
+        const plan = draft.books.find(b => b.key === book.key);
+        const replaced = plan?.id && plan.id !== book.id;
+        const cfg = replaced ? undefined : plan;
         const desired = new Map(cfg?.entries.map(e => [e.uid, e.enabled]));
         heading.textContent = book.name + (book.embedded ? ' · 卡内只读' : ' · 全局' + (book.global === null ? '未知' : flag(book.global)));
-        global.disabled = book.embedded;
+        global.disabled = book.embedded || !!replaced;
         global.value = mode(cfg?.global ?? null);
         const rows = filterRows(book.rows, query.value, filter.value, selected);
         const hidden = selected.size - rows.filter(row => selected.has(row.uid)).length;
         count.textContent = '匹配 ' + rows.length + ' / ' + book.rows.length + ' · 勾选 ' + selected.size + '，其中筛掉 ' + hidden +
-            '。勾选保存到本聊天，仅用于批量操作。';
+            (replaced ? '。同名书标识已变化。请先从组合移除旧书。' : '。勾选保存到本聊天，仅用于批量操作。');
         bulk.replaceChildren();
-        bulk.hidden = book.embedded;
+        bulk.hidden = book.embedded || !!replaced;
         button(bulk, '勾选全部匹配', () => { rows.forEach(r => selected.add(r.uid)); edit(); }, 'pick');
+        button(bulk, '取消匹配勾选', () => { rows.forEach(r => selected.delete(r.uid)); edit(); }, 'unpick-matched')
+            .disabled = selected.size === hidden;
         button(bulk, '清空勾选', () => { selected.clear(); edit(); }, 'unpick');
+        if (selected.size) {
+            const preview = add(bulk, 'details', '', 'stack', 'picked-preview');
+            add(preview, 'summary', '查看并复制所选 ' + selected.size + ' 项（含筛掉的 ' + hidden + ' 项）');
+            const source = book, picked = book.rows.filter(row => selected.has(row.uid));
+            preview.ontoggle = () => {
+                if (!preview.open || source !== book || !bulk.contains(preview) || view.signal.aborted ||
+                    preview.childElementCount > 1) return;
+                const text = add(preview, 'textarea', '', '', 'picked-text');
+                text.readOnly = true;
+                text.rows = 7;
+                text.setAttribute('aria-label', '已勾选的条目正文');
+                text.value = picked.map(row => '#' + row.uid + ' ' + row.title + '\n' + row.text).join('\n\n');
+                button(preview, '复制已预览内容', async () => {
+                    if (source !== book || !bulk.contains(preview)) return;
+                    try { await doc.defaultView.navigator.clipboard.writeText(text.value); return '已复制所选条目。'; }
+                    catch {
+                        active();
+                        text.focus();
+                        text.select();
+                        return '请手动复制已选文字。';
+                    }
+                }, 'copy-picked');
+            };
+        }
         for (const [action, label] of modes) {
             button(bulk, '勾选项' + label, () => edit(bool(action), selected), 'batch-' + action).disabled = !selected.size;
         }
@@ -265,14 +308,14 @@ function mount(root, ctx, model, floor) {
         for (const row of rows.slice(0, limit)) {
             const item = box(list, 'panel stack');
             const label = add(item, 'label', '', 'check');
-            if (!book.embedded) {
+            if (!book.embedded && !replaced) {
                 const check = add(label, 'input', '', '', 'pick-' + row.uid);
                 check.type = 'checkbox';
                 check.checked = selected.has(row.uid);
                 check.onchange = () => run(() => { if (check.checked) selected.add(row.uid); else selected.delete(row.uid); edit(); });
             }
             add(label, 'span', '#' + row.uid + ' ' + row.title + ' · 原件' + flag(row.enabled), 'muted');
-            if (!book.embedded) {
+            if (!book.embedded && !replaced) {
                 const setting = select(item, '组合', modes, 'mode-' + row.uid);
                 setting.value = mode(desired.get(row.uid) ?? null);
                 setting.onchange = () => run(() => edit(bool(setting.value), [row.uid]));
@@ -320,17 +363,39 @@ function mount(root, ctx, model, floor) {
         }
         part();
     }
-    function drawLocal(data){
+    let scanActions;
+    const unknownSwitches = '开关明细不足，请重新预览核对';
+    function jumpToScan(parent, id, label) {
+        const link = add(parent, 'button', label, 'quiet', id);
+        link.type = 'button';
+        // Focus the group, never an action. This must not request or revoke a grant.
+        link.onclick = () => {
+            if (busy || view.signal.aborted) return;
+            try { active(); } catch { return; }
+            drawSummary();
+            const target = scanActions ?? generation;
+            target.tabIndex = -1;
+            target.focus?.({ preventScroll: true });
+            target.scrollIntoView?.({ block: 'center' });
+        };
+    }
+    function drawLocal(data, snapshot){
         local.replaceChildren();
         const current=data.temporary??data.local;
         add(local,'strong','本聊天阅读清单'+(current?' · '+(data.suspended?'已暂停':data.temporary?'临时':'固定')+' · '+current.name:''));
-        add(local,'p','仅在这里筛选可阅读和复制的条目。不会更改原件、酒馆触发规则或正文提示。临时清单保留至撤销。','muted');
+        if (snapshot) {
+            const state = !current ? '未使用清单' : data.suspended ? '清单已暂停' : '清单仅供阅读';
+            add(local, 'p', state + '，生成快照「' + snapshot.name + '」仍获授权。' +
+                (current ? '清单对照快照 · ' + (compareSnapshot(snapshot, current, '清单') ?? unknownSwitches) + '。' : '') +
+                '暂停或移除清单不会撤销授权。', 'muted', 'scan-reading');
+        } else add(local,'p','仅在这里筛选可阅读和复制的条目。不会更改原件、酒馆触发规则或正文提示。临时清单保留至撤销。','muted');
         const row=box(local,'row');
         const update=async action=>{await action();active();drawReading();};
         button(row,'临时使用当前组合',()=>{
             if(data.temporary&&!ask('替换现有临时清单？原先固定的清单仍保留。'))return;
             return update(()=>model.trial(draft));
         },'trial').disabled=!draft.books.length;
+        if (snapshot) jumpToScan(row, 'scan-reading-jump', '查看替换或撤销入口');
         if(!current)return;
         button(row,'取回组合',()=>load(current,true),'reuse');
         button(row,data.suspended?'继续使用':'暂停清单',()=>update(model.suspend),'suspend');
@@ -344,6 +409,9 @@ function mount(root, ctx, model, floor) {
     }
     function drawGeneration() {
         generation.replaceChildren();
+        scanHint.replaceChildren();
+        scanHint.hidden = true;
+        scanActions = null;
         add(generation, 'strong', '本聊天生成 · 条目开关');
         const scan = host.scan;
         if (!scan?.supported) {
@@ -351,16 +419,23 @@ function mount(root, ctx, model, floor) {
             return;
         }
         let current;
+        scanHint.hidden = false;
         try { current = scan.current(); }
         catch (error) {
+            add(scanHint, 'span', '生成授权状态未知，请刷新核对。', 'muted', 'scan-status');
             add(generation, 'p', '无法核对生成授权，请刷新后重试。' + error.message, 'notice error');
             return;
         }
+        const switchSummary = current && compareSnapshot(current, draft);
+        add(scanHint, 'span', current ?
+            '生成已授权「' + current.name + '」。当前组合对照快照 · ' + (switchSummary ?? unknownSwitches) +
+            '。修改、保存或删除组合不会同步到快照。' : '生成未授权。保存组合不会改变酒馆生成。', 'muted', 'scan-status');
+        jumpToScan(scanHint, 'scan-jump', current ? '查看替换或撤销入口' : '查看生成预览入口');
         add(generation, 'p', current ?
             '已授权快照「' + current.name + '」 · ' + current.books + ' 本 · ' + current.count + ' 项（开 ' +
             current.enabled + '，关 ' + current.disabled + '） · ' + new Date(current.at).toLocaleString() :
             '未授权，沿用酒馆原有设置。', '', 'scan-current');
-        if (current?.switches?.length) {
+        if (switchSummary) {
             const details = add(generation, 'details', '', '', 'scan-details');
             add(details, 'summary', '查看已授权的条目');
             const groups = new Map();
@@ -380,6 +455,10 @@ function mount(root, ctx, model, floor) {
         add(generation, 'p', count ? '将预览编辑中的 ' + count + ' 个条目开关，包括未保存的改动。' :
             '请先在书中将至少一个条目设为开启或关闭。仅勾选或设置全局开关无效。', 'muted');
         const row = box(generation, 'row');
+        scanActions = row;
+        row.dataset.testid = 'worldbooks-scan-actions';
+        row.setAttribute('role', 'group');
+        row.setAttribute('aria-label', '本聊天生成快照操作');
         button(row, current ? '预览并替换生成快照' : '预览并用于本聊天生成', async () => {
             const applied = await scan.set(draft.name, rules(draft), view.signal);
             return applied ? '已授权生成快照，未改写原件。' : '已取消，生成授权未变。';
@@ -388,12 +467,13 @@ function mount(root, ctx, model, floor) {
             await scan.revoke();
             return '已撤销生成授权，组合和阅读清单保留。';
         }, 'scan-revoke');
-        add(generation, 'p', '修改或删除组合、暂停阅读清单都不会更新快照。请在这里替换或撤销。停用或卸载应用也会撤销授权。', 'muted');
+        add(generation, 'p', '停用或卸载应用也会撤销授权。', 'muted');
+        return current;
     }
     function drawSummary() {
         const data = model.snapshot();
-        drawGeneration();
-        drawLocal(data);
+        const snapshot = drawGeneration();
+        drawLocal(data, snapshot);
         dirty.textContent = ctx.scratch.draft ? '未保存' : '';
         profiles.replaceChildren();
         for (const p of data.profiles) {

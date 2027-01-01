@@ -1,6 +1,6 @@
 # AminOS · 应用工作台
 
-**0.8.1 试用版 · 主分支 `main`**
+**0.8.2 试用版 · 主分支 `main`**
 
 AminOS 是酒馆里的应用平台。每段聊天都有自己的桌面，可以只装朗读、写作工具，也可以用人物、地图和剧情档案一起管理故事。18 个内置应用都能按聊天选装。手动记事和存档不需要配置 AI。
 
@@ -28,9 +28,13 @@ TT 的 Git 安装框不接收 ZIP。使用早期二代分支 `platform-v2` 的�
 
 - **免重复选装**　「应用中心 → 应用预设 → 本聊已启用」，起名并保存为新聊天默认。第一次打开尚未配置过的聊天时自动装一次。已经打开的聊天点「装到本聊」只补缺。预设不带资料或权限。
 - **[Windows 10 磁贴](docs/desktop.md)**　长按移动，或点「编辑布局」改名称、占格和列数。每个聊天各自保存。
-- **[楼中层](docs/floors.md)**　点消息旁的应用，在原楼正文下展开。再点收起。最新楼可直接打开「存档与历史」，留空名称点「快速存档」。
+- **一边写一边查**　在窗口上方点关联应用，或点「暂放」回桌面开另一个应用。在底部切回原窗口接着写。其他窗口改了进度时，请先看「读取新进度」旁的提示。
+- **[楼中层](docs/floors.md)**　点消息旁的应用，在原楼正文下展开。再点收起。桌面应用上方的「定位到最新楼」也能直达原楼。最新楼可直接打开「存档与历史」，留空名称点「快速存档」。
+- **[人物面板和世界面板](docs/panels.md)**　启用「资料副本」后，桌面顶部直接选分类。可以从原卡或世界书建面板，也能从空白开始。
 - **[能力库](docs/effects.md)**　打开「能力面板 → 能力库 → 从世界书导入」，选一本书，勾选多项，点「加入能力库」。
-- **[人物卡](docs/people-shortcuts.md)**　从已保存的人物直接去登记关系、物品、账户、日程和记忆。需要提供给正文的资料可在[联动页](docs/prompts.md)预览。
+- **[人物卡](docs/people-shortcuts.md)**　从已保存的人物直接去登记关系、物品、账户、日程和记忆。要检定时可以带上已存属性。
+- **[写作](docs/writing.md)与[朗读](docs/reading.md)**　换一批回复前可沿用上批选材，支持只转草稿文风。朗读可以记住多套语音方案，按对话或旁白找回录音。
+- **重复用一组设置**　[AI 配置](docs/ai.md)、[正文来源清单](docs/prompts.md)和[手动核对范围](docs/linkage.md)各自可保存多份。载入后在当前聊天核对，跨聊天不会代为授权。
 
 ## 先试一次候选切换
 
@@ -55,6 +59,6 @@ TT 的 Git 安装框不接收 ZIP。使用早期二代分支 `platform-v2` 的�
 
 ## 在电脑上离线体验
 
-准备好 Node.js、npm 和 Python 3 后，在本分支项目根目录运行 `npm run package:platform`。用较新的 Edge 或 Chrome 打开生成的 `dist/AminOS-platform-0.8.1-preview.html`。示例使用模拟聊天和模型响应，无需连接酒馆或提供密钥。
+准备好 Node.js、npm 和 Python 3 后，在本分支项目根目录运行 `npm run package:platform`。用较新的 Edge 或 Chrome 打开生成的 `dist/AminOS-platform-0.8.2-preview.html`。示例使用模拟聊天和模型响应，无需连接酒馆或提供密钥。
 
-运行 `npm test` 可执行自动化测试。已安装 Playwright 和 Edge 的电脑还可以在打包后运行 `python scripts/test-start-browser.py` 验证磁贴、预设和世界书入库。版本变化见[更新记录](CHANGELOG.md)。
+先安装开发依赖，再运行 `npm test` 执行自动化测试。已安装 Playwright 和 Edge 的电脑还可以在打包后运行 `python scripts/test-start-browser.py` 验证磁贴、预设和世界书入库，或运行 `python scripts/test-navigation-browser.py` 验证暂放、楼内切换和跨聊天清单。版本变化见[更新记录](CHANGELOG.md)。

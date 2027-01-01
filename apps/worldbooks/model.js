@@ -79,6 +79,34 @@ export function rules(value) {
     ]);
 }
 
+// A scan exposes switch identities, not its source signatures. Comparing these
+// cannot establish that the current book or its contents are still the same.
+export function compareSnapshot(current, combination, label = '组合') {
+    const switches = current?.switches;
+    if (!Array.isArray(switches) || !switches.length || switches.length !== current.count) return null;
+    const remaining = new Map();
+    for (const item of switches) {
+        if (!text(item?.world) || !text(item.uid) || typeof item.enabled !== 'boolean') return null;
+        const key = JSON.stringify([item.world, item.uid]);
+        if (remaining.has(key)) return null;
+        remaining.set(key, item.enabled);
+    }
+    let extra = 0, changed = 0;
+    for (const book of combination.books) {
+        for (const item of book.entries) {
+            const key = JSON.stringify([book.name, item.uid]);
+            if (!remaining.has(key)) extra++;
+            else if (remaining.get(key) !== item.enabled) changed++;
+            remaining.delete(key);
+        }
+    }
+    return [
+        extra && '仅' + label + '有 ' + extra + ' 项',
+        remaining.size && '仅快照有 ' + remaining.size + ' 项',
+        changed && '开关不同 ' + changed + ' 项',
+    ].filter(Boolean).join('、') || '书名、条目编号和开关相同，未核对原件';
+}
+
 export function editBook(value, book, global, selected, action, picked = selected) {
     if (book.embedded) throw Error('卡内世界书仅供查看。');
     const old = value.books.find(b => b.key === book.key);

@@ -135,6 +135,8 @@ export function mountEditor(root, options) {
         });
     }
     const ui = { page, value, host, readOnly, add, panel, line, note, details, field, button, go, show, locate,
+        references: options.references, floor: options.floor, assertActive: options.assertActive, libraryFilters: {},
+        refreshForChecks: options.refreshForChecks, related: options.related,
         ask, guard, savePrefs, commit, notice, get prefs() { return prefs; }, mark(value = true) { dirty = value; revision++; },
         signal: controller.signal, newId: options.newId ?? (() => crypto.randomUUID()), batch: options.batch,
         launch: skill => go(current => launchForm(current, skill)), saved: options.saved };
