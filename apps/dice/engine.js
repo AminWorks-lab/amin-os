@@ -1,12 +1,16 @@
-// All randomness is local. No host macros, script evaluation or model requests.
+// Based on AminOS 0.30's apps/dice/engine.js. No host macros, script evaluation
+// or model requests. Replay always injects the recorded faces instead of RNG.
 export const LIMITS = Object.freeze({ formula: 160, terms: 24, dice: 100, sides: 1000000, modifier: 1000000, batch: 20, batchDice: 400, presets: 60 });
 const integer = (value, min, max, label) => {
-    if (value === '' || value === null || value === undefined || !Number.isSafeInteger(Number(value)) || Number(value) < min || Number(value) > max) throw Error(`${label}需为 ${min}–${max} 的整数。`);
+    if ((typeof value !== 'number' && !(typeof value === 'string' && /^[+-]?\d+$/.test(value.trim()))) ||
+        !Number.isSafeInteger(Number(value)) || Number(value) < min || Number(value) > max) {
+        throw Error(label + '需为 ' + min + ' 至 ' + max + ' 的整数。');
+    }
     return Number(value);
 };
 const choice = (value, allowed, fallback, label) => { const next = value ?? fallback; if (!allowed.includes(next)) throw Error(`${label}不受支持。`); return next; };
 export function randomInt(sides, cryptoSource = globalThis.crypto) {
-    integer(sides, 1, LIMITS.sides, '骰面');
+    sides = integer(sides, 1, LIMITS.sides, '骰面');
     if (typeof cryptoSource?.getRandomValues !== 'function') throw Error('当前浏览器不支持安全随机数，无法掷骰。');
     const range = 0x100000000, cutoff = range - range % sides, buffer = new Uint32Array(1);
     // Rejection sampling removes the modulo bias for non-power-of-two dice.
@@ -14,7 +18,8 @@ export function randomInt(sides, cryptoSource = globalThis.crypto) {
     throw Error('随机数源持续返回无效区间，请重试。');
 }
 export function parseFormula(value) {
-    const raw = String(value ?? '').trim();
+    const raw = typeof value === 'string' ? value.trim() : '';
+    if (/\d\s+\d/.test(raw)) throw Error('数字之间不能用空格分隔，请明确写出加号或减号。');
     if (!raw || raw.length > LIMITS.formula) throw Error(`公式需为 1–${LIMITS.formula} 个字符。`);
     const source = raw.replace(/\s+/g, '').toLowerCase();
     if (!/^[0-9dkhl+\-]+$/.test(source)) throw Error('支持 NdS、kh/kl 保留骰以及整数加减，例如 2d6+3 或 4d6kh3。');
@@ -33,6 +38,7 @@ export function parseFormula(value) {
     }
     if (!diceCount) throw Error('公式至少需要一枚骰子。');
     const formula = terms.map((t, i) => `${t.sign < 0 ? '-' : i ? '+' : ''}${t.type === 'dice' ? `${t.count}d${t.sides}${t.keepMode ? t.keepMode + t.keep : ''}` : t.value}`).join('');
+    if (formula.length > LIMITS.formula) throw Error('补齐骰数后公式过长，请缩短公式。');
     return { formula, terms, diceCount };
 }
 function die(sides, rng) { return integer(rng(sides), 1, sides, '随机骰点'); }
@@ -51,9 +57,10 @@ export function evaluateFormula(parsed, rng = randomInt) {
     return { formula: parsed.formula, terms, total, breakdown };
 }
 export function normalizeConfig(input = {}) {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) throw Error('骰子配置无效。');
     const mode = choice(input.mode, ['generic', 'dnd', 'coc'], 'generic', '规则');
     const label = String(input.label ?? '').replace(/[\r\n]+/g, ' ').trim();
-    if (label.length > 80 || /\{\{|\}\}/.test(label)) throw Error('判定名称最多 80 字，不能包含酒馆宏。');
+    if (label.length > 80 || /\{\{|\}\}|[\u0000-\u001f\u007f<>【】]/.test(label)) throw Error('判定名称最多 80 字，不能包含酒馆宏、标签或特殊括号。');
     const batch = integer(input.batch ?? 1, 1, LIMITS.batch, '重复次数');
     if (mode === 'generic') {
         const parsed = parseFormula(input.formula ?? '1d20');
@@ -74,10 +81,10 @@ export function rollDnd(config, rng = randomInt) {
     const advantageLabel = { normal: '普通', advantage: '优势取高', disadvantage: '劣势取低' }[c.advantage];
     return { formula: `1d20${c.modifier < 0 ? '' : '+'}${c.modifier}`, dice, natural, total, success, naturalLabel, verdict, breakdown: `D20 ${advantageLabel} [${dice.join(', ')}] → ${natural} ${c.modifier < 0 ? '−' : '+'} ${Math.abs(c.modifier)} = ${total}${c.dc === null ? '' : `；目标 ${c.dc}`}；${[naturalLabel, verdict].filter(Boolean).join('；')}` };
 }
-export function percentile(tens, units) { integer(tens, 0, 9, '十位'); integer(units, 0, 9, '个位'); return tens * 10 + units || 100; }
+export function percentile(tens, units) { return integer(tens, 0, 9, '十位') * 10 + integer(units, 0, 9, '个位') || 100; }
 export function cocOutcome(value, skill, difficulty = 'regular') {
-    integer(value, 1, 100, '百分骰'); integer(skill, 1, 999, '技能值');
-    choice(difficulty, ['regular', 'hard', 'extreme'], 'regular', '难度');
+    value = integer(value, 1, 100, '百分骰'); skill = integer(skill, 1, 999, '技能值');
+    difficulty = choice(difficulty, ['regular', 'hard', 'extreme'], 'regular', '难度');
     const thresholds = { regular: skill, hard: Math.floor(skill / 2), extreme: Math.floor(skill / 5) }, target = thresholds[difficulty];
     // CoC 7e uses the required success chance for the fumble boundary.
     const fumble = value === 100 || (target < 50 && value >= 96);

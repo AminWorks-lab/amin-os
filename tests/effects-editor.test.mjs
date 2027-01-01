@@ -1,0 +1,242 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mountEditor } from '../apps/effects/index.js';
+import { defaults, definition } from '../apps/effects/library.js';
+import { empty, launch, activation, reminders } from '../apps/effects/model.js';
+
+class Node {
+    constructor(tag) {
+        this.tag = tag;
+        this.dataset = {};
+        this.style = {};
+        this.children = [];
+        this.ownerDocument = { createElement: tag => new Node(tag) };
+    }
+    append(node) { this.children.push(node); node.parentNode = this; }
+    replaceChildren() { this.children = []; }
+    contains(el) { return this === el || this.children.some(c => c.contains(el)); }
+    remove() { this.parentNode.children = this.parentNode.children.filter(x => x !== this); }
+    find(key) {
+        if (this.dataset.testid === 'effects-' + key) return this;
+        for (const c of this.children) {
+            const result = c.find(key);
+            if (result) return result;
+        }
+    }
+}
+
+const s = { ...definition('skill'), name:'月光', original:'能照亮甲板', rule:'舱内无效', scope:'甲板\n船头' };
+function mount(options = {}) {
+    let prefs = options.prefs ?? { ...defaults(), skills:[s] }, version = 4, n = 0;
+    const calls = [], notices = [], confirmations = [], controller = new AbortController();
+    const value = options.value ?? empty(), root = new Node('root');
+    const clean = mountEditor(root, {
+        signal: controller.signal, value, saved:structuredClone(value), newId: () => 'key' + ++n,
+        preferences: { read: () => ({ value:prefs, version }), async write(next,v) {
+            assert.equal(v,version);
+            prefs = next;
+            return { version:++version };
+        } },
+        confirm: async details => { confirmations.push(details); return true; },
+        change: updated => calls.push(structuredClone(updated)),
+        notice: (msg,err) => notices.push({ msg,err }), ...options,
+    });
+    function get(key) {
+        const el = root.find(key);
+        assert.ok(el,'控件缺失 ' + key + ' · ' + JSON.stringify(notices.at(-1)));
+        return el;
+    }
+    function input(key, next) {
+        const el = get(key);
+        if (el.type === 'checkbox') el.checked = next;
+        else el.value = next;
+        (el.oninput ?? el.onchange)();
+    }
+    return { get, root, value, notifications:notices, calls, confirmations, clean, controller,
+        prefs: () => prefs, click: key => get(key).onclick(), input };
+}
+
+test('模拟界面手写、分组、隐藏、找回、跨聊复制和删除分组均不产生剧情写入', async () => {
+    const x = mount({ prefs:defaults() });
+    const { click,input,get } = x;
+    await click('library');
+    await click('groups');
+    input('group-name','夜间');
+    await click('add-group');
+    await click('new');
+    input('name','月光');
+    input('group',x.prefs().groups[0].id);
+    input('original','原文');
+    input('rule','提醒');
+    await click('save-skill');
+    await click('hide-0');
+    assert.ok(!x.root.find('launch-0'));
+    input('view','hidden');
+    await click('hide-0');
+    await click('delete-0');
+    input('view','deleted');
+    await click('restore-0');
+    await click('transfer-library');
+    input('select-' + x.prefs().skills[0].id,true);
+    await click('export');
+    input('json',get('output').value);
+    await click('import');
+    assert.equal(x.prefs().skills.length,2);
+    await click('groups');
+    await click('drop-0');
+    assert.equal(x.prefs().skills[0].group,'');
+    assert.equal(x.prefs().skills[1].rule,'提醒');
+    assert.equal(x.calls.length,0);
+    x.clean();
+});
+
+test('模拟界面选书、筛选、AI 起草与采用分开，原书不动，误切需确认', async () => {
+    const source = Object.freeze({ title:'海风', text:'  第一行\n第二行 ', source:'气候' });
+    let prompt;
+    const x = mount({ host:{
+        async listSources(kind) { assert.equal(kind,'world'); return [source]; },
+        canGenerate: () => true,
+        async generate(input, options) { prompt = input; options.assertActive(); return '草案'; },
+    }, confirm:async () => false });
+    const { click,input,get } = x;
+    await click('library');
+    await click('books');
+    input('filter','缺失');
+    assert.ok(!x.root.find('copy-0'));
+    input('filter','气候');
+    await click('copy-0');
+    assert.equal(get('original').value,source.text);
+    input('rule','已知规则');
+    input('request','缩短');
+    await click('draft');
+    assert.match(prompt,/海风.*第一行.*已知规则.*缩短/);
+    assert.equal(get('rule').value,'已知规则');
+    input('candidate','修改版');
+    await click('adopt');
+    await click('records');
+    assert.equal(get('rule').value,'修改版');
+    assert.equal(x.prefs().skills.length,1);
+    await click('save-skill');
+    assert.equal(x.prefs().skills[1].rule,'修改版');
+    assert.equal(x.prefs().skills[1].original,source.text);
+    assert.equal(x.calls.length,0);
+});
+
+test('模拟界面逐候选发动、转让、分割、暂停、解除、移除和双重提醒授权', async () => {
+    const x = mount();
+    const { click,input } = x;
+    await click('library');
+    await click('launch-0');
+    input('use-user','甲');
+    await click('activate');
+    assert.match(x.notifications.at(-1).msg,/目标/);
+    input('use-target','乙');
+    input('use-notify',true);
+    await click('activate');
+    assert.equal(x.calls.length,1);
+    assert.deepEqual(reminders(x.value,x.prefs()),[]);
+    await click('preview');
+    input('enabled',true);
+    await click('save-prefs');
+    assert.equal(reminders(x.value,x.prefs()).length,1);
+    await click('records');
+    await click('transfer-0');
+    input('recipient','丙');
+    await click('apply');
+    await click('split-0');
+    input('part-1',true);
+    await click('apply');
+    await click('adjust-0');
+    input('use-rule','灯光转暗');
+    await click('apply');
+    await click('pause-1');
+    assert.equal(reminders(x.value,x.prefs()).length,1);
+    await click('resume-1');
+    await click('end-0');
+    assert.equal(x.value.effects[0].state,'ended');
+    await click('remove-0');
+    assert.equal(x.value.effects[0].rule,s.rule);
+    assert.equal(x.value.effects[0].target,'丙');
+    assert.equal(x.prefs().skills[0].rule,s.rule);
+});
+
+test('跨应用核对时钟、固定检定和周期目标，直接发动明确无目标', async () => {
+    const x = mount({ batch: { async open() { return {
+        owners:[{ id:'amin.inventory', name:'账本', targets:[{ id:'coin',title:'金币',kind:'number' }] }],
+        query(owner, method) { return method === 'minutes' ? 200 : [{ id:'die',text:'固定检定 15' }]; },
+        assertActive() {},
+    }; } } });
+    const { click,input } = x;
+    await click('sample-clock');
+    await click('advance');
+    await click('library');
+    await click('launch-0');
+    input('use-mode','direct');
+    input('use-user','甲');
+    await click('checks');
+    input('fixed','die');
+    await click('fill');
+    input('cycle',true);
+    input('interval','30');
+    input('delta','-1');
+    await click('choose-target');
+    input('cycle-target','0');
+    await click('activate');
+    assert.equal(x.value.effects[0].target,'');
+    assert.equal(x.value.effects[0].command,'固定检定 15');
+    assert.equal(x.value.effects[0].cycle.next,230);
+});
+
+test('切换表单、编辑原文、聊天中止时异步草稿均不会回流', async () => {
+    for (const reason of ['page','input','abort']) {
+        let finish;
+        const x = mount({ host:{ canGenerate:()=>true, generate:()=>new Promise(resolve => { finish = resolve; }) } });
+        await x.click('library');
+        await x.click('edit-0');
+        const promise = x.click('draft');
+        if (reason === 'page') await x.click('library');
+        if (reason === 'input') x.input('original','改写');
+        if (reason === 'abort') x.controller.abort();
+        finish('迟到的提醒');
+        await promise;
+        assert.ok(!x.root.find('candidate'));
+        assert.equal(x.prefs().skills[0].rule,s.rule);
+        assert.equal(x.calls.length,0);
+    }
+});
+
+test('单独读取全局启用书不自动生成，起草后再改原文会阻止采用旧草稿', async () => {
+    const reads = [];
+    let generations = 0;
+    const x = mount({ host:{
+        async listSources(kind) { reads.push(kind); return [{ source:'全局已启用 · 海岛',title:'海岛',text:'潮汐' }]; },
+        canGenerate:()=>true, async generate() { generations++; return '旧草稿'; },
+    } });
+    await x.click('library');
+    assert.deepEqual(reads,[]);
+    await x.click('global-books');
+    await x.click('copy-0');
+    assert.deepEqual(reads,['world-global']);
+    assert.equal(generations,0);
+    await x.click('draft');
+    x.input('original','已更改的潮汐');
+    await x.click('adopt');
+    assert.equal(x.get('rule').value,'');
+    assert.match(x.notifications.at(-1).msg,/依据已变化/);
+    assert.equal(generations,1);
+});
+
+test('只读楼层不检查偏好、不暴露动作，版本冲突不丢编辑', async () => {
+    const value = launch(empty(),s,{ ...activation(s),user:'甲',target:'乙' },'e');
+    const read = mount({ readOnly:true, value, preferences:{ read:()=>assert.fail('不应读取当前偏好') } });
+    assert.ok(!read.root.find('adjust-0') && !read.root.find('library'));
+    const x = mount({ preferences:{ read:()=>({value:null,version:0}), write:async()=>{ throw Error('版本冲突'); } } });
+    await x.click('library');
+    await x.click('new');
+    x.input('name','能力');
+    x.input('original','正文');
+    await x.click('save-skill');
+    assert.equal(x.get('original').value,'正文');
+    assert.equal(x.notifications.at(-1).msg,'版本冲突');
+    assert.equal(x.calls.length,0);
+});

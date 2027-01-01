@@ -1,0 +1,293 @@
+export const modes = { graph: '连线', square: '方格', hex: '六边形' };
+export const terrains = { plain: '平原', forest: '林地', water: '水域', mountain: '山地', sand: '荒漠', city: '城镇', snow: '雪地' };
+export const units = { 'km/h': 1, 'm/s': 3.6, '里/时': 0.5 };
+export const directions = ['', '北','东北','东','东南','南','西南','西','西北'];
+export const empty = () => ({ maps: [], current: '', travel: { mode: '步行', speed: 5, unit: 'km/h' }, remind: false, locked: false });
+export const sheet = (id, name) => ({ id, name, mode: 'graph', parent: '', gate: '', nodes: [], edges: [], cells: [], regions: [], areas: [] });
+export const point = (id, name, x, y) => ({ id, name, x, y, type: '地点', description: '', found: true, pinned: false });
+export const road = (id, from, to) => ({ id, from, to, name: '', type: '', direction: '', oneWay: false, blocked: false, km: null });
+export function check(ok, message) { if (!ok) throw Error(message); }
+export function shape(obj, keys) {
+    return obj && typeof obj === 'object' && !Array.isArray(obj) &&
+        [Object.prototype, null].includes(Object.getPrototypeOf(obj)) &&
+        Object.keys(obj).length === keys.length && keys.every(k => Object.hasOwn(obj,k));
+}
+export function named(s) { return typeof s === 'string' && s.trim().length && s.length <= 80 && !/[\n\r\0]/u.test(s); }
+export const xy = p => p.x + ',' + p.y;
+export const byId = (list,id) => list.find(item => item.id === id);
+const coord = n => Number.isInteger(n) && Math.abs(n) <= 999;
+const text = s => typeof s === 'string' && !s.includes('\0') && s.length <= 3000;
+const list = (values,n) => Array.isArray(values) && values.length <= n;
+const bool = b => typeof b === 'boolean';
+const number = n => Number.isFinite(n) && n > 0 && n <= 1e7;
+export function ancestors(list, item) {
+    const chain = [];
+    while (item) {
+        check(!chain.includes(item), '上级不能指向自身或下级。');
+        chain.unshift(item);
+        if (!item.parent) break;
+        item = byId(list,item.parent);
+        check(item, '上级不存在。');
+    }
+    return chain;
+}
+
+export function validate(value) {
+    check(shape(value,Object.keys(empty())) && list(value.maps,64) && bool(value.remind) && bool(value.locked) &&
+        typeof value.current === 'string', '地图格式不正确，最多支持 64 张图。');
+    const t = value.travel;
+    check(shape(t,['mode','speed','unit']) && named(t.mode) && number(t.speed) && t.speed >= .001 &&
+        typeof t.unit === 'string' && Object.hasOwn(units,t.unit), '请填写移动方式和有效速度（至少 0.001）。');
+    const ids = new Set();
+    function identify(item,keys) {
+        check(shape(item,keys) && typeof item.id === 'string' && /^[A-Za-z0-9_-]{1,120}$/u.test(item.id) && !ids.has(item.id),
+            '记录字段不完整，或标识缺失、重复。');
+        ids.add(item.id);
+    }
+    for (const m of value.maps) {
+        identify(m,Object.keys(sheet()).filter(k => k !== 'areas' || Object.hasOwn(m ?? {}, k)));
+        check(!Object.hasOwn(m,'areas') || list(m.areas,200),'每张图最多 200 个独立区域。');
+        check(named(m.name) && typeof m.mode === 'string' && Object.hasOwn(modes,m.mode) &&
+            typeof m.parent === 'string' && typeof m.gate === 'string','图名或图层设置无效。');
+        check(list(m.nodes,500) && list(m.edges,1500) && list(m.regions,200) && list(m.cells,5000),
+            '单图上限为 500 个地点、1500 条路、200 个区域和 5000 格地块。');
+        const occupied = new Set(), pairs = new Set(), tiles = new Set(), names = new Set();
+        for (const p of m.nodes) {
+            identify(p,Object.keys(point()));
+            check(named(p.name) && named(p.type) && text(p.description) && bool(p.found) && bool(p.pinned), '请检查地点名称、类型或说明。');
+            check(!names.has(p.name.trim()), '同图地点不能重名。');
+            names.add(p.name.trim());
+            check(coord(p.x) && coord(p.y) && !occupied.has(xy(p)), '地点重叠或坐标超出 ±999 的整数范围。');
+            occupied.add(xy(p));
+        }
+        for (const e of m.edges) {
+            identify(e,Object.keys(road()).filter(k => k !== 'type' || Object.hasOwn(e ?? {}, k)));
+            check(!Object.hasOwn(e,'type') || e.type === '' || named(e.type),'道路类型请填写不超过 80 字的单行文字或留空。');
+            const pair = [e.from,e.to].sort().join('/');
+            check(byId(m.nodes,e.from) && byId(m.nodes,e.to) && e.from !== e.to && !pairs.has(pair),
+                '道路须连接两个不同地点，不能重复连线。');
+            pairs.add(pair);
+            check((e.name === '' || named(e.name)) && directions.includes(e.direction) && bool(e.oneWay) && bool(e.blocked) &&
+                (e.km === null || number(e.km)), '道路距离应为正数或留空，方向须有效。');
+        }
+        for (const r of m.regions) {
+            identify(r,['id','name','parent','color']);
+            check(named(r.name) && typeof r.parent === 'string' && typeof r.color === 'string' &&
+                /^#[0-9a-f]{6}$/iu.test(r.color), '区域名称或颜色无效。');
+        }
+        for (const r of m.regions) ancestors(m.regions,r);
+        for (const area of m.areas ?? []) {
+            identify(area,['id','name','color']);
+            check(named(area.name) && typeof area.color === 'string' && /^#[0-9a-f]{6}$/iu.test(area.color),
+                '独立区域名称或颜色无效。');
+        }
+        for (const c of m.cells) {
+            const area = Object.hasOwn(c ?? {},'area');
+            check(shape(c,area ? ['x','y','terrain','region','note','area'] : ['x','y','terrain','region','note']) &&
+                (!area || c.area === '' || byId(m.areas ?? [],c.area)) &&
+                coord(c.x) && coord(c.y) && !tiles.has(xy(c)) &&
+                (c.region === '' || byId(m.regions,c.region)) && (c.terrain === '' || typeof c.terrain === 'string' &&
+                Object.hasOwn(terrains,c.terrain)) && text(c.note), '地块有重叠、无效归属或格式错误。');
+            tiles.add(xy(c));
+        }
+    }
+    for (const m of value.maps) {
+        ancestors(value.maps,m);
+        check(!m.gate || byId(byId(value.maps,m.parent)?.nodes ?? [],m.gate), '子图入口必须位于父图。');
+    }
+    check(!value.current || currentLocation(value), '当前位置必须是已发现的地点，请先更改或清除定位。');
+    check(JSON.stringify(value).length <= 1000000, '整套地图过大，请精简到 100 万字符以内。');
+    return true;
+}
+
+export function visible(value,m) {
+    return ancestors(value.maps,m).every(a => !a.gate || byId(byId(value.maps,a.parent).nodes,a.gate).found);
+}
+export function location(value,m,p) {
+    const path = [];
+    for (const entry of ancestors(value.maps,m)) {
+        if (entry.gate) path.push(byId(byId(value.maps,entry.parent).nodes,entry.gate).name);
+        path.push(entry.name);
+    }
+    path.push(p.name);
+    const tile = m.cells.find(c => xy(c) === xy(p));
+    const region = ancestors(m.regions,byId(m.regions,tile?.region)).map(r => r.name).join(' / ');
+    return { id:p.id, mapId:m.id, name:p.name, path:path.join(' / '), description:p.description,
+        region, area:byId(m.areas ?? [],tile?.area)?.name ?? '', terrain:terrains[tile?.terrain] || '' };
+}
+export function currentLocation(value) {
+    if (!value.current) return null;
+    for (const m of value.maps) {
+        const p = byId(m.nodes,value.current);
+        if (p?.found && visible(value,m)) return location(value,m,p);
+    }
+    return null;
+}
+export function search(value,query = '') {
+    const needle = query.trim().toLocaleLowerCase();
+    return value.maps.filter(m => visible(value,m)).flatMap(m => m.nodes.filter(p => p.found).map(p => location(value,m,p)))
+        .filter(p => [p.path,p.region,p.area,p.terrain,p.description].join(' ').toLocaleLowerCase().includes(needle));
+}
+export function summary(value) {
+    return currentLocation(value)?.path ?? (value.maps.length ? '未标记当前位置' : '暂无地图');
+}
+export function describe(value) {
+    const lines=[summary(value), value.travel.mode+' · '+value.travel.speed+' '+value.travel.unit];
+    for (const p of search(value)) lines.push([p.path,p.region,p.area,p.terrain,p.description].filter(Boolean).join(' · '));
+    for (const m of value.maps.filter(s=>visible(value,s))) {
+        const names=new Map(m.nodes.filter(p=>p.found).map(p=>[p.id,p.name]));
+        for (const e of m.edges) if (names.has(e.from) && names.has(e.to)) {
+            lines.push([m.name,names.get(e.from)+(e.oneWay?' → ':' ↔ ')+names.get(e.to),
+                e.name,e.type,e.km===null?'距离未知':e.km+' km',e.blocked?'封路':''].filter(Boolean).join(' · '));
+        }
+    }
+    return lines.join('\n');
+}
+export function restoreNote(before,after) {
+    const count=v=>v.maps.reduce((total,m)=>total+m.nodes.length,0);
+    return ['位置 '+summary(before)+' → '+summary(after),
+        '全部地点 '+count(before)+' → '+count(after)+'，包括未发现的地点',
+        '地图 '+before.maps.length+' → '+after.maps.length+' 张，路网、区域及地块随进度恢复'].join('\n');
+}
+export function references(value) {
+    const p = currentLocation(value);
+    if (!p) return [];
+    return [{ id:'current', title:'当前位置', text:[p.path,p.region,p.area,p.terrain,p.description].filter(Boolean).join('\n') }];
+}
+export function reminders(value) { return value.remind ? references(value) : []; }
+export function mapText(value,map) {
+    const copy = structuredClone(value);
+    for (const m of copy.maps) {
+        // Packed long text can reference slot zero. Always visit both shapes.
+        for (const p of m.nodes) p.description = map(p.description);
+        for (const c of m.cells) c.note = map(c.note);
+    }
+    return copy;
+}
+export function destinations(value) {
+    const current = currentLocation(value);
+    if (!current) return [];
+    const m = byId(value.maps,current.mapId);
+    return m.nodes.filter(p => p.found && p.id !== current.id).map(p => location(value,m,p));
+}
+export function speedKmh(t) { return t.speed * units[t.unit]; }
+export function estimate(route,speed) {
+    if (route.km == null) return null;
+    check(Number.isFinite(speed) && speed > 0,'移动速度无效。');
+    const minutes=route.km * 60 / speed;
+    return Math.max(1,Math.ceil(Number(minutes.toPrecision(14))));
+}
+export function adjacent(m,id) {
+    return m.edges.filter(e => e.from === id || e.to === id).map(e => ({
+        edge:e, point:byId(m.nodes,e.from === id ? e.to : e.from),
+        allowed:!e.blocked && (!e.oneWay || e.from === id),
+    }));
+}
+
+// Find a shortest path even on dense graphs. For alternatives, branch by excluding
+// a used edge; never enumerate the exponential set of all simple walks.
+export function routes(value,toId) {
+    const here = currentLocation(value);
+    if (!here || here.id === toId) return [];
+    const m = byId(value.maps,here.mapId);
+    if (!byId(m.nodes,toId)?.found) return [];
+    const graph = new Map(m.nodes.filter(p => p.found).map(p => [p.id,[]]));
+    for (const e of m.edges) {
+        if (e.blocked || !graph.has(e.from) || !graph.has(e.to)) continue;
+        graph.get(e.from).push([e,e.to]);
+        if (!e.oneWay) graph.get(e.to).push([e,e.from]);
+    }
+    function shortest(avoid) {
+        const pending = new Set([here.id]), done = new Set(), distances = new Map([[here.id,0]]), parent = new Map();
+        while (pending.size) {
+            let id;
+            for (const key of pending) if (id === undefined || distances.get(key) < distances.get(id)) id = key;
+            if (id === toId) break;
+            pending.delete(id); done.add(id);
+            for (const [edge,next] of graph.get(id)) {
+                if (done.has(next) || avoid.has(edge.id)) continue;
+                const cost = distances.get(id) + (edge.km ?? 1e11);
+                if (cost >= (distances.get(next) ?? Infinity)) continue;
+                distances.set(next,cost); parent.set(next,[edge,id]); pending.add(next);
+            }
+        }
+        if (!parent.has(toId)) return null;
+        const edges = [], names = [];
+        let km = 0, target = toId;
+        while (target !== here.id) {
+            names.unshift(byId(m.nodes,target).name);
+            const [edge,prior] = parent.get(target);
+            edges.unshift(edge.id);
+            km = edge.km === null || km === null ? null : km + edge.km;
+            target = prior;
+        }
+        names.unshift(here.name);
+        return { id:edges.join('/'), from:here.id, to:toId, names, edges, km };
+    }
+    const options = new Map(), queue = [new Set()];
+    for (let i = 0; i < queue.length && i < 80 && options.size < 8; i++) {
+        const avoid = queue[i], option = shortest(avoid);
+        if (!option || options.has(option.id)) continue;
+        options.set(option.id,option);
+        for (const edge of option.edges) if (queue.length < 80) queue.push(new Set([...avoid,edge]));
+    }
+    return [...options.values()].sort((a,b) => (a.km ?? Infinity) - (b.km ?? Infinity));
+}
+export function move(value,route) {
+    validate(value);
+    const found = routes(value,route.to).find(r => r.id === route.id);
+    check(found && found.from === route.from && found.km === route.km &&
+        JSON.stringify(found.edges) === JSON.stringify(route.edges) &&
+        JSON.stringify(found.names) === JSON.stringify(route.names),'道路或位置已经改变，请重新选择路线。');
+    return { ...structuredClone(value), current:route.to };
+}
+function choices(value) {
+    const rows = search(value), counts = new Map();
+    for (const p of rows) counts.set(p.path, (counts.get(p.path) ?? 0) + 1);
+    return rows.filter(p=>counts.get(p.path)===1);
+}
+export function targets(value) {
+    if (value.locked) return [];
+    const items = choices(value), current = currentLocation(value);
+    if (!items.length || current && !byId(items,current.id)) return [];
+    return [{ id:'current',title:'当前位置',kind:'choice',value:current?.path ?? '',
+        choices:items.map(p => p.path),hint:'仅标记位置，不结算行程或时间。' }];
+}
+export function applyTarget(value,edit) {
+    validate(value);
+    const t = targets(value)[0];
+    check(t && t.id === edit.id && t.value === edit.before && t.value !== edit.after, '位置已变化、未变化或已锁定，请重新核对。');
+    const hits = search(value).filter(p => p.path === edit.after);
+    check(hits.length === 1,'地点未发现或路径不唯一。');
+    return { ...structuredClone(value),current:hits[0].id };
+}
+
+export function generationSpec(value=empty()) {
+    return {
+        description:'新增一张独立地图。只填写有依据的 1 至 12 个地点，x 向东、y 向南，取不重复的小整数坐标。道路必须用地点名称，未知距离填 null，没有明确道路时 edges 留空数组。',
+        example:{name:'小镇',nodes:[
+            {name:'车站',type:'建筑',x:0,y:0,description:'站台'},
+            {name:'渡口',type:'港口',x:2,y:0,description:'码头'},
+        ],edges:[{from:'车站',to:'渡口',name:'河堤路',type:'步道',oneWay:false,km:null}]},
+        summary:value.maps.filter(m=>visible(value,m)).map(m=>m.name).join('、'),
+    };
+}
+export function applyGeneration(value,data,{id,mode='add'}={}) {
+    validate(value);
+    check(mode==='add' && typeof id==='string' && /^[A-Za-z0-9_-]{1,100}$/u.test(id),'只支持新增独立地图，请检查标识。');
+    check(shape(data,['name','nodes','edges']) && named(data.name) && list(data.nodes,12) && data.nodes.length &&
+        list(data.edges,40),'独立地图需要图名、1 至 12 个地点和至多 40 条路。');
+    check(!value.maps.some(m=>m.name.trim()===data.name.trim()),'已有同名地图，请核对后重试。');
+    const m=sheet(id,data.name);
+    for (const [i,p] of data.nodes.entries()) {
+        check(shape(p,['name','type','x','y','description']),'生成地点只允许名称、类型、坐标和说明。');
+        m.nodes.push({...point(id+'-p'+i,p.name,p.x,p.y),type:p.type,description:p.description});
+    }
+    const index=new Map(m.nodes.map(n=>[n.name,n.id]));
+    for (const [i,e] of data.edges.entries()) {
+        check(shape(e,['from','to','name','km','oneWay']) || shape(e,['from','to','name','type','km','oneWay']),'生成道路字段不符合要求。');
+        m.edges.push({...road(id+'-e'+i,index.get(e.from),index.get(e.to)),name:e.name,type:e.type??'',km:e.km,oneWay:e.oneWay});
+    }
+    const next=structuredClone(value);next.maps.push(m);
+    validate(next);return next;
+}

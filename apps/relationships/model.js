@@ -1,230 +1,224 @@
-import { uuid } from '../../uuid.js';
-import { legacyModule, registerModuleCodec } from '../story-state/access.js';
-import { readCharacters } from '../characters/model.js';
-import { chatRevisions, pathBelongs, sameMessageRevision, validMessageRevision } from '../shared/message-revision.js';
+export const empty = () => ({ nodes: [], edges: [], rules: [], alerts: [] });
 
-export const KEY = 'amin_os_relationships_v1';
-export const LIMITS = Object.freeze({ relationships: 500, events: 1000, rules: 200, alerts: 1000, sources: 30, text: 4000, prompt: 12000, storeChars: 20000000 });
-const unsafe = new Set(['__proto__', 'prototype', 'constructor']);
-const clone = value => structuredClone(value);
-const object = value => value !== null && typeof value === 'object' && !Array.isArray(value)
-    && [Object.prototype, null].includes(Object.getPrototypeOf(value));
-export const validId = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(value) && !unsafe.has(value);
-function keys(value, allowed, label) {
-    if (!object(value) || Reflect.ownKeys(value).some(key => typeof key !== 'string' || unsafe.has(key) || !allowed.includes(key) || !('value' in Object.getOwnPropertyDescriptor(value, key)))) throw Error(`${label}格式不兼容，原记录未改写。`);
+const text = (s, n = 16000) => typeof s === 'string' && s.length <= n && !s.includes('\0');
+const line = (s, n = 160) => text(s, n) && !/[\n\r]/u.test(s);
+const named = s => line(s) && !!s.trim();
+function record(value, keys) {
+    return value && typeof value === 'object' && !Array.isArray(value) &&
+        [null, Object.prototype].includes(Object.getPrototypeOf(value)) &&
+        Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
 }
-function array(value, limit, label) {
-    if (!Array.isArray(value) || value.length > limit || Object.keys(value).length !== value.length) throw Error(`${label}格式或数量不兼容。`);
-    for (let index = 0; index < value.length; index++) if (!Object.hasOwn(value, index) || !('value' in Object.getOwnPropertyDescriptor(value, String(index)))) throw Error(`${label}不能包含空项或访问器。`);
-}
-function text(value, label, max, required = false) {
-    if (typeof value !== 'string' || value.length > max || (required && !value.trim())) throw Error(`${label}需为${required ? '非空的 ' : ' '} ${max} 字以内文本。`);
-    return value.trim();
-}
-const checkedId = (value, label) => { if (!validId(value)) throw Error(`${label}无效。`); return value; };
-export const emptyState = () => ({ version: 1, relationships: [], settings: { includeInContext: false } });
-export const emptyStore = () => ({ version: 1, events: [] });
 
-// Exact content/candidate evidence: copied metadata cannot expose another branch's facts.
-export const chatPath = chat => {
-    if (!Array.isArray(chat ?? [])) throw Error('聊天消息格式不兼容。');
-    return chatRevisions((chat ?? []).map(message => {
-        if (!object(message)) throw Error('聊天消息格式不兼容。');
-        return message;
-    }));
-};
-export const belongs = (event, path) => pathBelongs(event?.path, path);
+// Scores are optional and not tied to a preset scale. Compare decimal text
+// using exact integers so a roundoff cannot create a spurious crossing.
+export function score(s) {
+    if (!text(s, 80) || !/^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/u.test(s)) throw Error('请填写整数或小数。');
+    const [integer, digits = ''] = s.split('.');
+    return { units: BigInt(integer + digits), scale: 10n ** BigInt(digits.length) };
+}
 
-export function sourceReferences(chat, indices) {
-    array(indices, LIMITS.sources, '关系来源');
-    const path = chatPath(chat);
-    if (new Set(indices).size !== indices.length || indices.some(index => !Number.isInteger(index) || index < 0 || index >= path.length)) throw Error('关系来源楼层无效或重复。');
-    return indices.map(index => ({ index, revision: path[index] }));
+function matches(value, rule) {
+    const a = score(value), b = score(rule.limit);
+    const difference = a.units * b.scale - b.units * a.scale;
+    return rule.direction === 'up' ? difference >= 0n : difference <= 0n;
 }
-export function validateEvidence(input) {
-    keys(input, ['origin', 'reason', 'sources'], '关系更新依据');
-    if (!['manual', 'ai', 'linkage'].includes(input.origin)) throw Error('关系更新来源无效。');
-    const reason = text(input.reason, '关系更新原因', LIMITS.text, true);
-    array(input.sources, LIMITS.sources, '关系来源');
-    const sources = input.sources.map(source => {
-        keys(source, ['index', 'revision'], '关系来源楼层');
-        if (!Number.isInteger(source.index) || source.index < 0 || source.index > 99999) throw Error('关系来源楼层无效。');
-        const revision = text(source.revision, '关系来源楼层记录', 200000, true);
-        if (!validMessageRevision(revision)) throw Error('关系来源楼层记录格式无效。');
-        return { index: source.index, revision };
-    });
-    if (new Set(sources.map(source => source.index)).size !== sources.length) throw Error('关系来源楼层重复。');
-    return { origin: input.origin, reason, sources };
+
+export function edge(id, from, to, type, attitude = '') {
+    return { id, from, to, type, attitude, strength: '', notes: '', evidence: null };
 }
-export function evidenceMatches(evidence, chat) {
-    if (!evidence) return true;
-    const path = chatPath(chat);
-    return evidence.sources.every(source => sameMessageRevision(path[source.index], source.revision));
-}
-const strengthValue = value => {
-    if (typeof value !== 'number' || !Number.isFinite(value) || Math.abs(value) > 1000000000) throw Error('关系强度需为 -1000000000 至 1000000000 的有限数字；未填写时不记录强度。');
-    return value;
-};
-export function validateThresholdRule(input) {
-    keys(input, ['id', 'relationshipId', 'operator', 'value', 'message', 'enabled', 'repeat'], '关系阈值规则');
-    if (!['gte', 'lte'].includes(input.operator) || typeof input.enabled !== 'boolean' || !['once', 'crossing'].includes(input.repeat ?? 'once')) throw Error('关系阈值条件、启用状态或提醒方式无效。');
-    return { id: checkedId(input.id, '阈值规则编号'), relationshipId: checkedId(input.relationshipId, '关系编号'), operator: input.operator,
-        value: strengthValue(input.value), message: text(input.message, '阈值提醒', 1000, true), enabled: input.enabled, repeat: input.repeat ?? 'once' };
-}
-const ruleSignature = rule => JSON.stringify([rule.id, rule.relationshipId, rule.operator, rule.value, rule.message, rule.repeat]);
-function validateAlert(input) {
-    keys(input, ['id', 'ruleId', 'relationshipId', 'signature', 'at', 'operator', 'value', 'strength', 'previousStrength', 'message', 'acknowledged'], '关系阈值提醒');
-    if (!['gte', 'lte'].includes(input.operator) || typeof input.acknowledged !== 'boolean' || typeof input.at !== 'string' || !Number.isFinite(Date.parse(input.at))) throw Error('关系阈值提醒格式无效。');
-    return { id: checkedId(input.id, '阈值提醒编号'), ruleId: checkedId(input.ruleId, '阈值规则编号'), relationshipId: checkedId(input.relationshipId, '关系编号'),
-        signature: text(input.signature, '阈值规则签名', 3000, true), at: text(input.at, '提醒时间', 100, true), operator: input.operator, value: strengthValue(input.value),
-        strength: strengthValue(input.strength), ...(Object.hasOwn(input, 'previousStrength') ? { previousStrength: strengthValue(input.previousStrength) } : {}),
-        message: text(input.message, '阈值提醒', 1000, true), acknowledged: input.acknowledged };
-}
-const matches = (rule, relationship) => typeof relationship?.strength === 'number' && (rule.operator === 'gte' ? relationship.strength >= rule.value : relationship.strength <= rule.value);
-// A threshold is only a reminder. It never creates story events or changes another module.
-export function evaluateThresholds(before, after, { operationId, at } = {}) {
-    const state = validateState(after), alerts = state.thresholdAlerts ?? [];
-    for (const rule of state.thresholdRules ?? []) {
-        const old = before.relationships.find(value => value.id === rule.relationshipId), current = state.relationships.find(value => value.id === rule.relationshipId);
-        if (!rule.enabled || typeof old?.strength !== 'number' || matches(rule, old) || !matches(rule, current)) continue;
-        const signature = ruleSignature(rule);
-        if (rule.repeat === 'once' && alerts.some(alert => alert.signature === signature)) continue;
-        const id = `${operationId}_alert_${alerts.length}`;
-        alerts.push(validateAlert({ id, ruleId: rule.id, relationshipId: rule.relationshipId, signature, at,
-            operator: rule.operator, value: rule.value, strength: current.strength, ...(typeof old?.strength === 'number' ? { previousStrength: old.strength } : {}), message: rule.message, acknowledged: false }));
+
+// Compare dimensions only within an ordered pair of stable IDs. Neither an
+// alternate display width nor invisible characters should create a new edge.
+export function dimensionKey(type) {
+    if (!named(type) || /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/u.test(type)) {
+        throw Error('请填写可见的关系维度，不要使用零宽字符或控制字符。');
     }
-    if (alerts.length || Object.hasOwn(state, 'thresholdAlerts')) state.thresholdAlerts = alerts;
-    return validateState(state);
+    const key = type.normalize('NFKC').toLowerCase().replace(/\s+/gu, '');
+    if (!key || /[<>]|\{\{|\}\}/u.test(key)) throw Error('关系维度请使用普通文字，不能包含标签或宏。');
+    return key;
 }
 
-export function validateRelationship(input) {
-    keys(input, ['id', 'fromId', 'toId', 'type', 'label', 'notes', 'strength', 'evidence'], '人物关系');
-    const value = {
-        id: checkedId(input.id, '关系编号'), fromId: checkedId(input.fromId, '起点人物编号'), toId: checkedId(input.toId, '终点人物编号'),
-        type: text(input.type, '关系类型', 60, true), label: text(input.label ?? '', '关系名称', 120), notes: text(input.notes ?? '', '关系说明', LIMITS.text),
+export function validate(value) {
+    if (!record(value, ['nodes', 'edges', 'rules', 'alerts']) || !Object.values(value).every(Array.isArray)) {
+        throw Error('人物关系记录格式无效。');
+    }
+    const ids = new Set(), nodes = new Set(), edges = new Set(), dimensions = new Set();
+    function unique(item, keys) {
+        if (!record(item, keys) || !named(item.id) || ids.has(item.id)) throw Error('记录字段不完整或标识重复。');
+        ids.add(item.id);
+    }
+    for (const n of value.nodes) {
+        unique(n, ['id', 'name']);
+        if (!named(n.name)) throw Error('请填写人物名称。');
+        nodes.add(n.id);
+    }
+    for (const e of value.edges) {
+        unique(e, Object.keys(edge()));
+        if (e.from === e.to || !nodes.has(e.from) || !nodes.has(e.to)) throw Error('关系需要两个不同的现有人物。');
+        const key = JSON.stringify([e.from, e.to, dimensionKey(e.type)]);
+        if (dimensions.has(key)) throw Error('这个方向已有相同的关系维度，请修改已有记录或使用其他维度。');
+        dimensions.add(key);
+        if (!text(e.attitude) || !text(e.notes)) throw Error('请检查态度与备注。');
+        if (e.strength !== '') score(e.strength);
+        const proof = e.evidence;
+        if (proof !== null && (!record(proof, ['field', 'reason', 'quote']) ||
+            !['attitude', 'notes', 'strength'].includes(proof.field) || !text(proof.reason, 2000) || !proof.reason.trim() ||
+            !text(proof.quote, 2000) || !proof.quote.trim())) throw Error('关系分析的依据不完整。');
+        edges.add(e.id);
+    }
+    for (const r of value.rules) {
+        unique(r, ['id', 'edge', 'direction', 'limit', 'message', 'repeat', 'enabled']);
+        if (!edges.has(r.edge) || !['up', 'down'].includes(r.direction) || !named(r.message) ||
+            typeof r.repeat !== 'boolean' || typeof r.enabled !== 'boolean') throw Error('请检查阈值提醒及所属关系。');
+        score(r.limit);
+    }
+    for (const a of value.alerts) {
+        if (!record(a, ['rule', 'title', 'message', 'before', 'after', 'read']) ||
+            !named(a.rule) || !line(a.title, 600) || !a.title.trim() || !named(a.message) ||
+            typeof a.read !== 'boolean') throw Error('阈值提醒记录不完整。');
+        score(a.before);
+        score(a.after);
+    }
+    return true;
+}
+
+export function label(value, item) {
+    const title = id => value.nodes.find(n => n.id === id)?.name || '未命名';
+    return title(item.from) + ' → ' + title(item.to) + ' · ' + item.type;
+}
+
+export function summary(value) {
+    if (!value.nodes.length) return '暂无人物关系';
+    return value.nodes.length + ' 人 · ' + value.edges.length + ' 条关系' +
+        (value.edges.length ? ' · ' + label(value, value.edges[0]) : '');
+}
+
+function detail(item) {
+    return [item.attitude, item.strength !== '' ? '强度 ' + item.strength : '', item.notes].filter(Boolean).join('\n');
+}
+export function describe(value) {
+    const lines = value.edges.map(item => [label(value, item), detail(item),
+        item.evidence && '依据 · ' + item.evidence.quote + '\n' + item.evidence.reason].filter(Boolean).join('\n'));
+    const connected = new Set(value.edges.flatMap(e => [e.from, e.to]));
+    for (const p of value.nodes) if (!connected.has(p.id)) lines.push(p.name + ' · 暂无关系');
+    for (const r of value.rules) {
+        const e = value.edges.find(item => item.id === r.edge);
+        lines.push(label(value, e) + (r.direction === 'up' ? ' ≥ ' : ' ≤ ') + r.limit + ' · ' + r.message +
+            (r.repeat ? ' · 每次跨越' : ' · 一次') + (r.enabled ? '' : ' · 已停用'));
+    }
+    for (const a of value.alerts) lines.push(a.title + ' · ' + a.message + (a.read ? ' · 已读' : ' · 未读'));
+    return lines.join('\n\n') || '暂无人物关系';
+}
+
+export function references(value) {
+    return value.edges.map(e => ({ id: e.id, title: label(value, e), text: detail(e) || e.type }));
+}
+export function mapText(value, map) {
+    // The progress codec replaces strings with slots. Evidence must survive
+    // packing even when the mapped attitude and quote both become slot zero.
+    const next = structuredClone(value);
+    for (const e of next.edges) {
+        e.notes = map(e.notes);
+        e.attitude = map(e.attitude);
+        if (e.evidence) {
+            e.evidence.reason = map(e.evidence.reason);
+            e.evidence.quote = map(e.evidence.quote);
+        }
+    }
+    return next;
+}
+
+// This is called only on the transition between two complete score inputs.
+// Opening, reloading, saving, restoring and previews must never emit events.
+export function recordCrossings(value, item, before) {
+    const after = item.strength;
+    if (before === '' || after === '' || before === after) return;
+    score(before);
+    score(after);
+    for (const r of value.rules) {
+        if (r.edge !== item.id || !r.enabled || matches(before, r) || !matches(after, r)) continue;
+        if (!r.repeat && value.alerts.some(a => a.rule === r.id)) continue;
+        value.alerts.push({ rule: r.id, title: label(value, item), message: r.message, before, after, read: false });
+    }
+}
+
+export function ruleFor(prefs, id) {
+    const fallback = { id, locked: false, writer: '', remind: false };
+    if (prefs == null || record(prefs, [])) return fallback;
+    if (!record(prefs, ['rules']) || !Array.isArray(prefs.rules)) throw Error('关系偏好无法识别。');
+    const seen = new Set();
+    for (const r of prefs.rules) {
+        if (!record(r, ['id','locked','writer','remind']) || !named(r.id) || seen.has(r.id) ||
+            !line(r.writer) || typeof r.locked !== 'boolean' || typeof r.remind !== 'boolean') {
+            throw Error('本聊天的关系偏好已损坏，请先核对。');
+        }
+        seen.add(r.id);
+    }
+    return prefs.rules.find(r => r.id === id) ?? fallback;
+}
+
+export function reminders(value, prefs) {
+    validate(value);
+    return value.edges.filter(e => ruleFor(prefs, e.id).remind && e.attitude.trim())
+        .map(e => ({ id: e.id, title: label(value, e), text: e.attitude }));
+}
+
+export const fields = { attitude: '态度', notes: '备注', strength: '强度' };
+
+export function targets(value, prefs) {
+    validate(value);
+    return value.edges.flatMap(e => {
+        const rule = ruleFor(prefs, e.id);
+        if (rule.locked) return [];
+        return Object.entries(fields).filter(([key]) => key !== 'strength' || e.strength !== '').map(([key, title]) => ({
+            id: key + ':' + e.id, title: label(value, e) + ' · ' + title, value: e[key],
+            kind: key === 'strength' ? 'number' : 'text',
+            ...(rule.writer ? { hint: '仅限 ' + rule.writer + ' 改写' } : {}),
+        }));
+    });
+}
+
+export function applyTarget(value, edit, prefs) {
+    const target = targets(value, prefs).find(t => t.id === edit?.id);
+    if (!target) throw Error('未找到可修改的关系字段，可能已锁定。');
+    if (target.value !== edit.before) throw Error('关系原值已变化，请重新核对。');
+    const [key] = target.id.split(':');
+    const next = structuredClone(value);
+    const e = next.edges.find(item => key + ':' + item.id === target.id);
+    const rule = ruleFor(prefs, e.id);
+    if (rule.writer && rule.writer !== edit.by) throw Error('当前改写者不能修改此关系。');
+    if (edit.by !== undefined && !line(edit.by)) throw Error('改写者格式无效。');
+    if (!text(edit.after) || edit.after === edit.before) throw Error('关系建议内容无效、过长或没有变化。');
+    if (key === 'strength') score(edit.after);
+    e[key] = edit.after;
+    if (e.evidence?.field === key) e.evidence = null;
+    if (key === 'strength') recordCrossings(next, e, target.value);
+    validate(next);
+    return next;
+}
+
+export function generationSpec(value = empty()) {
+    return {
+        description: '仅为两名新人物新增一条有依据的单向关系。from 是持有态度的人，to 是对方，type 是关系维度。不要推断反向态度。',
+        example: { from: '小齐', to: '陈默', type: '协作', attitude: '愿意请他修理怀表' },
+        summary: value.nodes.map(n => n.name).join('、'),
     };
-    if (value.fromId === value.toId) throw Error('关系的起点和终点需为不同人物。');
-    if (Object.hasOwn(input, 'strength')) {
-        value.strength = strengthValue(input.strength);
-    }
-    if (Object.hasOwn(input, 'evidence')) value.evidence = validateEvidence(input.evidence);
-    return value;
-}
-export function validateState(input) {
-    keys(input, ['version', 'relationships', 'settings', 'thresholdRules', 'thresholdAlerts'], '人物关系快照');
-    if (input.version !== 1) throw Error('人物关系快照版本不兼容，原记录未改写。');
-    array(input.relationships, LIMITS.relationships, `人物关系（最多 ${LIMITS.relationships} 条）`);
-    keys(input.settings, ['includeInContext'], '人物关系设置');
-    if (typeof input.settings.includeInContext !== 'boolean') throw Error('人物关系读取设置无效。');
-    const relationships = input.relationships.map(validateRelationship);
-    if (new Set(relationships.map(value => value.id)).size !== relationships.length) throw Error('人物关系编号重复。');
-    const signatures = relationships.map(value => JSON.stringify([value.fromId, value.toId, value.type, value.label]));
-    if (new Set(signatures).size !== signatures.length) throw Error('同方向、类型和名称的人物关系已存在，请编辑原关系。');
-    const result = { version: 1, relationships, settings: { includeInContext: input.settings.includeInContext } };
-    for (const [key, limit, validate] of [['thresholdRules', LIMITS.rules, validateThresholdRule], ['thresholdAlerts', LIMITS.alerts, validateAlert]]) {
-        if (!Object.hasOwn(input, key)) continue;
-        array(input[key], limit, key === 'thresholdRules' ? '关系阈值规则' : '关系阈值提醒');
-        result[key] = input[key].map(validate);
-        if (new Set(result[key].map(value => value.id)).size !== result[key].length) throw Error('关系阈值编号重复。');
-    }
-    return result;
-}
-export function validateStore(input) {
-    keys(input, ['version', 'events'], '人物关系记录');
-    if (input.version !== 1) throw Error('人物关系记录版本不兼容，原记录未改写。');
-    array(input.events, LIMITS.events, '人物关系事件');
-    const ids = new Set();
-    const events = input.events.map(event => {
-        keys(event, ['id', 'at', 'path', 'op', 'snapshot', 'evidence'], '人物关系事件');
-        checkedId(event.id, '关系事件编号');
-        if (ids.has(event.id)) throw Error('人物关系事件编号重复。');
-        ids.add(event.id);
-        if (typeof event.at !== 'string' || event.at.length > 100 || !Number.isFinite(Date.parse(event.at))) throw Error('人物关系记录时间无效。');
-        if (!['save', 'delete', 'settings', 'restore', 'rules', 'alerts', 'ai', 'linkage'].includes(event.op)) throw Error('人物关系事件操作不兼容。');
-        array(event.path, 100000, '人物关系分支记录');
-        if (event.path.some(value => typeof value !== 'string')) throw Error('人物关系分支记录格式不兼容。');
-        return { id: event.id, at: event.at, path: [...event.path], op: event.op, snapshot: validateState(event.snapshot), ...(Object.hasOwn(event, 'evidence') ? { evidence: validateEvidence(event.evidence) } : {}) };
-    });
-    const result = { version: 1, events };
-    if (JSON.stringify(result).length > LIMITS.storeChars) throw Error('人物关系记录已超过容量限制，请先导出存档保留记录。');
-    return result;
-}
-export function readStore(ctx) { const raw = legacyModule(ctx, 'relationships', KEY); return raw === undefined ? emptyStore() : validateStore(raw); }
-export function currentState(store, chat) {
-    const value = validateStore(store), path = chatPath(chat);
-    for (let index = value.events.length - 1; index >= 0; index--) if (belongs(value.events[index], path)) return clone(value.events[index].snapshot);
-    return emptyState();
-}
-export const readRelationships = ctx => currentState(readStore(ctx), ctx?.chat);
-export function visibleEvents(ctx) { const path = chatPath(ctx?.chat); return readStore(ctx).events.filter(event => belongs(event, path)); }
-// Keep the exact source text in local history without repeating every cited floor in a model prompt.
-export function relationshipContext(ctx) {
-    const state = readRelationships(ctx), path = chatPath(ctx?.chat);
-    return { ...state, relationships: state.relationships.map(relationship => relationship.evidence ? { ...relationship, evidence: {
-        origin: relationship.evidence.origin, reason: relationship.evidence.reason,
-        sources: relationship.evidence.sources.map(source => ({ index: source.index, current: sameMessageRevision(source.revision, path[source.index]) })),
-    } } : relationship) };
 }
 
-export function transition(input, op, data, { relationshipId } = {}) {
-    const state = validateState(input);
-    if (op === 'save') {
-        keys(data?.relationship, ['id', 'fromId', 'toId', 'type', 'label', 'notes', 'strength', 'evidence'], '人物关系');
-        const relationship = validateRelationship({ ...data.relationship, id: data.relationship.id ?? relationshipId ?? uuid() });
-        const index = state.relationships.findIndex(value => value.id === relationship.id);
-        if (index < 0) state.relationships.push(relationship); else state.relationships[index] = relationship;
-    } else if (op === 'delete') {
-        checkedId(data?.id, '关系编号');
-        if (!state.relationships.some(value => value.id === data.id)) throw Error('该人物关系已不存在，请刷新列表。');
-        state.relationships = state.relationships.filter(value => value.id !== data.id);
-    } else if (op === 'settings') {
-        if (typeof data?.includeInContext !== 'boolean') throw Error('请选择是否读取人物关系。');
-        state.settings.includeInContext = data.includeInContext;
-    } else if (op === 'save-rule') {
-        const rule = validateThresholdRule(data?.rule);
-        const rules = state.thresholdRules ??= [], previous = rules.find(value => value.id === rule.id);
-        if (previous?.relationshipId !== rule.relationshipId && !state.relationships.some(value => value.id === rule.relationshipId)) throw Error('阈值规则需选择当前已有的关系。');
-        const index = rules.findIndex(value => value.id === rule.id);
-        if (index < 0) rules.push(rule); else rules[index] = rule;
-    } else if (op === 'delete-rule') {
-        checkedId(data?.id, '阈值规则编号');
-        if (!(state.thresholdRules ?? []).some(value => value.id === data.id)) throw Error('阈值规则已不存在。');
-        state.thresholdRules = state.thresholdRules.filter(value => value.id !== data.id);
-    } else if (op === 'acknowledge-alert') {
-        const alert = (state.thresholdAlerts ?? []).find(value => value.id === data?.id);
-        if (!alert) throw Error('阈值提醒已不存在。');
-        alert.acknowledged = true;
-    } else throw Error('不支持的人物关系操作。');
-    return validateState(state);
+export function applyGeneration(value, data, { id, mode = 'add' } = {}) {
+    validate(value);
+    if (mode !== 'add' || !named(id) || !record(data, ['from', 'to', 'type', 'attitude']) ||
+        ![data.from, data.to, data.type].every(named) || !text(data.attitude) || !data.attitude.trim()) {
+        throw Error('只允许新增包含双方姓名、维度和态度的单向关系。');
+    }
+    dimensionKey(data.type);
+    const a = data.from.trim(), b = data.to.trim();
+    if (a === b || value.nodes.some(n => [a, b].includes(n.name.trim()))) {
+        throw Error('人物同名，请手动核对关系对应的人物。');
+    }
+    const next = structuredClone(value);
+    next.nodes.push({ id: id + '-a', name: a }, { id: id + '-b', name: b });
+    next.edges.push(edge(id, id + '-a', id + '-b', data.type.trim(), data.attitude));
+    validate(next);
+    return next;
 }
-// Save restoration materializes a snapshot at the current tail; it does not replace messages.
-export function appendSnapshot(store, chat, state, { id = uuid(), at = new Date().toISOString(), op = 'restore', evidence } = {}) {
-    const value = validateStore(store);
-    value.events.push({ id, at, op, path: chatPath(chat), snapshot: validateState(state), ...(evidence ? { evidence: validateEvidence(evidence) } : {}) });
-    return validateStore(value);
-}
-export const buildRestore = (ctx, state, options = {}) => appendSnapshot(readStore(ctx), ctx?.chat, state, { ...options, op: 'restore' });
-export function resolveRelationships(ctx) {
-    const state = readRelationships(ctx), characters = readCharacters(ctx).characters;
-    const lookup = new Map(characters.map(character => [character.id, character]));
-    const resolve = id => ({ id, name: lookup.get(id)?.name ?? `未解析人物（${id}）`, missing: !lookup.has(id) });
-    return state.relationships.map(relationship => ({ ...relationship, from: resolve(relationship.fromId), to: resolve(relationship.toId) }));
-}
-export function currentPrompt(ctx) {
-    if (!readRelationships(ctx).settings.includeInContext) return '';
-    const resolved = resolveRelationships(ctx).filter(relationship => !relationship.from.missing && !relationship.to.missing && evidenceMatches(relationship.evidence, ctx.chat));
-    if (!resolved.length) return '';
-    // JSON strings keep free-form user text visibly separate from structural labels.
-    const lines = resolved.map(value => JSON.stringify({ from: value.from.name, fromId: value.fromId, to: value.to.name, toId: value.toId, type: value.type,
-        ...(value.label ? { label: value.label } : {}), ...(Object.hasOwn(value, 'strength') ? { strength: value.strength } : {}), ...(value.notes ? { notes: value.notes } : {}) }));
-    const prompt = `[已确认的人物关系，仅适用于当前剧情分支]\n关系具有方向性；未记录的反向关系和强度均未知。数字强度沿用用户记录，不推导统一量表。\n${lines.join('\n')}\n[/已确认的人物关系]`;
-    if (prompt.length > LIMITS.prompt) throw Error(`人物关系提示超过 ${LIMITS.prompt} 字符，本轮未附加；请缩短关系说明或关闭读取。`);
-    return prompt;
-}
-
-registerModuleCodec('relationships', {
-    toLegacy(ctx, snapshot) {
-        return { [KEY]: { version: 1, events: [{ id: 'independent_relationships', at: '1970-01-01T00:00:00.000Z', path: [], op: 'restore', snapshot: validateState(snapshot ?? emptyState()) }] } };
-    },
-    fromLegacy(ctx) { return readRelationships(ctx); },
-});

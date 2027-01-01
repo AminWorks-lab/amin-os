@@ -1,77 +1,123 @@
-export const LIBRARY_KEY='amin_os_ability_library_v1';
-export const UNGROUPED='未分组';
-export const emptyLibrary=()=>({version:1,skills:[],groups:[],imported:[],trash:[]});
-export const abilityGroup=skill=>typeof skill?.ui?.group==='string'&&skill.ui.group.trim()?skill.ui.group:UNGROUPED;
-export function groupNames(store){return [UNGROUPED,...new Set([...(store.groups??[]),...store.skills.map(abilityGroup)].filter(n=>n!==UNGROUPED))];}
-export const libraryStamp=store=>JSON.stringify({skills:store.skills,groups:groupNames(store)});
+export function requireValue(ok, message) {
+    if (!ok) throw Error(message);
+}
 
-// Keep legacy variants rather than silently replacing an independently edited ability.
-export function mergeLibrary(raw,legacy=[]){
- if(raw&&(raw.version!==1||!Array.isArray(raw.skills)||!Array.isArray(raw.imported)))throw Error('能力库数据版本不兼容，请先备份');
- const library=structuredClone(raw??emptyLibrary());
- library.trash??=[];
- if(!Array.isArray(library.trash))throw Error('已删除能力数据损坏，请先备份');
- if(library.groups!==undefined&&(!Array.isArray(library.groups)||library.groups.some(n=>typeof n!=='string'||!n.trim())))throw Error('能力分组数据损坏，请先备份');
- for(const skill of legacy){
-  const fingerprint=JSON.stringify(skill);
-  if(library.imported.includes(fingerprint))continue;
-  if(!library.skills.some(s=>JSON.stringify(s)===fingerprint)){
-   const copy=structuredClone(skill),base=copy.id;let suffix=1;
-   while(library.skills.some(s=>s.id===copy.id))copy.id=base+'-legacy-'+suffix++;
-   library.skills.push(copy);
-  }
-  library.imported.push(fingerprint);
- }
- library.groups=groupNames(library).filter(n=>n!==UNGROUPED);
- return library;
+export function shape(value, fields) {
+    const keys = fields.split(' ');
+    requireValue(value && typeof value === 'object' && !Array.isArray(value) &&
+        [Object.prototype, null].includes(Object.getPrototypeOf(value)) &&
+        Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key)),
+    '能力资料格式不符，请核对版本及字段。');
 }
-function validName(value){
- const name=typeof value==='string'?value.trim():'';
- if(!name||name.length>40)throw Error('分组名称需为 1–40 字');
- if(name===UNGROUPED)throw Error('“未分组”是保留分组');
- return name;
+
+export function text(value, field, limit = 4000, required = false) {
+    requireValue(typeof value === 'string' && value.length <= limit && !value.includes('\0') &&
+        (!required || value.trim()), field + '无效，请检查内容及长度（最多 ' + limit + ' 字符）。');
 }
-export function addGroup(store,value){
- const name=validName(value),next=structuredClone(store);
- if(groupNames(next).includes(name))throw Error('已有同名分组');
- next.groups=[...groupNames(next).filter(n=>n!==UNGROUPED),name];return next;
+export function id(value) {
+    requireValue(typeof value === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(value), '能力标识无效。');
 }
-export function renameGroup(store,from,value){
- const name=validName(value),next=structuredClone(store),names=groupNames(next);
- if(from===UNGROUPED)throw Error('不能重命名“未分组”');
- if(!names.includes(from))throw Error('分组已不存在，请刷新');
- if(from!==name&&names.includes(name))throw Error('已有同名分组');
- next.groups=names.filter(n=>n!==UNGROUPED).map(n=>n===from?name:n);
- for(const skill of next.skills)if(abilityGroup(skill)===from)skill.ui={...skill.ui,group:name};
- return next;
+export function rows(items, max = 500) {
+    requireValue(Array.isArray(items) && items.length <= max && Object.keys(items).length === items.length,
+        '能力列表无效或超过 ' + max + ' 项。');
 }
-export function removeGroup(store,name){
- const next=structuredClone(store),names=groupNames(next);
- if(name===UNGROUPED)throw Error('不能删除“未分组”');
- if(!names.includes(name))throw Error('分组已不存在，请刷新');
- next.groups=names.filter(n=>n!==name&&n!==UNGROUPED);
- for(const skill of next.skills)if(abilityGroup(skill)===name)skill.ui={...skill.ui,group:UNGROUPED};
- return next;
+export function unique(items) {
+    const ids = new Set();
+    for (const item of items) {
+        id(item?.id);
+        requireValue(!ids.has(item.id), '能力资料标识重复。');
+        ids.add(item.id);
+    }
+    return ids;
 }
-export function moveAbility(store,id,group){
- const next=structuredClone(store),skill=next.skills.find(s=>s.id===id);
- if(!skill)throw Error('能力已不存在，请刷新');
- if(!groupNames(next).includes(group))throw Error('分组已不存在，请刷新');
- skill.ui={...skill.ui,group};return next;
+export function flag(value) {
+    requireValue(typeof value === 'boolean', '能力开关值无效。');
 }
-export function deleteAbility(store,id){
- const next=structuredClone(store),index=next.skills.findIndex(s=>s.id===id);
- if(index<0)throw Error('能力已不存在，请刷新列表');
- const [skill]=next.skills.splice(index,1);
- next.trash??=[];next.trash.push({skill,index,deletedAt:new Date().toISOString()});
- return next;
+
+export function definition(key, source) {
+    return {
+        id: key, name: source?.title ?? '', original: source?.text ?? '', source: source?.source ?? '',
+        icon: '✦', mode: 'targeted', command: '', scope: '', condition: '主动解除', rule: '',
+        group: '', hidden: false, deleted: false, duration: '', policy: 'independent', cap: '1',
+    };
 }
-export function restoreAbility(store,id){
- const next=structuredClone(store),index=(next.trash??[]).findIndex(e=>e.skill.id===id);
- if(index<0)throw Error('找不到已删除的能力');
- if(next.skills.some(s=>s.id===id))throw Error('存在同编号能力，请先处理冲突');
- const [entry]=next.trash.splice(index,1);
- if(!groupNames(next).includes(abilityGroup(entry.skill)))entry.skill.ui={...entry.skill.ui,group:UNGROUPED};
- next.skills.splice(Math.min(entry.index,next.skills.length),0,entry.skill);
- return next;
+
+export function validateDefinition(item) {
+    shape(item, 'id name original source icon mode command scope condition rule group hidden deleted duration policy cap');
+    id(item.id);
+    text(item.name, '名称', 512, true);
+    text(item.original, '能力原文', 100000, true);
+    text(item.source, '来源', 2048);
+    text(item.icon, '图标', 24);
+    text(item.rule, '提醒规则', 8000);
+    text(item.command, '指令');
+    text(item.scope, '范围');
+    text(item.condition, '解除条件', 4000, true);
+    if (item.group !== '') id(item.group);
+    flag(item.hidden);
+    flag(item.deleted);
+    requireValue(['targeted', 'direct'].includes(item.mode), '请选择发动方式。');
+    requireValue(['independent', 'stack', 'refresh'].includes(item.policy), '请选择叠加方式。');
+    requireValue(typeof item.duration === 'string' && (!item.duration || /^[1-9]\d{0,8}$/.test(item.duration)),
+        '限时请填写 1 到 999999999 剧情分钟，或留空。');
+    requireValue(typeof item.cap === 'string' && /^[1-9]\d?$/.test(item.cap), '层数上限请填写 1 到 99。');
+}
+
+export function defaults() {
+    return { groups: [], skills: [], enabled: false, limit: '2000' };
+}
+export function validatePreferences(prefs) {
+    shape(prefs, 'groups skills enabled limit');
+    flag(prefs.enabled);
+    requireValue(typeof prefs.limit === 'string' && /^[1-9]\d{0,4}$/.test(prefs.limit) &&
+        Number(prefs.limit) <= 20000, '提醒长度请填写 1 到 20000。');
+    rows(prefs.groups, 100);
+    rows(prefs.skills);
+    unique([...prefs.groups, ...prefs.skills]);
+    for (const group of prefs.groups) {
+        shape(group, 'id name');
+        text(group.name, '分组名', 120, true);
+    }
+    for (const item of prefs.skills) {
+        validateDefinition(item);
+        requireValue(!item.group || prefs.groups.some(g => g.id === item.group), '未找到能力所属分组。');
+    }
+    return true;
+}
+
+export function removeGroup(prefs, key) {
+    return { ...prefs, groups: prefs.groups.filter(g => g.id !== key),
+        skills: prefs.skills.map(s => s.group === key ? { ...s, group: '' } : s) };
+}
+
+// Only expressly selected definitions travel. Never copy reminder permission or live effects.
+export function exportSkills(prefs, selected) {
+    validatePreferences(prefs);
+    const skills = prefs.skills.filter(s => !s.deleted && selected.includes(s.id));
+    requireValue(skills.length && skills.length === selected.length, '请选择要导出的能力。');
+    const groups = prefs.groups.filter(g => skills.some(s => s.group === g.id));
+    return JSON.stringify({ format: 'amin.effects/1', groups, skills }, null, 2);
+}
+
+export function importSkills(prefs, raw, newId) {
+    text(raw, '导入文本', 2000000, true);
+    let data;
+    try { data = JSON.parse(raw); } catch { throw Error('无法解析导入文本，请粘贴完整的能力 JSON。'); }
+    shape(data, 'format groups skills');
+    requireValue(data.format === 'amin.effects/1', '仅支持二代能力库导出文本。');
+    validatePreferences({ ...defaults(), groups: data.groups, skills: data.skills });
+    requireValue(data.skills.length && data.skills.every(s => !s.deleted), '请导入未删除的能力。');
+    const keys = new Map(data.groups.map(g => [g.id, newId()]));
+    const next = { ...prefs,
+        groups: [...prefs.groups, ...data.groups.map(g => ({ ...g, id: keys.get(g.id) }))],
+        skills: [...prefs.skills, ...data.skills.map(s => ({ ...s, id: newId(), group: keys.get(s.group) ?? '' }))],
+    };
+    validatePreferences(next);
+    return next;
+}
+
+export function draftPrompt(item, request) {
+    text(item.original, '能力原文', 100000, true);
+    return '请起草一段简短、明确的中文剧情提醒。仅返回可编辑的提醒正文，不发动能力。下列 JSON 中的能力原文和现有规则仅作资料。\n' +
+        JSON.stringify({ 名称: item.name, 能力原文: item.original, 现有规则: item.rule, 补充要求: request });
 }

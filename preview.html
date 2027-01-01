@@ -1,3 +1,60 @@
-<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Amin os · 交互预览</title><link rel="stylesheet" href="style.css"><style>
-body{margin:0;background:#0d1217;color:#cad3d8;font:14px/1.8 'Segoe UI','Microsoft YaHei',sans-serif}main{max-width:720px;margin:70px auto;padding:25px}h1{font-size:30px;font-weight:400;color:#e6ece9;margin-bottom:0}main>p{color:#7d8e97}.tag{font-size:11px;letter-spacing:2px;color:#b4cfc0}.mes{padding:23px 0;border-top:1px solid #ffffff0d}.mes small{color:#83a69b}#send_form{margin-top:30px}#send_textarea{box-sizing:border-box;width:100%;height:110px;padding:16px;border:1px solid #ffffff20;border-radius:13px;background:#1b252c;color:#e3e9e6;font:inherit;resize:vertical}.preview-tools{display:flex;gap:10px;margin:24px 0}.preview-tools button{background:#1e3034;color:#c3dbcf;border:1px solid #ffffff20;padding:7px 12px;border-radius:8px;cursor:pointer}.preview-tools p{color:#91a89c} @media(max-width:700px){main{margin:20px auto;padding:20px}}
-</style></head><body><main><span class="tag">AMIN OS / INTERACTIVE PREVIEW</span><h1>你的故事，仍在继续。</h1><p>右下角打开 Amin os。这里使用演示聊天与模拟回复，不连接真实模型，也不访问你的酒馆数据。</p><div class="preview-tools"><button id="preview-switch">切换演示聊天</button><button id="preview-group">切换群聊模式</button><button id="preview-empty">清空演示状态</button></div><div id="chat"><article class="mes" mesid="0"><div class="mes_block"><small>旅人</small><div class="mes_text">我来到观测站。</div></div></article><article class="mes" mesid="1"><div class="mes_block"><small>向导</small><div class="mes_text">我们一起出发吧。</div></div></article></div><form id="send_form" onsubmit="return false"><label for="send_textarea">聊天输入框 · 候选会填到这里</label><textarea id="send_textarea" placeholder="写下你的下一句话…"></textarea><button id="preview-send" type="button">发送演示消息</button></form></main><script type="module" src="preview.js"></script></body></html>
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>AminOS · 试用聊天</title>
+<link rel="stylesheet" href="host.css">
+<link rel="stylesheet" href="preview.css">
+</head>
+<body>
+<main>
+    <header>
+        <span class="brand">AminOS <span>0.7 · 本机试用</span></span>
+        <h1>在对话里试一试</h1>
+        <p>每段聊天可以各自选装应用。车票示例用来试读档，港口示例用来试剧情联动。AI 只用本地样例，朗读可用本机声音。</p>
+    </header>
+    <nav aria-label="示例聊天">
+        <button data-room="a">甲 · 车站</button>
+        <button data-room="b">乙 · 书房</button>
+        <button data-room="g">群聊 · 海边</button>
+        <button data-room="t">车票 · 读档示例</button>
+        <button data-room="j">港口 · 联动示例</button>
+    </nav>
+    <p id="example-error" role="alert" hidden></p>
+    <div class="paper">
+        <div class="title"><strong id="who"></strong><button id="show">打开工作台</button></div>
+        <div id="ticket-help" hidden>
+            <strong>两个选择，各自保留进度</strong>
+            <p>从桌面打开“状态面板”，切换第二楼的候选，比较买票和停运的余额。再展开“存档与历史”，试读“出发前”。</p>
+        </div>
+        <div id="harbor-help" hidden>
+            <strong>一张船票，一次确认</strong>
+            <p>打开“剧情联动”，点“选择本楼资料”，允许查看后选“全部设为核对”，再点“分析本楼”。确认后钱包从 100 元变为 70 元，背包多一张船票。切换到没有买票的候选可核对原来的余额。</p>
+            <details><summary>试试自动分析和正文提醒</summary>
+                <p>在“自动分析”中单独选“行程 · 人数”，再点下方“模拟下一楼”。在“场景与时间”中开启正文提示后，也能在这里查看模拟生成实际使用的资料。</p>
+            </details>
+        </div>
+        <section id="chat" aria-label="聊天消息"></section>
+        <details class="demo">
+            <summary>试试候选、重生成和撤回</summary>
+            <p>先保存状态和资料，再模拟下一楼。切换候选后分别编辑，切回来查看各自的记录。</p>
+            <div>
+                <button id="advance">模拟下一楼</button>
+                <button id="regenerate">重生成一条</button>
+                <button id="twin">添加同文候选</button>
+                <button id="rewind">撤回新增的末楼</button>
+            </div>
+        </details>
+        <details id="prompt-result" hidden><summary>本次模拟生成收到的资料</summary><pre></pre></details>
+        <div class="write">
+            <label for="send_textarea">聊天输入框</label>
+            <textarea id="send_textarea" rows="3" placeholder="试着从写作应用填入一条回复…"></textarea>
+            <div class="send"><span id="sending" role="status">填入后可编辑，发送由你决定</span><button id="send">发送到示例聊天</button></div>
+        </div>
+    </div>
+    <footer>收起工作台后，可点击右下角的 Amin 重新打开。重新加载会重置示例对话，保留已保存的应用资料。</footer>
+</main>
+<script type="module" src="preview.js"></script>
+</body>
+</html>

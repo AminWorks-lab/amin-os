@@ -1,14 +1,12 @@
 {
-  "display_name": "Amin os",
+  "display_name": "AminOS · 应用工作台（试用）",
   "loading_order": 110,
   "requires": [],
   "optional": [],
   "js": "index.js",
-  "generate_interceptor": "AminOSStoryGenerationGuard",
+  "css": "host.css",
   "hooks": { "chatSurface": "registerChatSurface" },
-  "css": "style.css",
-  "author": "agentgeleven-lab",
-  "version": "0.30.0",
-  "homePage": "https://github.com/AminWorks-lab/amin-os",
+  "author": "AminWorks-lab",
+  "version": "0.7.0",
   "auto_update": false
 }

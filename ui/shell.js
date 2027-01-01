@@ -1,0 +1,817 @@
+import { icon } from './icons.js';
+import { createDialog } from './dialog.js';
+import { readDesktop, visual, colors } from './home.js';
+import { desktopView } from './home-view.js';
+import { editDesktop } from './home-editor.js';
+
+const tabs = { home: '桌面', market: '应用中心', link: '联动', storage: '数据' };
+const emptyFilter = () => ({ query: '', group: '', filter: 'all' });
+
+export function createShell({ document, directory, retry, exportRaw, getLatestFloor, preview = false }) {
+    const host = document.createElement('div');
+    host.id = 'amin-platform';
+    const root = host.attachShadow({ mode: 'open' });
+    const link = document.createElement('link');
+    link.rel = 'stylesheet';
+    link.href = new URL('./ui.css', import.meta.url).href;
+    root.append(link);
+    const dialog = createDialog(root, document);
+    let session, scope, phase = 'loading', problem = '', page = 'home', mounting, release, life;
+    let open = preview, messageTimer, detached = false, activeFloor = false;
+    let desktop, editor, editBase, wide, saving = false, filter = emptyFilter();
+    const catalog = directory.list();
+    const entry = id => catalog.find(item => item.id === id);
+    const element = (tag, className, text) => {
+        const node = document.createElement(tag);
+        if (className) node.className = className;
+        if (text !== undefined) node.textContent = text;
+        return node;
+    };
+    const label = (text, className = '') => element('span', className, text);
+    const box = className => element('div', className);
+    const button = (id, text, click, classes, glyph) => {
+        const node = element('button', classes);
+        node.type = 'button';
+        node.dataset.testid = id;
+        if (glyph) node.append(icon(document, glyph));
+        node.append(label(text));
+        node.onclick = async () => {
+            if (node.disabled || !node.isConnected) return;
+            const started = session;
+            try { await click(node); }
+            catch (error) {
+                if (started === session && error.code !== 'EXPIRED' && !detached) report({ error: true, text: error.message });
+            }
+        };
+        return node;
+    };
+    const picture = app => {
+        const badge = box('app-icon ' + (Object.hasOwn(colors, app.color) ? app.color : 'aqua'));
+        badge.append(icon(document, app.icon, 24));
+        return badge;
+    };
+    const brand = button('launcher', 'Amin', () => show(), 'launcher', 'orbit');
+    brand.setAttribute('aria-label', '打开 AminOS');
+    const shell = element('aside', 'window');
+    shell.setAttribute('aria-label', 'AminOS 应用工作台');
+    shell.id = 'amin-platform-window';
+    brand.setAttribute('aria-controls', shell.id);
+    const header = element('header', 'top');
+    const heading = box('heading');
+    const close = button('minimize', '收起', hide, 'glyph quiet', 'down');
+    const context = box('context');
+    context.dataset.testid = 'chat-name';
+    const bar = box('bar');
+    const expand = button('expand', '展开宽窗', () => {
+        wide = !host.hasAttribute('data-wide');
+        appearance();
+    }, 'glyph quiet', 'expand');
+    let parked, currentOptions;
+    const park = button('park-app', '暂放窗口，去查资料', () => {
+        if (!release || parked || dialog.open) return;
+        parked = takeWindow();
+        go('home');
+    }, 'quiet desk-park', 'copies');
+    park.title = '暂放此窗口，打开另一个应用后可来回切换';
+    park.setAttribute('aria-label', park.title);
+    park.lastChild.textContent = '暂放';
+    const reload = button('refresh-app', '重新打开当前应用', async () => {
+        const owner = session, id = page, options = currentOptions;
+        if (!release || !await dialog.confirm({ title: '重新打开' + entry(id).name + '？',
+            description: '将重新读取资料。未保存的编辑可能丢失。', accept: '重新打开', signal: life })) return;
+        if (owner === session && page === id) await openApp(id, { floor: options?.floor });
+    }, 'glyph quiet', 'refresh');
+    reload.title = '重新打开当前应用';
+    park.hidden = reload.hidden = true;
+    bar.append(heading, box('spacer'), park, reload, expand, close);
+    header.append(bar, context);
+    const content = element('main', 'content');
+    content.dataset.testid = 'content';
+    const toast = box('toast');
+    toast.setAttribute('role', 'status');
+    toast.hidden = true;
+    const feedback = box('feedback');
+    const jobBar = box('jobs row');
+    jobBar.hidden = true;
+    const switcher = box('desk-switch');
+    const stash = box('desk-stash');
+    stash.hidden = switcher.hidden = true;
+    feedback.append(toast, jobBar, switcher);
+    const nav = element('nav', 'tabs');
+    nav.setAttribute('aria-label', '系统导航');
+    const buttons = {};
+    for (const [key, name] of Object.entries(tabs)) {
+        const node = button('nav-' + key, name, () => go(key), 'nav-button', key);
+        buttons[key] = node;
+        nav.append(node);
+    }
+    shell.append(header, content, feedback, nav);
+    root.append(brand, shell, stash);
+    document.body.append(host);
+    const disposeDrag = dragLauncher(brand, document.defaultView);
+    const height = resizeWindow(shell, header, document);
+    const composer = avoidComposer(host, document);
+    const ui = { content, document, element, button, box, label, picture, openApp, getLatestFloor, install, confirm: dialog.confirm };
+    function appearance() {
+        const prefs = editor || readDesktop(session?.appearance?.(), catalog);
+        const local = prefs.overrides[page];
+        const isWide = editor ? prefs.wide : wide ?? prefs.wide;
+        host.dataset.theme = local?.theme || prefs.theme;
+        host.dataset.zoom = String(local?.zoom || prefs.zoom);
+        host.toggleAttribute('data-wide', isWide);
+        shell.dataset.page = page;
+        shell.dataset.backdrop = page === 'home' ? prefs.backdrop : 'none';
+        expand.disabled = !!editor;
+        expand.setAttribute('aria-label', isWide ? '还原窗口' : '展开宽窗');
+        expand.setAttribute('aria-pressed', String(isWide));
+        expand.replaceChildren(icon(document, isWide ? 'shrink' : 'expand'));
+        composer.align();
+        return prefs;
+    }
+    function visible() {
+        brand.hidden = open;
+        shell.hidden = !open;
+        host.toggleAttribute('data-open', open);
+        brand.setAttribute('aria-expanded', String(open));
+        composer.align();
+    }
+    function show(refresh = true) {
+        const closed = !open;
+        open = true;
+        visible();
+        if (closed && refresh) desktop?.visible(true);
+    }
+    function hide() {
+        if (dialog.open) { dialog.cancel(); return; }
+        open = false;
+        desktop?.visible(false);
+        if (desktop && page === 'home' && filter.query) {
+            filter = emptyFilter();
+            drawSystem();
+        }
+        visible();
+        brand.focus({ preventScroll: true });
+    }
+    function report({ text, error }) {
+        clearTimeout(messageTimer);
+        toast.textContent = text;
+        toast.hidden = !text;
+        toast.classList.toggle('error', !!error);
+        if (text) messageTimer = setTimeout(() => { toast.hidden = true; toast.textContent = ''; }, error ? 8000 : 4000);
+    }
+    // One parked mount per session. A switch moves both the DOM and the view
+    // lifetime without subscribing a second time or serializing draft input.
+    function takeWindow() {
+        const area = content.firstElementChild;
+        const window = { id: page, top: content.scrollTop, options: currentOptions, area, release, mounting };
+        stash.append(area);
+        mounting = release = currentOptions = null;
+        return window;
+    }
+    function dropWindow() {
+        const old = parked;
+        if (!old) return;
+        parked = null;
+        old.mounting.abort();
+        try { old.release(); } catch { /* isolate failed app cleanup */ }
+        old.area.remove();
+        drawSwitch();
+    }
+    function drawSwitch() {
+        park.hidden = !release || !!parked;
+        reload.hidden = !release;
+        switcher.hidden = !parked || page === 'edit';
+        switcher.replaceChildren();
+        if (switcher.hidden) return;
+        const target = parked, name = entry(target.id).name;
+        const suffix = target.options?.floor ? ' · 第 ' + (target.options.floor.index + 1) + ' 楼' : '';
+        switcher.append(button('switch-app', '切换到' + name + suffix, () => resume(target),
+            'quiet stretch', 'copies'), button('close-parked', '关闭暂放窗口', async () => {
+                if (await dialog.confirm({ title: '关闭暂放的' + name + '？',
+                    description: '未保存的编辑可能丢失。', accept: '关闭窗口', signal: life }) && parked === target) dropWindow();
+            }, 'quiet glyph', 'close'));
+    }
+    function resume(target) {
+        if (!target || target !== parked || dialog.open || editor) return;
+        try { target.options?.floor?.assertActive(); }
+        catch {
+            dropWindow();
+            report({ text: '暂放的消息已变化，请从当前楼层重新打开。', error: true });
+            return;
+        }
+        parked = release ? takeWindow() : null;
+        clearView();
+        page = target.id;
+        release = target.release;
+        mounting = target.mounting;
+        currentOptions = target.options;
+        activeFloor = !!currentOptions?.floor;
+        content.append(target.area);
+        drawHeader();
+        content.scrollTop = target.top;
+    }
+    function clearView() {
+        desktop?.dispose();
+        desktop = editor = editBase = null;
+        mounting?.abort();
+        mounting = null;
+        try { release?.(); } catch { /* an app cannot prevent navigation */ }
+        release = null;
+        currentOptions = null;
+        activeFloor = false;
+        content.replaceChildren();
+        content.scrollTop = 0;
+    }
+    function drawHeader() {
+        drawSwitch();
+        appearance();
+        heading.replaceChildren();
+        if (page === 'edit') {
+            heading.append(button('back', '返回桌面', () => go('home'), 'glyph quiet', 'back'),
+                element('h1', '', '桌面设置'));
+        } else if (entry(page)) {
+            heading.append(button('back', '返回桌面', () => go('home'), 'glyph quiet', 'back'),
+                element('h1', '', entry(page).name));
+        } else {
+            heading.append(icon(document, 'orbit', 26), element('h1', 'wordmark', 'AminOS'));
+        }
+        if (preview) heading.append(label('预览', 'badge'));
+        context.replaceChildren(icon(document, 'chat', 15), label(scope?.label || '请先打开一段聊天'));
+        context.title = scope?.label || '';
+        for (const [key, btn] of Object.entries(buttons)) {
+            btn.setAttribute('aria-current', page === key ? 'page' : 'false');
+        }
+    }
+    async function discardEditor() {
+        const original = editor;
+        if (saving || !original) return !saving;
+        if (JSON.stringify(readDesktop(original, catalog)) === editBase) return true;
+        return await dialog.confirm({ title: '放弃这次桌面调整？', description: '已保存的外观和顺序不会改变。',
+            accept: '放弃调整', signal: life }) && original === editor;
+    }
+    async function go(key, options = {}) {
+        if (dialog.open || (editor && !await discardEditor())) return;
+        reopen = null;
+        clearView();
+        filter = { ...emptyFilter(), ...options };
+        page = key;
+        drawHeader();
+        drawSystem();
+    }
+    async function openApp(id, options = {}) {
+        if (dialog.open || (editor && !await discardEditor())) return;
+        show(false);
+        if (!session) { go('home'); return; }
+        const target = session.snapshot().apps.find(a => a.id === id);
+        if (!target?.enabled || !target.compatible) {
+            go('market');
+            report({ text: '请先在本聊天中安装并启用应用。' });
+            return;
+        }
+        if (parked?.id === id) {
+            if (!options.floor && !options.action && !parked.options?.floor && !editor) {
+                resume(parked);
+                return;
+            }
+            const old = parked;
+            if (!await dialog.confirm({ title: '重新打开' + target.name + '？',
+                description: '将关闭已暂放的窗口。未保存的编辑可能丢失。', accept: '重新打开', signal: life }) ||
+                old !== parked) return;
+            dropWindow();
+        }
+        clearView();
+        filter = emptyFilter();
+        page = id;
+        currentOptions = options;
+        activeFloor = !!options.floor;
+        drawHeader();
+        const view = mounting = new AbortController();
+        const area = box('application');
+        content.append(area);
+        area.append(element('p', 'muted', '正在打开' + target.name + '…'));
+        const holder = box('app-mount');
+        area.append(holder);
+        try {
+            const cleanup = await session.mount(id, holder, options, view.signal);
+            if (view.signal.aborted) { cleanup(); return; }
+            area.firstElementChild.remove();
+            release = cleanup;
+            drawSwitch();
+        } catch (error) {
+            if (view.signal.aborted) return;
+            area.replaceChildren(element('p', 'notice error', '无法打开' + target.name + '。' + error.message),
+                button('retry-app', '重试', () => openApp(id, options)));
+        }
+    }
+    function transactionButton(id, title, action, classes) {
+        const target = session;
+        return button(id, title, async node => {
+            if (!target || session !== target) return;
+            node.disabled = true;
+            try { await action(target); }
+            finally { if (node.isConnected) node.disabled = false; }
+        }, classes);
+    }
+    function title(text, subtitle) {
+        const line = box('section-title');
+        line.append(element('h2', '', text));
+        if (subtitle) line.append(element('p', 'muted', subtitle));
+        content.append(line);
+    }
+    function install(item, openAfter = false) {
+        return transactionButton('install-' + visual(item.id), openAfter ? '安装并打开' : '安装',
+            async target => {
+                await target.manage(item.id, 'install');
+                if (openAfter && target === session && page === 'home') await openApp(item.id);
+            }, 'primary');
+    }
+    function marketCard(item) {
+        const panel = box('panel stack market-card'), row = box('row'), controls = box('row');
+        const id = visual(item.id);
+        row.append(picture(item), element('h3', 'stretch', item.name), label(
+            item.enabled ? '已启用' : item.installed ? '已停用' : item.hasData ? '资料已保留' : '未安装', 'badge'));
+        panel.append(row, element('p', 'sub', item.description));
+        if (!item.compatible) panel.append(label('资料版本无法识别，请先导出备份。', 'error'));
+        if (item.installed) {
+            if (item.compatible && item.enabled) controls.append(button('open-' + id, '打开', () => openApp(item.id), 'primary'));
+            if (item.compatible) {
+                const op = item.enabled ? 'disable' : 'enable';
+                controls.append(transactionButton(op + '-' + id, item.enabled ? '停用' : '启用', async target => {
+                    if (item.enabled && !await dialog.confirm({ title: '停用' + item.name,
+                        description: '本聊天中的任务会停止，未保存的编辑会丢弃，相关授权将撤销。已保存的资料保留。',
+                        accept: '停用', signal: life })) return;
+                    await target.manage(item.id, op);
+                }));
+            }
+            controls.append(transactionButton('uninstall-' + id, '卸载', async target => {
+                if (await dialog.confirm({ title: '从本聊天卸载' + item.name,
+                    description: '已保存的资料将保留。未保存的编辑会丢弃，相关授权会撤销。其他聊天不受影响。',
+                    accept: '卸载并保留资料', signal: life })) await target.manage(item.id, 'uninstall');
+            }, 'quiet'));
+        } else if (item.compatible) controls.append(install(item));
+        panel.append(controls);
+        if (item.compatible && item.enabled && item.surfaces.includes('floor')) {
+            const owner = session;
+            const field = element('label', 'check');
+            const visible = element('input');
+            visible.type = 'checkbox';
+            visible.checked = item.floorVisible;
+            visible.dataset.testid = 'floor-' + id;
+            visible.onchange = async () => {
+                if (owner !== session || !visible.isConnected || visible.disabled) return;
+                visible.disabled = true;
+                try { await owner.setFloorVisible(item.id, visible.checked); }
+                catch (error) {
+                    visible.checked = item.floorVisible;
+                    if (owner === session && error.code !== 'EXPIRED') report({ text: error.message, error: true });
+                } finally { visible.disabled = false; }
+            };
+            field.append(visible, label('在消息旁显示“' + item.floor.label + '”'));
+            panel.append(field);
+        }
+        return panel;
+    }
+    function edit(resume) {
+        if (!session?.setAppearance) {
+            report({ text: '当前会话不支持保存桌面。', error: true });
+            return;
+        }
+        clearView();
+        const owner = session;
+        const initial = readDesktop(owner.appearance(), catalog);
+        editBase = JSON.stringify(initial);
+        const draft = editor = resume ? readDesktop(resume, catalog) : initial;
+        const priorWidth = wide;
+        page = 'edit';
+        drawHeader();
+        mounting = new AbortController();
+        editDesktop(ui, {
+            items: owner.snapshot().apps, draft, preview: appearance, session: owner, signal: mounting.signal,
+            cancel() {
+                if (owner !== session || saving) return;
+                editor = null;
+                wide = priorWidth;
+                go('home');
+            },
+            async accept(value) {
+                if (owner !== session || saving) return;
+                saving = true;
+                try {
+                    await owner.setAppearance({ ...owner.appearance(), ...value });
+                    if (owner !== session || editor !== draft) return;
+                    editor = null;
+                    wide = undefined;
+                    go('home');
+                    report({ text: '已保存本聊天的桌面。' });
+                } finally { if (owner === session) saving = false; }
+            },
+        });
+    }
+    function drawDesktop(items) {
+        const owner = session, key = page;
+        desktop = desktopView(ui, {
+            prefs: appearance(), items, session, market: page === 'market', filter, edit: () => edit(), marketCard,
+            browse: options => go('market', options), visible: () => open,
+            active: () => owner === session && key === page && !detached && !life?.aborted,
+        });
+    }
+    function links(items) {
+        title('应用联动', '单次分享逐次确认。自动规则只在当前聊天生效。');
+        for (const source of items.filter(item => item.enabled && item.permissions?.includes('analysis'))) {
+            const row = box('panel stack');
+            row.append(element('h3', '', '正文完成后分析'),
+                element('p', 'sub', source.analysisCount ? '本聊天已授权 ' + source.analysisCount +
+                    ' 个字段。新回复完成且连接与字段仍匹配时，会再发一次模型请求。' : '自动分析已关闭。你仍可手动核对本楼或一起建立资料。'),
+                button('review-' + visual(source.id), '打开' + source.name, () => openApp(source.id)));
+            if (source.analysisCount) {
+                row.append(transactionButton('revoke-analysis', '撤销自动分析', target => target.revoke(source.id, 'analysis')));
+            }
+            content.append(row);
+        }
+        const senders = items.filter(item => item.enabled && item.promptEnabled);
+        if (senders.length) {
+            const box1 = box('panel stack');
+            box1.append(element('h3', '', '随正文发送的资料'),
+                element('p', 'sub', '仅提供当前候选已保存且符合条件的内容。可分别撤销。'));
+            for (const source of senders) {
+                const row = box('row');
+                row.append(picture(source), label(source.name, 'stretch'),
+                    transactionButton('revoke-prompt-' + visual(source.id), '关闭正文提示', target => target.revoke(source.id, 'prompt')));
+                box1.append(row);
+            }
+            content.append(box1);
+        }
+        for (const source of items.filter(item => item.automation)) {
+            const spec = source.automation;
+            const row = box('panel stack');
+            row.append(element('h3', '', spec.label), element('p', 'sub', spec.description));
+            const providers = items.filter(item => source.providers.includes(item.id));
+            if (!source.enabled || !providers.length) {
+                const required = items.filter(item => !item.enabled && (item === source || item.provides.includes(spec.name)));
+                row.append(label('尚需启用 ' + required.map(m => m.name).join('、'), 'muted'),
+                    button('link-market', '选择应用', () => go('market')));
+            } else if (source.linked) {
+                row.append(label(source.name + ' → ' + entry(source.linked)?.name + ' · 已开启', 'status-good'),
+                    transactionButton('revoke-' + visual(source.id), '关闭并撤销授权', target => target.configureLink(source.id, null)));
+            } else {
+                for (const target of providers) row.append(transactionButton('allow-' + visual(source.id), '允许发送给' + target.name,
+                    active => active.configureLink(source.id, target.id), 'primary'));
+            }
+            content.append(row);
+        }
+    }
+    function download(value) {
+        const url = URL.createObjectURL(new Blob([JSON.stringify(value, null, 2)], { type: 'application/json' }));
+        const anchor = element('a');
+        anchor.download = 'AminOS-' + new Date().toISOString().slice(0, 10) + '.json';
+        anchor.href = url;
+        anchor.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+    function storage(items) {
+        title('本聊天的数据', '资料留在当前浏览器或酒馆设备，不随聊天文件同步。清除站点数据前请导出。');
+        const data = items.filter(item => item.hasData);
+        if (!data.length) content.append(element('p', 'muted', '还没有已保存的应用资料。'));
+        for (const item of data) {
+            const card = box('panel stack');
+            const row = box('row');
+            row.append(picture(item), element('h3', 'stretch', item.name),
+                label((item.bytes / 1024).toFixed(1) + ' KiB', 'muted'));
+            card.append(row);
+            if (item.progressSaves !== undefined) card.append(label(
+                '随候选保存 · 本聊天有 ' + item.progressSaves + ' 份命名存档', 'muted'));
+            if (item.clearing) card.append(label('音频清理未完成。请在重装前重试清除。', 'notice error'));
+            if (item.permissions?.includes('voice')) card.append(label('容量不含单独存储的音频。清除会同时移除本聊天音频库。', 'muted'));
+            if (item.installed) card.append(label('版本 ' + item.versionSaved + ' · 先卸载再单独清除资料', 'muted'));
+            else card.append(transactionButton('clear-' + visual(item.id), '彻底清除本聊天资料', async target => {
+                if (await dialog.confirm({ title: '永久清除' + item.name + '资料？', dangerous: true,
+                    description: '将删除“' + scope.label + '”中这款应用的已保存内容。' +
+                        (item.permissions?.includes('voice') ? '包括本聊天所有已保存的合成音频。' : '') +
+                        (item.progressSaves === undefined ? '' : '全部候选、历史版本和 ' + item.progressSaves +
+                        ' 份命名存档中的这款应用资料也会清除。若已无其他进度资料，存档名称也将删除。') +
+                        '此操作无法撤销，可先取消并导出。',
+                    accept: '永久清除', signal: life })) await target.manage(item.id, 'clear');
+            }, 'danger-text'));
+            content.append(card);
+        }
+        if (data.length) content.append(transactionButton('export', '导出本聊天应用资料', async target => {
+            const output = await target.exportAll();
+            if (session !== target) return;
+            const warning = output.warning || output.omitted?.join(' ');
+            if (warning && !await dialog.confirm({
+                title: '无法生成完整备份', description: warning + ' 当前记录不会被改动。',
+                accept: '仍然导出可核实的资料', signal: life,
+            })) return;
+            if (target === session) download(output);
+        }));
+        if (session.restoreChat && items.some(item => item.stores.includes('chat'))) {
+            const target = session, file = element('input');
+            file.type = 'file';
+            file.accept = '.json,application/json';
+            file.hidden = true;
+            file.dataset.testid = 'chat-file';
+            const choose = button('restore-chat-file', '从文件导入应用资料', () => file.click());
+            file.onchange = async () => {
+                const selected = file.files?.[0];
+                file.value = '';
+                if (target !== session || !selected || !file.isConnected || choose.disabled) return;
+                choose.disabled = true;
+                try {
+                    const text = await target.restoreChat(selected);
+                    if (session === target && !detached && text) report({ text });
+                } catch (error) {
+                    if (session === target && !detached && error.code !== 'EXPIRED') report({ error: true, text: error.message });
+                } finally { choose.disabled = false; }
+            };
+            const panel = box('panel stack');
+            panel.append(element('h3', '', '应用资料'),
+                element('p', 'muted', '只导入本聊天的写作和朗读资料，不改变候选进度。'), choose, file);
+            content.append(panel);
+        }
+        if (items.some(item => item.stores.includes('progress'))) {
+            const target = session, file = element('input');
+            file.type = 'file';
+            file.accept = '.json,application/json';
+            file.hidden = true;
+            file.dataset.testid = 'progress-file';
+            const choose = button('restore-file', '从文件恢复进度', () => file.click());
+            file.onchange = async () => {
+                const selected = file.files?.[0];
+                file.value = '';
+                if (target !== session || !selected || !file.isConnected || choose.disabled) return;
+                choose.disabled = true;
+                try { await target.restoreProgress(selected); }
+                catch (error) {
+                    if (session === target && !detached) report({ error: true, text: error.message });
+                } finally { choose.disabled = false; }
+            };
+            const panel = box('panel stack');
+            panel.append(element('h3', '', '找回进度'),
+                element('p', 'muted', '完整备份限本聊，单份存档先收纳。同账号同角色或群组下的另一聊天可收纳专用分支副本。写作和朗读资料不变。'),
+                choose, file);
+            content.append(panel);
+        }
+        content.append(button('reload', '重新载入本聊天', retry, 'quiet'));
+    }
+
+    function drawSystem() {
+        if (entry(page) || page === 'edit') return;
+        desktop?.dispose();
+        desktop = null;
+        const scrollTop = content.scrollTop;
+        const focus = root.activeElement?.dataset?.testid;
+        const caret = root.activeElement?.selectionStart;
+        content.replaceChildren();
+        if (!session) {
+            title(phase === 'error' ? '暂时无法读取资料' : scope ? '正在打开本聊天…' : '等待聊天就绪',
+                problem || (!scope ? '请在酒馆中选择聊天。确认加载完成后才能使用应用。' : ''));
+            if (phase === 'error') {
+                content.append(button('retry', '重试读取', retry, 'primary'),
+                    button('export-original', '导出原始记录', async () => {
+                        const current = scope, record = await exportRaw();
+                        if (current === scope && record && record.key === scope.key) download(record);
+                        else throw Error('未找到归属可核实的原记录。');
+                    }));
+            }
+            for (const item of catalog) {
+                const row = box('row');
+                row.append(picture(item), label(item.name));
+                content.append(row);
+            }
+        } else {
+            const items = session.snapshot().apps;
+            ({ home: drawDesktop, market: drawDesktop, storage, link: links })[page](items);
+        }
+        for (const issue of directory.errors) content.append(label(issue, 'error'));
+        content.scrollTop = scrollTop;
+        if (focus === 'desktop-search' || focus === 'market-search') {
+            const node = content.querySelector('input[type=search]');
+            node?.focus({ preventScroll: true });
+            if (Number.isInteger(caret)) node?.setSelectionRange(caret, caret);
+        }
+    }
+    function changed() {
+        if (!session || detached) return;
+        const { apps, calls } = session.snapshot();
+        if (parked && !apps.some(item => item.id === parked.id && item.enabled && item.compatible)) dropWindow();
+        const current = apps.find(item => item.id === page);
+        if (current && !current.enabled) go('home');
+        else drawSystem();
+        jobBar.replaceChildren();
+        jobBar.hidden = !calls.length;
+        if (calls.length) jobBar.append(label('联动中 · ' + entry(calls.at(-1).target)?.name, 'stretch'),
+            button('stop-calls', '停止', () => session?.stopCalls(), 'quiet'));
+    }
+    let reopen, pendingEdit;
+    function setScope(next, active, nextLife, error) {
+        composer.align();
+        dialog.cancel();
+        if (scope !== next || !active) {
+            dropWindow();
+            // A single generation may emit several events before IndexedDB
+            // returns. Keep the user's application across that whole burst.
+            const keep = next?.reason === 'message' && scope?.key === next?.key && !activeFloor;
+            if (!keep || error) pendingEdit = null;
+            else if (editor && !saving) pendingEdit = {
+                draft: editor, base: editBase, top: content.scrollTop,
+            };
+            reopen = keep ? entry(page) ? page : phase === 'loading' ? reopen : null : null;
+            if (scope?.key !== next?.key) {
+                wide = undefined;
+                height.reset();
+            }
+            filter = emptyFilter();
+            saving = false;
+            clearView();
+            page = 'home';
+            jobBar.hidden = true;
+            jobBar.replaceChildren();
+            report({ text: '' });
+        }
+        scope = next;
+        session = active;
+        life = nextLife;
+        phase = error ? 'error' : active ? 'ready' : 'loading';
+        problem = error?.message || '';
+        drawHeader();
+        drawSystem();
+        if (pendingEdit && active) {
+            const { draft, base, top } = pendingEdit;
+            pendingEdit = null;
+            if (base === JSON.stringify(readDesktop(active.appearance(), catalog))) {
+                edit(draft);
+                content.scrollTop = top;
+            } else report({ text: '桌面设置已在别处更新，已载入新设置。' });
+        }
+        if (reopen && active) {
+            const key = reopen;
+            reopen = null;
+            if (open) void openApp(key);
+        }
+    }
+    root.addEventListener('keydown', event => {
+        if (event.key === 'Escape' && open) {
+            event.stopPropagation();
+            if (!dialog.open) hide();
+        }
+    });
+    visible();
+    return {
+        setScope, show, hide, openApp, report, changed, confirm: dialog.confirm,
+        dispose() {
+            detached = true;
+            dropWindow();
+            clearTimeout(messageTimer);
+            dialog.cancel();
+            clearView();
+            composer.dispose();
+            disposeDrag();
+            host.remove();
+        },
+    };
+}
+
+// Leave the host composer usable while comparing candidates. A growing
+// multiline input should push the tool up only when their columns overlap.
+function avoidComposer(host, doc) {
+    const view = doc.defaultView;
+    const visual = view.visualViewport;
+    let current, frame;
+    const observer = view.ResizeObserver && new view.ResizeObserver(align);
+    function align() {
+        if (frame) return;
+        frame = view.requestAnimationFrame(() => {
+            frame = null;
+            const form = doc.getElementById('send_form');
+            if (current !== form) {
+                observer?.disconnect();
+                if (form) observer?.observe(form);
+                current = form;
+            }
+            const rect = form?.getBoundingClientRect();
+            const width = host.hasAttribute('data-wide') ? 840 : 448;
+            const left = view.innerWidth <= 540 ? 6 : Math.max(16, view.innerWidth - width - 16);
+            const top = visual?.offsetTop || 0;
+            const keyboard = visual ? Math.max(0, view.innerHeight - visual.height - top) : 0;
+            const lift = rect?.height && rect.right > left && rect.left < view.innerWidth &&
+                rect.top - top >= 240 && rect.top < view.innerHeight ? Math.ceil(view.innerHeight - rect.top + 10) : 0;
+            host.style.setProperty('--amin-top-gap', top + 'px');
+            host.style.setProperty('--amin-composer-gap', Math.max(keyboard + 6, lift) + 'px');
+            host.toggleAttribute('data-short', view.innerHeight - Math.max(keyboard, lift) - top < 470);
+        });
+    }
+    view.addEventListener('resize', align);
+    visual?.addEventListener('resize', align);
+    visual?.addEventListener('scroll', align);
+    return { align, dispose() {
+        observer?.disconnect();
+        view.removeEventListener('resize', align);
+        visual?.removeEventListener('resize', align);
+        visual?.removeEventListener('scroll', align);
+        if (frame) view.cancelAnimationFrame(frame);
+    } };
+}
+
+// Keep manual resizing out of the chat record. Expanding the window and
+// returning to the compact view should restore the user's previous height.
+function resizeWindow(shell, header, doc) {
+    const grip = doc.createElement('div');
+    grip.className = 'desk-resize';
+    grip.tabIndex = 0;
+    grip.dataset.testid = 'resize-height';
+    grip.setAttribute('role', 'separator');
+    grip.setAttribute('aria-orientation', 'horizontal');
+    grip.setAttribute('aria-label', '调整工作台高度');
+    grip.title = '拖动或按上下键调高，双击或按 Home 复位';
+    header.append(grip);
+    let start;
+    function apply(size) {
+        const high = Math.max(400, doc.defaultView.innerHeight - 40);
+        const value = size == null ? null : Math.round(Math.min(high, Math.max(400, size)));
+        if (value == null) shell.style.removeProperty('--manual-height');
+        else shell.style.setProperty('--manual-height', value + 'px');
+        grip.setAttribute('aria-valuemin', '400');
+        grip.setAttribute('aria-valuemax', String(high));
+        grip.setAttribute('aria-valuenow', String(value ?? Math.min(740, high)));
+    }
+    const reset = () => { start = null; apply(null); };
+    grip.onpointerdown = event => {
+        if (!event.isPrimary || event.button !== 0) return;
+        start = { id: event.pointerId, y: event.clientY, height: shell.offsetHeight };
+        grip.setPointerCapture(event.pointerId);
+    };
+    grip.onpointermove = event => {
+        if (event.pointerId === start?.id) apply(start.height + start.y - event.clientY);
+    };
+    grip.onlostpointercapture = () => { start = null; };
+    grip.ondblclick = reset;
+    grip.onkeydown = event => {
+        if (event.key === 'Home') reset();
+        else if (event.key === 'ArrowUp') apply(shell.offsetHeight + 30);
+        else if (event.key === 'ArrowDown') apply(shell.offsetHeight - 30);
+        else return;
+        event.stopPropagation();
+        event.preventDefault();
+    };
+    reset();
+    return { reset };
+}
+
+function dragLauncher(node, view) {
+    let start, moved = false, position;
+    const key = 'amin-platform-launcher';
+    node.title = '拖动或用方向键移动，按 Home 复位';
+    try { position = JSON.parse(view.localStorage.getItem(key)); } catch { /* use default */ }
+    function align() {
+        if (!Number.isFinite(position?.x) || !Number.isFinite(position?.y)) return;
+        const maxX = view.innerWidth - (node.offsetWidth || 100) - 8;
+        const maxY = view.innerHeight - (node.offsetHeight || 46) - 8;
+        node.style.left = Math.max(8, Math.min(position.x, maxX)) + 'px';
+        node.style.top = Math.max(8, Math.min(position.y, maxY)) + 'px';
+        node.style.right = node.style.bottom = 'auto';
+    }
+    node.addEventListener('keydown', event => {
+        if (event.key === 'Home') {
+            event.preventDefault();
+            event.stopPropagation();
+            position = null;
+            for (const side of ['left','top','right','bottom']) node.style.removeProperty(side);
+            try { view.localStorage.removeItem(key); } catch { /* page only */ }
+            return;
+        }
+        const shift = { ArrowUp: [0,-10], ArrowDown: [0,10], ArrowLeft: [-10,0], ArrowRight: [10,0] }[event.key];
+        if (!shift) return;
+        event.preventDefault();
+        event.stopPropagation();
+        const rect = node.getBoundingClientRect();
+        position = { x: rect.left + shift[0], y: rect.top + shift[1] };
+        align();
+        try { view.localStorage.setItem(key, JSON.stringify(position)); } catch { /* page only */ }
+    });
+    node.addEventListener('pointerdown', event => {
+        if (event.button !== 0) return;
+        const rect = node.getBoundingClientRect();
+        moved = false;
+        start = { x: event.clientX, y: event.clientY, left: rect.left, top: rect.top };
+        node.setPointerCapture?.(event.pointerId);
+    });
+    node.addEventListener('pointermove', event => {
+        if (!start) return;
+        const dx = event.clientX - start.x, dy = event.clientY - start.y;
+        if (!moved && Math.hypot(dx, dy) < 5) return;
+        moved = true;
+        position = { x: start.left + dx, y: start.top + dy };
+        align();
+    });
+    node.addEventListener('lostpointercapture', () => {
+        start = null;
+        if (moved) try { view.localStorage.setItem(key, JSON.stringify(position)); } catch { /* current page only */ }
+    });
+    node.addEventListener('click', event => {
+        if (moved && event.detail) event.stopImmediatePropagation();
+        moved = false;
+    }, true);
+    view.addEventListener('resize', align);
+    align();
+    return () => view.removeEventListener('resize', align);
+}

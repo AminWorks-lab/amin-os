@@ -1,0 +1,66 @@
+const initial = {
+    next: 1,
+    writing: [],
+    content: [
+        { id: 'normal', name: '正常模式', text: '贴近当下情境，保持人物反应自然。' },
+        { id: 'nsfw', name: 'NSFW 模式', text: '' },
+        { id: 'violence', name: '暴力模式', text: '突出对抗过程和事件后果，保持人物动机连贯。' },
+        { id: 'absurd', name: '无厘头模式', text: '使用荒诞幽默和意外反转，承接已发生的情节。' },
+    ],
+    trash: {},
+};
+
+function validateItem(item) {
+    if (!item || typeof item.id !== 'string' || !item.id || item.id === 'sample' ||
+        typeof item.name !== 'string' || !item.name.trim() || item.name.length > 40 ||
+        typeof item.text !== 'string') throw Error('预设格式不正确，名称须为 1 至 40 字。');
+    if (/(?:sk-[\w-]{16,}|Bearer\s+[\w.-]{16,}|-----BEGIN .*PRIVATE KEY-----)/i.test(item.name + '\n' + item.text))
+        throw Error('预设似乎包含密钥，请移除后再保存。');
+}
+
+export function readLibrary(value) {
+    if (value == null) return structuredClone(initial);
+    if (!Number.isSafeInteger(value.next) || value.next < 1 || !value.trash) throw Error('预设库格式错误，原件已保留。');
+    const ids = new Set();
+    for (const key of ['writing', 'content']) {
+        if (!Array.isArray(value[key])) throw Error('无法读取预设列表。');
+        const names = new Set();
+        for (const item of value[key]) {
+            validateItem(item);
+            const name = item.name.trim().toLocaleLowerCase();
+            if (names.has(name)) throw Error('已存在同名预设，请换一个名称。');
+            if (ids.has(item.id)) throw Error('存在重复的预设编号。');
+            names.add(name);
+            ids.add(item.id);
+        }
+        if (value.trash[key]) validateItem(value.trash[key]);
+    }
+    return structuredClone(value);
+}
+
+export function changePreset(previous, key, action, data = {}) {
+    const library = readLibrary(previous);
+    if (!['writing', 'content'].includes(key)) throw Error('未知预设库。');
+    const list = library[key];
+    const index = list.findIndex(x => x.id === data.id);
+    if (action !== 'restore' && data.id && index < 0) throw Error('预设已失效，请重新选择。');
+    let id;
+    if (action === 'restore') {
+        const item = library.trash[key];
+        if (!item) throw Error('没有可以恢复的预设。');
+        list.push(item);
+        id = item.id;
+        delete library.trash[key];
+    } else if (action === 'delete' && index >= 0) {
+        [library.trash[key]] = list.splice(index, 1);
+        id = '';
+    } else if (action === 'save' || action === 'copy') {
+        const create = action === 'copy' || index < 0;
+        id = create ? 'preset-' + library.next++ : data.id;
+        const item = { id, name: data.name.trim(), text: data.text.trim() };
+        if (!item.text && key === 'writing') throw Error('请填写文风说明。');
+        if (create) list.push(item);
+        else list[index] = item;
+    } else throw Error('请先选择预设。');
+    return { value: readLibrary(library), id };
+}

@@ -1,0 +1,230 @@
+import { controls } from './controls.js';
+import {
+    kinds, types, relations, blank, metric, validate, rank, incoming, remove,
+    stale, basis, describeEntry, applyTarget, targetId,
+} from './model.js';
+import { tasks, generate } from './analysis.js';
+
+const dictionary = list => Object.fromEntries(list.map((e,i)=>[e.id,(i+1)+' · '+(e.name||'未命名')+'（'+kinds[e.kind]+'）']));
+
+export function mountEditor(root,options) {
+    if(options.signal?.aborted)return ()=>{};
+    const { value, readOnly, newId, preferences, signal, host, notice }=options;
+    const { page,el,section,row,note,body,button,input,ask,writePrefs,prefs,draw,changed,stop,fresh }=controls(root,options,renderPage);
+    let chosen=value.entries[0]?.id, comparison='', relation='member', other='', selection=null;
+    let mode='update', instruction='', pending=null, privateText='', privateBasis='';
+    const locked=(e,key)=>prefs().locked?.includes(targetId(e,key));
+    function select(id) {
+        chosen=id;relation='member';other='';selection=null;instruction='';pending=null;
+        privateText='';privateBasis='';mode='update';
+    }
+    function update(redraw=true) {
+        pending=null;
+        changed(redraw);
+        if(!redraw) {
+            const current=value.entries.find(v=>v.id===chosen);
+            const badge=page.querySelector?.('[data-testid="organizations-assessment-status"]');
+            if(badge&&current?.assessment)badge.textContent=stale(value,current)?'依据已变动 · 待复核':'依据一致';
+        }
+    }
+    function setEntry(e,key,v) {
+        const next=structuredClone(value);
+        next.entries.find(x=>x.id===e.id)[key]=v;
+        try { validate(next); } catch(err) { draw();throw err; }
+        e[key]=v;update();
+    }
+    function toggle(to,e,key) {
+        if(!preferences||readOnly)return;
+        const id=targetId(e,key);
+        button(to,'lock-'+key,locked(e,key)?'解除锁定':'锁定',async()=>{
+            await writePrefs(d=>{
+                const keys=new Set(d.locked??[]);
+                if(keys.has(id))keys.delete(id);else keys.add(id);
+                d.locked=[...keys];
+            });
+        });
+    }
+    function basic(to,e,k,label,multi=false) {
+        const box=input(to,k,label,e[k],s=>{
+            if(locked(e,k))throw Error('此项已锁定。');
+            if(k==='source')selection=null;
+            e[k]=s;update(false);
+        },multi);
+        if(locked(e,k))box.disabled=true;
+        toggle(to,e,k);
+    }
+    function connections(e) {
+        const group=section(), available=value.entries.filter(x=>x.id!==e.id);
+        el(group,'h3','从属与往来');
+        const parents=available.filter(x=>(x.kind==='region')===(e.kind==='region'));
+        input(group,'parent','上级',e.parent,v=>setEntry(e,'parent',v),{'':'无上级',...dictionary(parents)});
+        const all=dictionary(value.entries);
+        for(const [i,l] of e.links.entries()) {
+            const line=row(group);
+            el(line,'p',relations[l.type]+' · '+all[l.to]);
+            button(line,'unlink-'+i,'解除',()=>{e.links.splice(i,1);update();});
+        }
+        for(const [i,r] of incoming(value,e.id).entries())
+            button(group,'from-'+i,'查看 '+r.title,()=>{select(r.from);draw();},'',true);
+        if(readOnly||e.kind==='region')return;
+        input(group,'relation','新增关系',relation,v=>{other='';relation=v;draw();},relations);
+        const choices=available.filter(x=>x.kind===(relation==='member'?'alliance':'region'));
+        if(!choices.length){ note(group,relation==='member'?'请先创建其他联盟。':'请先创建地区。');return; }
+        if(!choices.some(x=>x.id===other))other=choices[0].id;
+        input(group,'other','关联对象',other,v=>{other=v;},dictionary(choices));
+        button(group,'link','建立关联',()=>setEntry(e,'links',[...e.links,{type:relation,to:other}]));
+    }
+    function metrics(e) {
+        const group=section();
+        el(group,'h3','分项指标');
+        note(group,'数值精确排行。范围按 10~20 填写，未知值保持空白。');
+        for(const m of e.metrics) {
+            const key='metric:'+m.id;
+            const part=section(group,'stack');
+            function bind(k,label,choices=false) {
+                const box=input(part,k+'-'+m.id,label,m[k],s=>{
+                    if(locked(e,key))throw Error('该指标已锁定。');
+                    if(k==='type'&&s==='unknown'&&m.value) { draw();throw Error('请先清空值再标为未知。'); }
+                    m[k]=s; update(k==='type');
+                },choices);
+                if(locked(e,key))box.disabled=true;
+            }
+            bind('name','指标');bind('unit','单位');bind('type','形式',types);
+            if(m.type!=='unknown')bind('value','数值或说明',m.type==='text');
+            const actions=row(part);
+            toggle(actions,e,key);
+            if(!locked(e,key))button(actions,'remove-'+m.id,'移除指标',async()=>{
+                if(await ask('移除指标',m.name+' '+m.value+' '+m.unit,'移除',true)&&!locked(e,key)){
+                    e.metrics.splice(e.metrics.indexOf(m),1);update();
+                }
+            });
+        }
+        button(group,'metric','添加指标',()=>{
+            if(e.metrics.length>=80)throw Error('每个对象最多 80 个指标。');
+            e.metrics.push({...metric(newId()),name:'新指标 '+(e.metrics.length+1)});update();
+        });
+    }
+    function ranking() {
+        const choices=new Map();
+        for(const m of value.entries.flatMap(e=>e.metrics)) {
+            const name=m.name.trim(),unit=m.unit.trim();
+            if(name)choices.set(JSON.stringify([name,unit]),name+' · '+(unit||'无单位'));
+        }
+        if(!choices.size)return;
+        const box=section();
+        el(box,'h3','同单位排行');
+        if(!choices.has(comparison))comparison=choices.keys().next().value;
+        input(box,'ranking','指标与单位',comparison,v=>{comparison=v;draw();},Object.fromEntries(choices),true);
+        try {
+            const [name,unit]=JSON.parse(comparison), result=rank(value,name,unit);
+            for(const r of result.rows)el(box,'p',r.place+'　'+r.name+'　'+r.value+' '+unit);
+            for(const r of result.excluded)note(box,r.name+' · '+r.reason);
+        } catch { note(box,'请先核对数值格式。'); }
+        button(box,'rerank','按最新输入刷新',draw,'',true);
+    }
+
+    function evaluation(e) {
+        const box=section();
+        el(box,'h3','私人评估');
+        note(box,'不提供给正文、引用或联动。编辑公开资料后需重新核对。');
+        if(e.assessment) {
+            el(box,'span',stale(value,e)?'依据已变动 · 待复核':'依据一致','badge','assessment-status');
+            body(box,e.assessment.text);
+            button(box,'clear-assessment','清除评估',async()=>{
+                if(await ask('清除私人评估',e.assessment.text,'清除',true)){e.assessment=null;update();}
+            });
+        }
+        if(readOnly)return;
+        input(box,'private','新的评估',privateText,v=>{privateText=v;privateBasis=basis(value,e);},true);
+        button(box,'assess','核对并采用评估',async()=>{
+            if(!privateText.trim()||privateText.length>8000)throw Error('请填写 1 至 8000 字评估。');
+            if(privateBasis!==basis(value,e))throw Error('来源或资料已改变，请重新核对后编辑评估。');
+            if(await ask('保存独立评估',describeEntry(value,e)+'\n依据 '+e.source+'\n\n'+privateText,'采用')) {
+                e.assessment={text:privateText,basis:privateBasis};privateText='';update();
+            }
+        });
+    }
+    function assistance(e) {
+        if(readOnly)return;
+        const box=section();
+        el(box,'h3','资料依据与建议');
+        if(options.references?.pick)button(box,'pick','选取本地资料',async()=>{
+            const check=fresh(), picked=await options.references.pick({floor:options.floor,signal});
+            if(!picked)return;
+            await picked.verify?.(); picked.assertActive?.();check();
+            const source=picked.items.map(m=>'《'+m.title+'》'+m.text).join('\n');
+            if(source.length>4000)throw Error('所选摘录超过 4000 字，请减少范围。未替换原依据。');
+            if(!await ask('替换本条资料依据',source,'采用摘录',!!e.source))return;
+            await picked.verify?.();picked.assertActive?.();check();
+            if(locked(e,'source'))throw Error('资料依据已锁定。');
+            selection=picked;e.source=source;update();
+        });
+        if(!host?.generate||host.canGenerate?.()===false){note(box,'未启用模型，可手填依据与评估。');return;}
+        input(box,'mode','任务',mode,s=>{mode=s;pending=null;draw();},tasks);
+        input(box,'instruction','补充要求',instruction,s=>{instruction=s;pending=null;},true);
+        note(box,'模型只建议修改已有内容。未知数值请先手动选择形式。');
+        button(box,'generate','生成建议',async()=>{
+            const guard=fresh(), prefVersion=preferences?.read()?.version;
+            const check=()=>{
+                guard();
+                if(prefVersion!==preferences?.read()?.version)throw Error('锁定策略发生变化，旧建议已作废。');
+            };
+            const result=await generate({mode,instruction,entry:e,value,prefs:prefs(),selection,host,signal,check});
+            check();
+            if(result.assessment) {
+                privateText=result.assessment;privateBasis=basis(value,e);pending=null;
+            } else pending={rows:result.rows,before:JSON.stringify(value),prefVersion};
+            draw();notice?.(mode==='assess'?'已填入评估草稿，请核对。':'请核对每项建议。');
+        });
+        if(!pending)return;
+        if(!pending.rows.length)note(box,'没有待采用的建议。');
+        for(const r of pending.rows) {
+            const group=section(box,'stack');
+            body(group,r.title+'\n'+r.before+' → '+r.after+'\n依据 '+r.reason);
+            button(group,'take-'+r.id,'采用此项',async()=>{
+                const check=fresh();
+                await selection?.verify?.();selection?.assertActive?.();check();
+                if(!pending||pending.before!==JSON.stringify(value)||pending.prefVersion!==preferences?.read()?.version)
+                    throw Error('资料或偏好已变化，请重新生成。');
+                value.entries=applyTarget(value,r,prefs()).entries;
+                pending.rows=pending.rows.filter(v=>v.id!==r.id);
+                pending.before=JSON.stringify(value);
+                changed();
+            });
+        }
+    }
+    function renderPage() {
+        const e=value.entries.find(x=>x.id===chosen)??value.entries[0];
+        note(page,'改名后关联保持。旧版本可从存档与历史查看。');
+        if(e)input(page,'select','当前对象',e.id,id=>{select(id);draw();},dictionary(value.entries),true);
+        const add=row(page);
+        for(const [kind,label] of Object.entries(kinds)) button(add,'new-'+kind,'新建'+label,()=>{
+            if(value.entries.length>=300)throw Error('最多 300 条记录。');
+            const item={...blank(newId()),kind,name:'新'+label+' '+(value.entries.length+1)};
+            value.entries.push(item);select(item.id);changed();
+        });
+        if(!e)return;
+        const box=section();
+        basic(box,e,'name','名称');basic(box,e,'date','资料时间');
+        basic(box,e,'situation','局势',true);basic(box,e,'source','资料依据或摘录',true);
+        if(preferences&&!readOnly) {
+            const on=prefs().remind?.includes(e.id);
+            button(box,'remind',on?'停止正文提醒':'启用正文提醒',async()=>{
+                if(!on&&!await ask('正文提供公开资料',describeEntry(value,e),'启用',false,'本聊天各候选共用偏好。只提供已保存的公开资料，另需正文授权。')) return;
+                await writePrefs(d=>{d.remind=(d.remind??[]).filter(id=>id!==e.id);if(!on)d.remind.push(e.id);});
+            });
+        }
+        connections(e); metrics(e); ranking(); evaluation(e); assistance(e);
+        button(page,'delete','删除当前对象',async()=>{
+            const keys=['name','source','date','situation',...e.metrics.map(m=>'metric:'+m.id)];
+            if(keys.some(key=>locked(e,key)))throw Error('请先解除本条的所有锁定。');
+            if(await ask('删除对象及其关联',describeEntry(value,e),'删除',true,'将解除上级、联盟、控制和经营关联，保留其他对象。')) {
+                if(keys.some(key=>locked(e,key)))throw Error('锁定已改变，请重新核对。');
+                value.entries=remove(value,e.id).entries;
+                select(value.entries[0]?.id);changed();
+            }
+        });
+    }
+    draw();
+    return stop;
+}

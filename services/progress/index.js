@@ -1,0 +1,402 @@
+import { checkLive, connect, ensure, uniqueId } from '../../core/guard.js';
+import { selection, identify, hydrate } from '../../host/selection.js';
+import { mountWorkspace, mountUnavailable } from '../../ui/progress.js';
+import { apply, applyBatch, comparison, content, decode, destination, encode, erase, findPin, locate, parts, receipts } from './model.js';
+import * as history from './history.js';
+
+const verbs = { undo: '撤销上次修改', recover: '恢复历史版本', load: '读取存档' };
+const actionLabels = { ...verbs, edit: '保存', erased: '已清除', restoreFile: '恢复文件中的进度' };
+const conflict = '其他操作已更新这份资料，请重新打开并核对。';
+
+// This service can see all retained participants for verification and atomic
+// restores. Each editor is given only its own copied fragment and host methods.
+export function createProgress({ scope, directory, storage, signal, confirm, drafts, current, commit,
+    checkpoints = () => ({}), setCheckpoints }) {
+    const models = new Map();
+    const name = id => directory.get(id).manifest.name;
+    const guard = () => { checkLive(signal); scope.assertActive(); };
+    const assertMeta = meta => {
+        guard();
+        ensure(current()?.digest === meta?.digest, 'CONFLICT', conflict);
+    };
+    async function loadModels(ids, active) {
+        for (const id of ids) {
+            if (models.has(id)) continue;
+            const item = directory.get(id);
+            ensure(item.manifest.stores.includes('progress') && item.loadModel, 'PROGRESS_SCHEMA',
+                '有进度资料缺少校验器。原内容已保留，请先导出。');
+            const module = await item.loadModel();
+            active();
+            models.set(id, { ...module, schema: item.manifest.dataVersion });
+        }
+    }
+    async function read(owner, active) {
+        active();
+        const meta = current();
+        await loadModels(new Set([...Object.keys(meta?.owners ?? {}), owner]), active);
+        active();
+        const raw = await storage.rawProgress(scope.key, signal);
+        active();
+        assertMeta(meta);
+        return { graph: decode(scope.key, meta, raw, models), raw, meta };
+    }
+
+    async function write(snapshot, graph, guard, dropPreferences) {
+        guard();
+        const { raw, meta } = graph === null ? {} : encode(graph, scope.key, models);
+        const expected = snapshot.meta;
+        const verify = () => { guard(); assertMeta(expected); };
+        verify();
+        await commit({ previous: snapshot.raw, raw, meta, uncertain: snapshot.uncertain, dropPreferences }, verify, () => {
+            Object.assign(snapshot, { raw, graph, meta });
+        });
+    }
+
+    async function clear(owner, active) {
+        const snapshot = await read(owner, active);
+        await write(snapshot, erase(snapshot.graph, owner), active, owner);
+    }
+
+    // Internal read frame. Callers receive scoped projections, never these
+    // codecs, the graph, the contents of disabled apps or raw chat records.
+    async function inspect(ids, active, { floor, ticket = selection(scope, floor), matches = () => true } = {}) {
+        const live = () => { guard(); active(); ticket.assertActive(); };
+        live();
+        ensure(ids?.length, 'UNAVAILABLE', '请先启用至少一个进度应用。');
+        await loadModels(ids, live);
+        const snapshot = await read(ids[0], live);
+        const { graph, meta } = snapshot;
+        const check = () => { live(); assertMeta(meta); };
+        const { head } = locate(graph, ticket.tokens);
+        const entries = new Map(ids.map(id => {
+            const model = models.get(id);
+            return [id, { model, value: content(graph, head, id, model) }];
+        }));
+        async function verify() {
+            check();
+            const stored = await storage.load(scope.key, signal);
+            check();
+            ensure(stored.progress?.digest === meta?.digest && matches(stored), 'CONFLICT',
+                '其他窗口更新了进度、偏好或授权，请重新载入。');
+        }
+        async function submit({ values, claims, label, auto = false, caller, confirmText, evidence, verifySources }) {
+            const ready = () => {
+                check();
+                checkLive(caller);
+                ensure(!ticket.readOnly, 'READ_ONLY', '只可在当前候选提交联合操作。');
+                for (const id of Object.keys(values)) {
+                    ensure(entries.has(id), 'DENIED', '本次操作包含未获授权的应用。');
+                    ensure(!drafts.get(id)?.memory.draft?.entries?.[ticket.key], 'DIRTY',
+                        '请先保存或放弃“' + name(id) + '”的未保存编辑。');
+                }
+            };
+            ready();
+            const updated = applyBatch(graph, ticket.tokens, models, { head, values, label, claims, evidence });
+            const destination = updated.changes.length - 1;
+            if (!auto) {
+                const changes = comparison(graph, head, { ...updated, owners: Object.fromEntries(
+                    Object.keys(values).map(id => [id, updated.owners[id]])) }, destination, models, name);
+                const ok = await confirm({ title: '确认' + label + '？',
+                    description: scope.label + ' · ' + ticket.label + '。这些变化将一起保存，之后可一并撤销。' +
+                        (confirmText ? '\n' + confirmText : ''),
+                    ...changes, detail: changes.detail.replaceAll('\n恢复后\n', '\n提交后\n'),
+                    accept: '一起保存', signal: caller ?? signal });
+                if (ok !== true) return false;
+            }
+            ready();
+            // Host originals can change while the user is reading the diff.
+            if (verifySources) {
+                await verifySources();
+                ready();
+            }
+            await verify();
+            await write(snapshot, updated, ready);
+            return true;
+        }
+        function cite(at, quote) {
+            check();
+            const row = scope.context().chat[ticket.end];
+            ensure(row && !row.is_user && !row.is_system && Number.isSafeInteger(at) && at >= 0 &&
+                typeof quote === 'string' && quote.trim() && quote.length <= 1600 &&
+                row.mes.slice(at, at + quote.length) === quote, 'EXPIRED', '本楼原文已经变化，请重新分析。');
+        }
+        return { entries, check, verify, submit, cite, key: ticket.key, head, label: ticket.label,
+            receipts: receipts(graph, head), readOnly: ticket.readOnly };
+    }
+
+    async function material({ owners, active, prefs, matches, excludeLast, preparing, clock }) {
+        const ticket = selection(scope, undefined, { preparing, excludeLast });
+        const frame = await inspect([...new Set([...owners, ...(clock ? [clock] : [])])], active, { ticket, matches });
+        const time = frame.entries.get(clock);
+        const now = time && time.model.minutes(time.value);
+        const reminders = [], replacements = [];
+        for (const owner of owners) {
+            const { model, value } = frame.entries.get(owner);
+            const add = (rows, output) => {
+                for (const row of rows ?? []) {
+                    if (!row || !row.text?.trim()) continue;
+                    output.push({ ...row, id: JSON.stringify([owner, row.id]) });
+                }
+            };
+            add(model.reminders?.(value, prefs(owner), now, ticket.end + 1), reminders);
+            add(model.replacements?.(value, prefs(owner)), replacements);
+        }
+        await frame.verify();
+        return { reminders, replacements, assertActive: frame.verify };
+    }
+
+    // No data (including the list of field names) reaches the requesting app
+    // until the user has picked exact rows in a system-owned dialog.
+    async function pick({ owners, receiver, floor, caller, check, matches, includeRef = false }) {
+        check();
+        const ticket = selection(scope, floor);
+        const active = () => { check(); ticket.assertActive(); };
+        const { graph, meta } = await read(owners[0], active);
+        const checkSelection = () => {
+            active();
+            ensure(meta && current()?.digest === meta.digest, 'EXPIRED', '参考资料已变化，请重新选择。');
+        };
+        const verify = async () => {
+            checkSelection();
+            const stored = await storage.load(scope.key, caller);
+            checkSelection();
+            ensure(stored.progress?.digest === meta.digest && matches(stored), 'EXPIRED',
+                '其他窗口已修改应用或参考资料，请重新载入本聊天。');
+        };
+        const { head } = locate(graph, ticket.tokens);
+        const choices = owners.flatMap(id => {
+            const codec = models.get(id);
+            if (!codec.references) return [];
+            return codec.references(content(graph, head, id, codec)).map(row => ({
+                owner: id, title: name(id) + ' · ' + row.title, text: row.text, ...(includeRef ? { ref: row.id } : {}),
+            }));
+        });
+        ensure(choices.length, 'EMPTY', '这条候选在该楼层还没有保存过可用的参考内容。');
+        await verify();
+        const selected = await confirm({
+            title: '本次' + receiver + '参考什么？',
+            description: scope.label + ' · ' + ticket.label + ' · 已保存的版本 ' + (head + 1) +
+                '。只分享勾选的内容。生成前仍需确认，下一次要重新选择。',
+            choices, accept: '加入本次' + receiver, signal: caller,
+        });
+        if (selected === false) return null;
+        ensure(Array.isArray(selected) && selected.length && new Set(selected).size === selected.length &&
+            selected.every(i => Number.isSafeInteger(i) && i >= 0 && i < choices.length),
+            'DECLINED', '未选择参考内容。');
+        await verify();
+        return { items: selected.map(i => ({ ...choices[i] })), assertActive: checkSelection, verify };
+    }
+
+    async function open(owner, ctx, { floor, viewSignal } = {}) {
+        const ticket = selection(scope, floor);
+        const active = () => {
+            guard();
+            checkLive(viewSignal);
+            ctx.assertActive();
+            ticket.assertActive();
+        };
+        const snapshot = await read(owner, active), model = models.get(owner);
+        const check = () => { active(); assertMeta(snapshot.meta); };
+        const positions = () => locate(snapshot.graph, ticket.tokens);
+        const stash = () => ctx.scratch.draft?.entries?.[ticket.key];
+        const owners = () => Object.keys(snapshot.graph.owners);
+        const names = () => owners().map(name);
+        const known = entry => entry === undefined ? null : entry;
+        function keep(entry) {
+            if (ticket.readOnly || viewSignal?.aborted || ctx.signal.aborted) return;
+            if (entry) {
+                const bucket = ctx.scratch.draft ??= { entries: {} };
+                bucket.entries[ticket.key] = entry;
+            } else if (ctx.scratch.draft) {
+                const entries = ctx.scratch.draft.entries;
+                delete entries[ticket.key];
+                if (!Object.keys(entries).length) delete ctx.scratch.draft;
+            }
+        }
+        function readView() {
+            check();
+            const graph = snapshot.graph, position = positions(), revision = position.head;
+            const ref = known(parts(graph, revision)[owner]);
+            const saved = content(graph, revision, owner, model);
+            const local = ticket.readOnly ? null : stash();
+            const changed = !!local && JSON.stringify(local.value) !== JSON.stringify(saved);
+            if (local && !changed) keep(null);
+            return {
+                ...position, saved, ref, originalRef: local?.ref, draft: changed ? structuredClone(local.value) : null,
+                changedElsewhere: changed && local.ref !== ref, readOnly: ticket.readOnly, label: ticket.label,
+                canUndo: position.own && graph.changes[revision]?.action !== 'erased',
+                names: names(), bytes: snapshot.meta?.bytes || 0,
+                history: history.historyDetails(graph, name, snapshot.meta, ticket.tokens, scope.context().chat),
+                pins: graph.pins.slice().reverse().map(p => ({ id: p.id, title: p.title, when: p.when, note: p.note ?? '',
+                    version: p.version, summary: model.summary(content(graph, p.version, owner, model)) })),
+                versions: graph.changes.map((entry, version) => ({
+                    version, when: entry.when, title: entry.action === 'edit' ?
+                        name(entry.owner) + ' · 保存' : entry.action === 'batch' ? entry.label : actionLabels[entry.action],
+                    here: position.exact && entry.node === position.node,
+                    erased: entry.action === 'erased',
+                })).reverse().filter(entry => !entry.erased),
+            };
+        }
+        let busy = false;
+        async function run(command) {
+            check();
+            ensure(!ticket.readOnly, 'READ_ONLY', '历史楼层只供查看，请返回当前进度操作。');
+            ensure(!busy, 'BUSY', '请等待上一次保存完成。');
+            ensure(command.head === positions().head, 'CONFLICT', conflict);
+            busy = true;
+            try {
+                const { graph } = snapshot;
+                const job = structuredClone(command);
+                let request;
+                if (job.type === 'unpin') {
+                    const pin = findPin(graph, job.pin);
+                    request = { title: '删除存档“' + pin.title + '”？',
+                        description: '只删除这份命名存档的入口，当前进度和历史版本仍会保留。',
+                        accept: '删除存档', dangerous: true };
+                } else if (job.type === 'edit') {
+                    const local = stash();
+                    if (local && local.ref !== known(parts(graph, job.head)[owner])) {
+                        request = { title: '覆盖已更新的' + name(owner) + '？',
+                            description: '其他窗口或操作修改过保存版本，请核对后再决定。',
+                            preview: '当前保存\n' + model.describe(content(graph, job.head, owner, model)) +
+                                '\n\n你的编辑\n' + model.describe(job.value), accept: '保存我的编辑' };
+                    }
+                } else {
+                    const dirty = [...drafts].find(([, app]) => app.memory.draft?.entries?.[ticket.key]);
+                    ensure(!dirty, 'DIRTY', '请先保存或放弃“' + (dirty ? name(dirty[0]) : '') + '”的未保存编辑。');
+                    if (!['pin', 'annotate'].includes(job.type)) {
+                        const to = destination(graph, positions(), job);
+                        const label = job.type === 'load' ? '“' + findPin(graph, job.pin).title + '”' :
+                            job.type === 'recover' ? ' · 版本 ' + (to + 1) : '';
+                        request = {
+                            title: verbs[job.type] + label + '？',
+                            description: ticket.label + ' 的进度将一起恢复。保留修改前版本、聊天原文、原卡、原世界书、应用设置和授权。' +
+                                '不会运行模型或联动。',
+                            ...comparison(graph, job.head, graph, to, models, name),
+                            accept: verbs[job.type],
+                        };
+                    }
+                }
+                if (request) {
+                    const allowed = await confirm({ ...request, signal: viewSignal ?? ctx.signal });
+                    check();
+                    if (allowed !== true) return false;
+                }
+                const ready = () => {
+                    active();
+                    if (!['edit', 'unpin'].includes(job.type)) {
+                        const dirty = [...drafts].find(([, app]) => app.memory.draft?.entries?.[ticket.key]);
+                        ensure(!dirty, 'DIRTY', '“' + (dirty ? name(dirty[0]) : '') + '”出现了新的未保存编辑，请先处理。');
+                    }
+                };
+                ready();
+                const updated = apply(graph, ticket.tokens, owner, models, job);
+                await write(snapshot, updated, ready);
+                check();
+                if (job.type === 'edit') keep(null);
+                return true;
+            } finally { busy = false; }
+        }
+        return { read: readView, keep, run, check, verifySelection: ticket.assertActive,
+            checkpoints() { check(); return checkpoints(); },
+            setCheckpoints(config) { check(); return setCheckpoints(config, check); },
+            async restoreFile(file) {
+                check();
+                ensure(!ticket.readOnly, 'READ_ONLY', '请回到当前进度找回存档。');
+                const message = await restore(file, active, viewSignal);
+                if (message) Object.assign(snapshot, await read(owner, active));
+                check();
+                return message;
+            },
+            exportVersion(version) { check(); return history.exportVersion(snapshot.graph, version, scope.key, models); },
+            exportPoint(pin) { check(); return history.exportPoint(snapshot.graph, pin, scope.key, models); },
+            exportAll() {
+                check();
+                ensure(snapshot.meta, 'EMPTY', '本聊天尚无已保存的进度。');
+                return { format: 'amin-app-content/1', progress: { index: structuredClone(snapshot.meta),
+                    raw: snapshot.raw, uncertain: [...(scope.uncertain ?? [])] } };
+            },
+        };
+    }
+
+    function activate(owner, module, ctx) {
+        ensure(typeof module.mountEditor === 'function', 'BAD_ENTRY', '应用缺少编辑器。');
+        return { mount: async (root, options = {}) => {
+            const controller = new AbortController();
+            const detach = [connect(ctx.signal, controller), connect(options.viewSignal, controller)];
+            const life = controller.signal;
+            let release, unwatch, timer, retries = 0;
+            const stop = () => {
+                unwatch?.();
+                clearTimeout(timer);
+                release?.();
+                release = null;
+                for (const remove of detach) remove();
+            };
+            life.addEventListener('abort', stop, { once: true });
+            const ask = settings => confirm({ ...settings, signal: life });
+            async function show() {
+                checkLive(life);
+                clearTimeout(timer);
+                unwatch?.();
+                release?.();
+                release = null;
+                root.replaceChildren();
+                try {
+                    const view = await open(owner, ctx, { ...options, viewSignal: life });
+                    checkLive(life);
+                    const batch = ctx.batch && {
+                        open: request => ctx.batch.open({ ...request, floor: options.floor,
+                            assertActive: view.check, refresh: show }),
+                    };
+                    const host = ctx.host && Object.freeze(Object.fromEntries(Object.entries(ctx.host).map(([key, fn]) =>
+                        [key, typeof fn !== 'function' ? fn : (...args) => {
+                            view.check();
+                            if (key === 'generate') {
+                                const opts = args[1] ?? {}, extra = opts.assertActive;
+                                args[1] = { ...opts, assertActive() { view.check(); extra?.(); } };
+                            }
+                            if (key === 'recent' && options.floor) args[1] = Math.min(options.floor.index, args[1] ?? Infinity);
+                            if (key === 'timeline' && options.floor) return fn(...args).filter(row => row.floor <= options.floor.index + 1);
+                            return fn(...args);
+                        }])));
+                    const refs = ctx.references && { ...ctx.references,
+                        ...(ctx.references.resolve ? { resolve: (items, opts) => {
+                            view.check(); return ctx.references.resolve(items, { ...opts, floor: options.floor });
+                        } } : {}),
+                        pick: opts => { view.check(); return ctx.references.pick({ ...opts, floor: options.floor }); } };
+                    release = mountWorkspace(root, { view, mountEditor: module.mountEditor,
+                        signal: life, confirm: ask, host, newId: uniqueId, name: name(owner),
+                        preferences: ctx.preferences, references: refs, batch, floor: options.floor,
+                        prompt: models.get(owner)?.reminders || models.get(owner)?.replacements ? ctx.prompt : null });
+                    unwatch = scope.observeSelection?.(view.verifySelection);
+                } catch (error) {
+                    checkLive(life);
+                    const remedy = error.code === 'AMBIGUOUS'
+                        ? () => identify(scope, error.index, { signal: life, confirm: ask })
+                        : error.code === 'COLD' ? async () => {
+                            await hydrate(scope, options.floor?.index ?? Infinity, life);
+                            return true;
+                        } : null;
+                    release = mountUnavailable(root, { error, remedy, retry: show, signal: life });
+                    // A stopped swipe can announce its end before restoring the
+                    // original message, with no following swipe event.
+                    if (error.code === 'UNSETTLED' && retries++ < 8) {
+                        timer = setTimeout(() => { if (!life.aborted) void show().catch(() => {}); }, 350);
+                    }
+                }
+            }
+            try { await show(); }
+            catch (error) { controller.abort(); throw error; }
+            return () => controller.abort();
+        } };
+    }
+    async function restore(file, active = guard, caller = signal) {
+        active();
+        const ticket = selection(scope);
+        const { restoreProgress } = await import('./restore.js');
+        return restoreProgress({ file, ticket, scope, models, storage, current, name, guard: active, drafts,
+            loadModels, write, confirm, signal: caller });
+    }
+    return { open, activate, clear, pick, inspect, material, restore };
+}

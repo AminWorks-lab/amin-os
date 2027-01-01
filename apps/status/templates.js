@@ -1,63 +1,99 @@
-import { uuid } from '../../uuid.js';
-import { cloneState, validateTemplate, applyTemplate } from './state-tools.js';
+import { validate } from './model.js';
 
-export function createTemplatesPage({ context, settingsKey, read, write, isRunning, node }) {
-  const page = node('section', undefined, 'wsh-generation-page');
-  page.append(node('h3', '状态栏模板'), node('p', '把已保存的项目、类型和当前值存成模板，可在其他角色聊天中使用。'));
-  const name = node('input', undefined, 'text_pole'); name.placeholder = '模板名称'; name.maxLength = 60; name.setAttribute('aria-label', '模板名称');
-  const list = node('select', undefined, 'text_pole'); list.setAttribute('aria-label', '已保存模板');
-  const preview = node('pre', undefined, 'wsh-template-preview');
-  const status = node('p'); status.setAttribute('role', 'status');
-  const actions = node('div', undefined, 'wsh-actions');
-  const get = () => context().extensionSettings[settingsKey]?.templates || [];
-  const persist = templates => {
-    const c = context(); c.extensionSettings[settingsKey] = { ...c.extensionSettings[settingsKey], templates }; c.saveSettingsDebounced();
-  };
-  function selected() { const item = get().find(t => t.id === list.value); if (!item) throw Error('请先选择模板。'); return item; }
-  function showPreview() { const t = get().find(t => t.id === list.value); preview.textContent = t ? JSON.stringify(t.state, null, 2) : '还没有模板。'; }
-  function render(id = list.value) {
-    list.replaceChildren();
-    get().forEach(t => { const o = node('option', t.name); o.value = t.id; list.append(o); });
-    if (get().some(t => t.id === id)) list.value = id;
-    showPreview();
-  }
-  function button(label, fn) {
-    const b = node('button', label, 'menu_button'); b.type = 'button';
-    b.onclick = async () => { try { await fn(); } catch (e) { status.textContent = e.message; } }; actions.append(b);
-  }
-  button('当前状态存为模板', () => {
-    const label = name.value.trim(); if (!label) throw Error('请输入模板名称。');
-    const state = read(); if (!state) throw Error('当前聊天还没有状态栏。'); validateTemplate(state);
-    if (get().some(t => t.name === label)) throw Error('同名模板已存在，请使用其他名称。');
-    const item = { id: uuid(), name: label, state: cloneState(state) };
-    persist([...get(), item]); render(item.id); status.textContent = '模板已保存，可跨角色使用。';
-  });
-  async function apply(replace) {
-    if (isRunning()) throw Error('请等待模型任务结束后再应用模板。');
-    const item = selected();
-    if (replace && !confirm('用模板“' + item.name + '”替换当前全部条目和值？当前状态会先备份。')) return;
-    const current = read(); await write(applyTemplate(item.state, current, replace));
-    status.textContent = replace ? '已替换为模板状态，可返回状态栏查看。' : '已添加模板中缺少的条目，原值保留。';
-  }
-  button('应用：只补充缺失项', () => apply(false));
-  button('应用：替换全部', () => apply(true));
-  button('删除模板', () => {
-    const item = selected(); if (!confirm('删除模板“' + item.name + '”？已应用到聊天的状态不受影响。')) return;
-    persist(get().filter(t => t.id !== item.id)); render(); status.textContent = '模板已删除。';
-  });
-  list.onchange = showPreview;
-  page.append(name, actions, list, preview, status); render(); return page;
+export function namedTemplate(name, value) {
+    name = typeof name === 'string' ? name.trim() : '';
+    if (!name || name.length > 60 || /[\n\r\0]/u.test(name)) throw Error('请填写 1 至 60 个字的模板名。');
+    validate(value);
+    if (!value.groups.length) throw Error('还没有已保存的分组。请先保存进度。');
+    return { name, data: structuredClone(value) };
 }
 
-export async function copyPrompt(text, {mount} = {}) {
-  try { await navigator.clipboard.writeText(text); return true; } catch { /* WebView fallback. */ }
-  mount?.querySelector('.wsh-copy-panel')?.remove();
-  const d = document.createElement(mount ? 'section' : 'dialog'), area = document.createElement('textarea'), close = document.createElement('button');
-  d.className = 'wsh-restore'; area.className = 'text_pole'; area.value = text; area.readOnly = true; area.style.height = '55vh'; area.style.width = '100%';
-  area.setAttribute('aria-label','模型更新提示词');close.type='button';
-  close.textContent = '关闭'; close.className = 'menu_button'; close.onclick = () => d.close(); d.onclose = () => d.remove();
-  d.append(document.createTextNode('自动复制不可用，请复制下方已选中的内容。'), area, close);
-  if(mount){d.classList.add('wsh-copy-panel');area.style.height='180px';d.close=()=>d.remove();mount.append(d);d.scrollIntoView({block:'nearest'});}
-  else{document.body.append(d);d.showModal();}
-  area.focus(); area.select(); return false;
+export function exportTemplate(template) {
+    return JSON.stringify({ format: 'amin.status.template/1', ...namedTemplate(template.name, template.data) }, null, 2);
+}
+
+export function importTemplate(text) {
+    let item;
+    try { item = JSON.parse(text); } catch { throw Error('请粘贴完整的模板 JSON。'); }
+    if (item?.format !== 'amin.status.template/1') throw Error('请选择二代状态模板。');
+    return namedTemplate(item.name, item.data);
+}
+
+function single(items, label, key) {
+    const matches = items.filter(item => item[key].trim() === label.trim());
+    if (matches.length > 1) throw Error('“' + label + '”存在重名，补缺前请先区分名称。');
+    return matches[0];
+}
+
+// A template can come from a different chat. Its identifiers must never acquire
+// references or permissions belonging to the destination.
+export function applyTemplate(current, source, mode, newId) {
+    validate(current);
+    validate(source);
+    if (!source.groups.length || !['fill', 'replace'].includes(mode)) throw Error('请先选择有效模板和应用方式。');
+    const result = mode === 'fill' ? structuredClone(current) : { groups: [] };
+    for (const group of source.groups) {
+        let target;
+        if (mode === 'fill') {
+            single(source.groups, group.title, 'title');
+            target = single(result.groups, group.title, 'title');
+        }
+        if (!target) {
+            target = { id: newId(), title: group.title, fields: [] };
+            result.groups.push(target);
+        }
+        for (const field of group.fields) {
+            if (mode === 'fill') {
+                single(group.fields, field.name, 'name');
+                if (single(target.fields, field.name, 'name')) continue;
+            }
+            target.fields.push({ ...structuredClone(field), id: newId() });
+        }
+    }
+    validate(result);
+    return result;
+}
+
+export function preferencesOf(api, notice, active = () => true) {
+    let version, settings = {}, failed = false;
+    if (api) {
+        try {
+            const result = api.read();
+            version = result.version;
+            settings = structuredClone(result.value ?? {});
+            if (!settings || typeof settings !== 'object' || Array.isArray(settings)) throw Error();
+            for (const key of ['folded', 'locked', 'remind']) {
+                if (key in settings && (!Array.isArray(settings[key]) || !settings[key].every(id => typeof id === 'string'))) throw Error();
+            }
+            if ('rules' in settings && (!Array.isArray(settings.rules) || !settings.rules.every(row =>
+                row && ['title', 'body', 'role', 'mode'].every(key => typeof row[key] === 'string') &&
+                typeof row.enabled === 'boolean'))) throw Error();
+            if ('templates' in settings) settings.templates = settings.templates.map(item => namedTemplate(item.name, item.data));
+        } catch {
+            settings = {};
+            failed = true;
+            notice('状态偏好无法读取，已停止写入偏好。请重新打开核对。', true);
+        }
+    }
+    let tail = Promise.resolve();
+    const data = { layout: 'cards', folded: [], locked: [], remind: [], templates: [], rules: [], ...settings };
+    let confirmed = structuredClone(data);
+    function save(patch) {
+        if (failed) return Promise.reject(Error('偏好保存失败，请重新打开后再修改。'));
+        Object.assign(data, patch);
+        const snapshot = structuredClone(data);
+        // Serialize rapid fold/layout changes against the last acknowledged revision.
+        const task = tail.then(async () => {
+            if (failed) throw Error('前一次偏好未保存，请重新打开。');
+            if (!active()) throw Error('已离开状态面板。');
+            if (api) version = (await api.write(snapshot, version)).version;
+            confirmed = snapshot;
+        });
+        tail = task.catch(() => {
+            failed = true;
+            Object.assign(data, confirmed);
+        });
+        return task;
+    }
+    return { data, save };
 }

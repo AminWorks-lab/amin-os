@@ -1,0 +1,17 @@
+{
+  "format": "amin.form/1",
+  "id": "demo.scene-notes",
+  "version": "1.1.0",
+  "dataVersion": 1,
+  "name": "场景接续卡",
+  "description": "暂停对话前记下现场和未解决的问题，回来时从下一步继续。",
+  "fields": [
+    { "id": "title", "type": "text", "label": "地点与时间" },
+    { "id": "day", "type": "integer", "label": "故事第几天" },
+    { "id": "phase", "type": "select", "label": "当前阶段", "options": ["探索", "交涉", "冲突", "休整", "转场"] },
+    { "id": "next", "type": "textarea", "label": "谁知道什么？下一步要做什么？" },
+    { "id": "ended", "type": "check", "label": "本场已收尾" },
+    { "id": "clue", "type": "text", "label": "留给下一场的线索" }
+  ]
+}
+

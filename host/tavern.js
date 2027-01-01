@@ -1,0 +1,281 @@
+import { ensure, uniqueId, failure } from '../core/guard.js';
+import { bindCompletion } from './completion.js';
+
+const pendingProfiles = new WeakMap();
+const profileKey = 'aminPlatformProfileV1';
+const nonempty = value => typeof value === 'string' && value.trim().length > 0;
+const identifier = value => nonempty(value) || (Number.isSafeInteger(value) && value >= 0);
+
+function userScope(ctx) {
+    const handle = ctx.user?.handle ?? ctx.userAccount?.handle;
+    if (nonempty(handle)) return ['user', handle];
+    const settings = ctx.extensionSettings;
+    if (!settings || typeof settings !== 'object') return null;
+    if (nonempty(settings[profileKey])) return ['profile', settings[profileKey]];
+    // Until first installation this id stays in memory. Opening an empty system
+    // never creates a character, chat entry, message id, setting or prompt.
+    if (!pendingProfiles.has(settings)) pendingProfiles.set(settings, uniqueId());
+    return ['profile', pendingProfiles.get(settings)];
+}
+
+export function describeChat(ctx, expected) {
+    if (!ctx || !Array.isArray(ctx.chat) || !nonempty(ctx.chatMetadata?.integrity)) return null;
+    const chat = typeof ctx.getCurrentChatId === 'function' ? ctx.getCurrentChatId() : ctx.chatId;
+    if (!identifier(chat) || (expected != null && String(expected) !== String(chat))) return null;
+    const user = userScope(ctx);
+    if (!user) return null;
+    const group = identifier(ctx.groupId);
+    const owner = group ? ctx.groupId : ctx.characters?.[ctx.characterId]?.avatar;
+    if (!identifier(owner)) return null;
+    const who = group ? ctx.groups?.find?.(g => String(g.id) === String(ctx.groupId))?.name || '群聊'
+        : ctx.characters?.[ctx.characterId]?.name || '角色';
+    const key = JSON.stringify([user, group ? 'group' : 'character', String(owner), String(chat), ctx.chatMetadata.integrity]);
+    return { key, chat: String(chat), label: who + ' · ' + String(chat), user, messages: ctx.chat };
+}
+
+export function watchTavern(getContext, onScope, { interval = 350 } = {}) {
+    let current, disposed = false, generating = false, attempt;
+    const ctx = getContext();
+    const events = ctx?.eventTypes ?? ctx?.event_types ?? {}, bus = ctx?.eventSource;
+    const subscriptions = [];
+    function on(name, fn) {
+        if (!events[name] || !bus?.on) return;
+        bus.on(events[name], fn);
+        subscriptions.push(() => (bus.removeListener ?? bus.off)?.call(bus, events[name], fn));
+    }
+    function clear() {
+        current = null;
+        generating = false;
+        attempt = null;
+        onScope(null);
+    }
+    function matches(ticket) {
+        if (!ticket || current !== ticket || disposed) return false;
+        const live = describeChat(getContext());
+        // SillyTavern's updateChatMetadata replaces the entire object even
+        // for an unrelated setting. Compare the durable key and live chat.
+        return live?.key === ticket.key && live.messages === ticket.messages;
+    }
+    function accept(expected, reason, completed = false) {
+        if (disposed) return;
+        const selected = describeChat(getContext(), expected);
+        if (!selected) {
+            // An old CHAT_CHANGED callback can arrive after the newer payload.
+            if (!matches(current)) clear();
+            return;
+        }
+        if (current?.key !== selected.key || reason === 'chat') { generating = false; attempt = null; }
+        const ticket = current = selected;
+        ticket.probes = new Set();
+        const assertActive = () => {
+            if (matches(ticket)) return;
+            if (!disposed && current === ticket) clear();
+            throw failure('EXPIRED', '聊天正在切换，本次操作已作废。');
+        };
+        const ensureProfile = async () => {
+            assertActive();
+            const live = getContext();
+            if (ticket.user[0] !== 'profile' || live.extensionSettings[profileKey]) return;
+            ensure(typeof live.saveSettingsDebounced === 'function', 'PROFILE', '当前酒馆无法保存用户标识。');
+            live.extensionSettings[profileKey] = ticket.user[1];
+            try { await live.saveSettingsDebounced(); }
+            catch {
+                if (live.extensionSettings[profileKey] === ticket.user[1]) delete live.extensionSettings[profileKey];
+                throw failure('PROFILE', '本机用户标识尚未保存，请稍后重试。');
+            }
+            assertActive();
+        };
+        onScope({ key: ticket.key, label: ticket.label, assertActive, ensureProfile, reason, generating, completed,
+            ...(completed ? { assertCompleted: bindCompletion(() => { assertActive(); return ticket.messages; }) } : {}),
+            observeSelection(verify) {
+                assertActive();
+                ticket.probes.add(verify);
+                return () => ticket.probes.delete(verify);
+            },
+            context: () => { assertActive(); return getContext(); } });
+    }
+    function check() {
+        const ticket = current;
+        if (!ticket) return;
+        if (!matches(ticket)) { clear(); return; }
+        // Some host versions reorder rows in place without publishing any
+        // move event. Only an open, selection-bound view subscribes here.
+        for (const verify of ticket.probes) {
+            try { verify(); }
+            catch {
+                if (matches(ticket)) accept(ticket.chat, 'message');
+                return;
+            }
+        }
+    }
+    on('CHAT_CHANGED', id => accept(id, 'chat'));
+    on('APP_READY', () => { if (!current) accept(undefined, 'startup'); });
+    const renew = (reason, completed = false) => {
+        if (current && !matches(current)) clear();
+        if (current) accept(current.chat, reason, completed);
+    };
+    const streamFinished = processor => processor?.isFinished === true &&
+        processor.isStopped === false && processor.abortController?.signal?.aborted === false;
+    function complete(stopped) {
+        const last = current?.messages.at(-1), stream = attempt?.stream;
+        const confirmed = !!(attempt && !stopped && !attempt.options?.signal?.aborted &&
+            current?.key === attempt.key && current.messages === attempt.chat && last && attempt.received === last &&
+            nonempty(last.mes) && last.mes === attempt.text && (last.swipe_id ?? 0) === attempt.candidate && (last !== attempt.last ||
+            last.mes !== attempt.previous && !attempt.known.includes(last.mes)) &&
+            (!stream || stream === getContext()?.streamingProcessor && streamFinished(stream) &&
+                last === attempt.tail && Date.now() - attempt.ended <= 5000));
+        attempt = null;
+        generating = false;
+        renew('message', confirmed);
+    }
+    for (const name of ['MESSAGE_SWIPED', 'MESSAGE_SWIPE_DELETED', 'MESSAGE_DELETED', 'MESSAGE_EDITED',
+        'MESSAGE_UPDATED', 'MESSAGE_SENT', 'MESSAGE_RECEIVED']) on(name, index => {
+        if (attempt?.stream && name !== 'MESSAGE_RECEIVED') attempt = null;
+        if (attempt && name === 'MESSAGE_RECEIVED') {
+            const chat = current?.messages;
+            const row = chat?.[index];
+            if (row && Number(index) === chat.length - 1 && !row.is_user && !row.is_system) {
+                attempt.received = row;
+                attempt.text = row.mes;
+                attempt.candidate = row.swipe_id ?? 0;
+            }
+            if (attempt.stream) return complete(false);
+        }
+        if (attempt && ['MESSAGE_EDITED', 'MESSAGE_SWIPE_DELETED'].includes(name)) attempt = null;
+        renew('message');
+    });
+    on('GENERATION_STARTED', (type, options, dryRun) => {
+        if (!current || dryRun || type === 'quiet') return;
+        const last = current.messages.at(-1);
+        attempt = !generating && dryRun === false && ['normal', 'regenerate', 'swipe'].includes(type) &&
+            !options?.quiet_prompt && !options?.quietToLoud && !options?.quietImage
+            ? { chat: current.messages, key: current.key, last, previous: last?.mes, options,
+                known: [...(Array.isArray(last?.swipes) ? last.swipes : [])] } : null;
+        generating = true;
+        renew('message');
+    });
+    const finish = stopped => {
+        if (stopped && attempt?.stream) { attempt = null; return; }
+        if (!generating) return;
+        // ST stops its streaming UI before publishing MESSAGE_RECEIVED.
+        // Its error and manual-stop paths can also emit ENDED first. Require
+        // positive evidence of a completed stream and the same live row.
+        const stream = getContext()?.streamingProcessor;
+        if (!stopped && attempt && !attempt.received && streamFinished(stream)) {
+            Object.assign(attempt, { stream, tail: current?.messages.at(-1), ended: Date.now() });
+            generating = false;
+            renew('message');
+            return;
+        }
+        complete(stopped || stream?.isStopped || stream?.abortController?.signal?.aborted);
+    };
+    on('GENERATION_ENDED', () => finish(false));
+    on('GENERATION_STOPPED', () => finish(true));
+    // Changes to an unfinished selection can precede CHAT_CHANGED by a long time.
+    // Invalidate immediately, and don't attach to a new name until payload arrival.
+    const timer = interval ? setInterval(check, interval) : null;
+    return {
+        start() { if (!current) accept(undefined, 'startup'); },
+        reload() { if (current) renew('reload'); },
+        check,
+        dispose() {
+            disposed = true;
+            if (timer) clearInterval(timer);
+            for (const unsubscribe of subscriptions) unsubscribe();
+            clear();
+        },
+    };
+}
+
+export function createInputAccess({ getNode, assertActive }) {
+    const tokens = new WeakMap();
+    function input() {
+        assertActive();
+        const node = getNode();
+        ensure(node?.isConnected && typeof node.value === 'string', 'NO_INPUT', '未找到当前聊天输入框。');
+        const token = {};
+        tokens.set(token, { node, value: node.value });
+        return { value: node.value, token };
+    }
+    function setInput(text, token) {
+        assertActive();
+        const before = tokens.get(token), node = getNode();
+        ensure(before && node === before.node && node.isConnected && node.value === before.value,
+            'INPUT_CHANGED', '聊天输入框已经改动，已保留手动输入。');
+        ensure(typeof text === 'string' && !node.readOnly && !node.disabled, 'INPUT_DISABLED', '当前输入框暂不可用。');
+        tokens.delete(token);
+        node.value = text;
+        node.dispatchEvent(new node.ownerDocument.defaultView.Event('input', { bubbles: true }));
+        assertActive();
+        ensure(node === getNode() && node.value === text, 'INPUT_CHANGED', '输入框已被其他功能修改。');
+        return input();
+    }
+    return { input, setInput };
+}
+
+export function recentMessages(chat, limit, end = chat.length - 1) {
+    ensure(Number.isInteger(limit) && limit > 0 && limit <= 40 && Number.isInteger(end) && end < chat.length && end >= -1,
+        'RANGE', '聊天参考范围已经改变。');
+    const result = [];
+    for (let i = end; i >= 0 && result.length < limit; i--) {
+        const item = chat[i];
+        if (!item || item.is_system || !nonempty(item.mes)) continue;
+        result.push({ name: String(item.name ?? ''), isUser: !!item.is_user, text: item.mes });
+    }
+    return result.reverse();
+}
+
+// Host and legacy settings remain behind this boundary. Only the allowed methods
+// are exposed to an application. The caller never gets getContext or API keys.
+export async function bindServices(manifest, scope, { assertActive, signal, confirm, settings, apps, session, blocks,
+    voiceEpoch, verifyVoice, aiIdentity, verifyAI }) {
+    const host = {};
+    let background;
+    const context = () => { assertActive(); return scope.context(); };
+    const allows = name => manifest.permissions.includes(name);
+    if (allows('input')) {
+        let access = createInputAccess({ getNode: () => document.getElementById('send_textarea'), assertActive });
+        if (allows('protectInput') && blocks) {
+            const { protectInput } = await import('./protected-input.js');
+            const registered = await blocks().catch(error => () => { throw error; });
+            assertActive();
+            access = protectInput(access, registered);
+        }
+        Object.assign(host, access);
+    }
+    if (allows('timeline')) {
+        const { timeline } = await import('./selection.js');
+        assertActive();
+        host.timeline = () => { assertActive(); return timeline(scope); };
+    }
+    if (allows('worldbooks')) {
+        const { createWorldbooks } = await import('./worldbooks.js');
+        assertActive();
+        host.worldbooks = createWorldbooks({ scope, context, assertActive, signal, confirm });
+    }
+    if (allows('recent')) host.recent = (limit, end) => recentMessages(context().chat, limit, end);
+    if (allows('sources')) {
+        const { listSources } = await import('./sources.js');
+        assertActive();
+        host.listSources = (kind, ids) => listSources(kind, { context, assertActive, signal, ids });
+    }
+    if (allows('generate') || allows('modelSettings')) {
+        const { createAI } = await import('../services/ai/index.js');
+        assertActive();
+        const ai = createAI({ scope, manifest, assertActive, signal, confirm, settings, apps, aiIdentity, verifyAI });
+        if (allows('generate')) {
+            host.generate = ai.generate;
+            host.canGenerate = ai.canGenerate;
+        }
+        if (allows('modelSettings')) host.ai = ai.admin;
+        if (allows('analysis')) background = ai.background;
+    }
+    let voice;
+    if (allows('voice')) {
+        const { createVoiceService } = await import('../services/voice/index.js');
+        assertActive();
+        voice = createVoiceService({ assertActive, signal, confirm, scopeKey: scope.key, session, voiceEpoch, verifyVoice,
+            getSettings: () => structuredClone(context().extensionSettings?.aminTTS ?? null) });
+    }
+    return { host: Object.freeze(host), voice, background, dispose: () => voice?.dispose() };
+}

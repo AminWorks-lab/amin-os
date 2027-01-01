@@ -1,0 +1,277 @@
+import { describe, types, asText } from './model.js';
+import { applyTemplate } from './templates.js';
+import { applySuggestions, buildPrompt, explain, parseSuggestion, selectedFields } from './suggestions.js';
+
+export function mountAssistant({ section, add, button, control, check, bind, show, selectText,
+    host = {}, references, floor, data, value, saved, active, confirm, newId, apply, signal, notice }) {
+    let selected, recent, characters, task, round = 0;
+    const choices = new Map();
+    const context = section('场景、关系与其他资料', 'context');
+    add(context, 'p', 'muted', '', '按需查看位置、行政归属、时间、天气或关系。只显示本次选取的资料，不写入状态。');
+    const summary = add(context, 'div', 'stack');
+    if (references?.pick) {
+        button(context, '选取已存资料', 'pick', async () => {
+            invalidate();
+            const token = round;
+            const pick = await references.pick({ floor, signal });
+            if (!active() || token !== round || !pick) return;
+            pick.assertActive();
+            selected = pick;
+            summary.replaceChildren();
+            const opened = new Set();
+            for (const [i, item] of pick.items.entries()) {
+                show(summary, item.title + '\n' + item.text);
+                if (!pick.open || !item.owner || opened.has(item.owner)) continue;
+                opened.add(item.owner);
+                button(summary, '打开来源 · ' + item.title, 'open-' + i, async () => {
+                    await pick.verify();
+                    if (!active() || pick !== selected) return;
+                    pick.assertActive();
+                    await pick.open(item.owner);
+                }, 'quiet');
+            }
+            include.checked = false;
+        });
+        button(context, '清除参考', 'clear', clearReferences, 'quiet');
+    } else add(context, 'span', 'muted', '', '未启用资料选择。');
+
+    const root = section('手动生成与更新', 'assistant');
+    add(root, 'p', 'muted', '', '仅使用本次填写和勾选的内容，请先核对发送预览。结果进入草稿后仍需保存。');
+    const mode = control(root, '任务', 'mode', 'select', [
+        ['update', '按剧情更新已存字段'], ['fill', '补充缺少的分组和字段'], ['replace', '重新建档'],
+    ]);
+    if (!saved.groups.length) mode.value = 'fill';
+    const role = control(root, '角色名称 · 匹配专属规则', 'role');
+    const user = control(root, '用户称呼', 'user');
+    const persona = control(root, '本次人设（选填）', 'persona', 'textarea');
+    const instructions = control(root, '本次要求（选填）', 'instructions', 'textarea');
+    const include = check(root, '加入上方选取的资料', 'include');
+    include.disabled = !references?.pick;
+    const allow = check(root, '允许本次更新提出类型变更，应用前逐项核对', 'allow-type');
+    for (const node of [role, user, persona, instructions]) bind(node, 'oninput', invalidate);
+    for (const node of [include, allow, mode]) bind(node, 'onchange', invalidate);
+
+    function pickRows(kind, id, title, load, render) {
+        const area = section(title, id, root);
+        const rows = add(area, 'div', 'stack');
+        button(area, '载入并挑选', id + '-load', async () => {
+            invalidate();
+            const token = round;
+            const items = await load();
+            if (!active() || token !== round) return;
+            rows.replaceChildren();
+            if (!items.length) add(rows, 'span', 'muted', '', '暂无资料。');
+            const boxes = items.map((item, i) => {
+                const label = render(item, i, items.length);
+                const node = check(rows, label, id + '-' + i);
+                const detail = add(rows, 'details');
+                add(detail, 'summary', '', '', '查看原文');
+                show(detail, item.text);
+                bind(node, 'onchange', invalidate);
+                return { node, label, text: item.text };
+            });
+            const source = { items, boxes, load, kind };
+            if (kind === 'recent') recent = source;
+            else characters = source;
+        });
+    }
+    if (host.recent) pickRows('recent', 'recent', '选择近 20 条发言', () => host.recent(20, floor?.index),
+        (item, i, n) => '倒数第 ' + (n - i) + ' 条 · ' + (item.name || (item.isUser ? '本人' : '角色')));
+    if (host.listSources) pickRows('character', 'character', '选择角色卡原文', () => host.listSources('character'),
+        item => item.title + ' · ' + item.source);
+
+    const fields = section('已存字段 · 选取作为参考或更新目标', 'source', root);
+    const boxes = add(fields, 'div', 'stack');
+    function renderFields() {
+        boxes.replaceChildren();
+        choices.clear();
+        let i = 0;
+        for (const group of saved.groups) {
+            for (const field of group.fields) {
+                const locked = data.locked.includes(field.id);
+                const label = group.title + ' · ' + field.name + '（' + types[field.type] + '） ' + (asText(field) || '空白');
+                const node = check(boxes, label + (locked ? ' · 已锁定' : ''), 'source-' + i++);
+                node.disabled = locked;
+                bind(node, 'onchange', invalidate);
+                choices.set(field.id, node);
+            }
+        }
+        if (!choices.size) add(boxes, 'p', 'muted', '', '请先保存字段或选择建档。');
+    }
+    renderFields();
+    const all = add(fields, 'div', 'row');
+    for (const checked of [true, false]) button(all, checked ? '全选可用' : '全不选', checked ? 'all' : 'none', () => {
+        invalidate();
+        for (const node of choices.values()) node.checked = checked && !node.disabled;
+    });
+
+    const actions = add(root, 'div', 'row');
+    button(actions, '预览提示词', 'prompt', () => begin(false));
+    const generate = button(actions, '请求生成', 'generate', () => begin(true), 'primary');
+    const cancel = button(actions, '取消本次请求', 'cancel', invalidate);
+    const budget = add(root, 'span', 'muted', 'budget');
+    budget.hidden = true;
+    cancel.hidden = true;
+    if (!host.generate) {
+        generate.disabled = true;
+        add(root, 'p', 'muted', '', '未启用模型服务，仍可预览提示词。');
+    }
+    const output = add(root, 'div', 'stack');
+    function invalidate() {
+        round++;
+        task?.abort();
+        task = null;
+        cancel.hidden = true;
+        generate.disabled = !host.generate;
+        budget.hidden = true;
+        output.replaceChildren();
+    }
+    function clearReferences() {
+        invalidate();
+        selected = null;
+        include.checked = false;
+        summary.replaceChildren();
+    }
+    function prepare() {
+        if (JSON.stringify(value) !== JSON.stringify(saved)) throw Error('请先保存或放弃本次编辑，再按已存进度生成。');
+        const reference = include.checked ? selected : null;
+        if (include.checked && !reference) throw Error('请先在上方选取资料。');
+        const sources = reference?.items.map(({ title, text }) => ({ title, text })) ?? [];
+        if (persona.value.trim()) sources.push({ title: '本次人设', text: persona.value.trim() });
+        const used = [];
+        for (const source of [characters, recent]) {
+            const checked = source?.boxes.filter(row => row.node.checked);
+            if (!checked?.length) continue;
+            used.push(source);
+            for (const row of checked) sources.push({ title: row.label, text: row.text });
+        }
+        const ids = new Set([...choices].filter(([, node]) => node.checked).map(([id]) => id));
+        const rows = selectedFields(saved, ids, data.locked);
+        const config = { mode: mode.value, allowType: allow.checked, role: role.value.trim(), user: user.value.trim(),
+            rows, rules: data.rules, sources, instructions: instructions.value.trim() };
+        const prompt = buildPrompt(config);
+        const token = round;
+        function assertActive() {
+            if (!active() || token !== round) throw Error('当前生成任务已失效。');
+            floor?.assertActive?.();
+            reference?.assertActive();
+        }
+        async function verify() {
+            assertActive();
+            if (reference) await reference.verify();
+            for (const source of used) {
+                assertActive();
+                if (JSON.stringify(await source.load()) !== JSON.stringify(source.items)) {
+                    throw Error('参考发言或角色原文已变更，请重新载入。');
+                }
+            }
+            assertActive();
+        }
+        return { prompt, config, assertActive, verify, token };
+    }
+    async function begin(send) {
+        invalidate();
+        const request = prepare();
+        const { prompt, config, assertActive, verify, token } = request;
+        const over = prompt.length > 80000;
+        budget.hidden = false;
+        budget.className = over ? 'notice error' : 'muted';
+        budget.textContent = config.rows.length + ' 个字段 · ' + config.sources.length + ' 份材料 · ' +
+            prompt.length + ' / 80000 字符（不含额外预设，不代表模型用量）。' +
+            (over ? '请减少参考或缩短内容，未自动删减。' : '');
+        if (over && send) throw Error('状态请求超过 8 万字符，未发送。请先预览并缩小范围。');
+        const controller = new AbortController();
+        task = controller;
+        cancel.hidden = false;
+        generate.disabled = true;
+        add(output, 'span', 'muted', '', send ? '正在核对资料并请求生成…' : '正在核对资料…');
+        try {
+            await verify();
+            assertActive();
+            if (!send) {
+                output.replaceChildren();
+                const field = control(output, '本次发送内容', 'prompt-text', 'textarea');
+                field.readOnly = true;
+                field.value = prompt;
+                button(output, '选中以复制', 'copy', async () => { await verify(); assertActive(); selectText(field); });
+                return;
+            }
+            if (!host.generate || host.canGenerate?.() === false) throw Error('当前连接不支持生成。');
+            // The request retains its verification ticket. A second request must
+            // ask again before sending any other application's material.
+            if (include.checked) {
+                selected = null;
+                include.checked = false;
+                summary.replaceChildren();
+            }
+            const raw = await host.generate(prompt, { signal: controller.signal, assertActive, verify });
+            await verify();
+            assertActive();
+            output.replaceChildren();
+            const proposal = parseSuggestion(raw, config);
+            if (config.mode === 'update') reviewEdits(proposal, request);
+            else reviewNew(proposal, request);
+        } catch (error) {
+            if (active() && token === round) {
+                output.replaceChildren();
+                notice(error.message || '生成失败，请重试。', true);
+            }
+        } finally {
+            if (active() && token === round) {
+                task = null;
+                cancel.hidden = true;
+                generate.disabled = !host.generate;
+            }
+        }
+    }
+
+    function reviewEdits(proposal, request) {
+        if (!proposal.length) return add(output, 'p', 'muted', '', '没有需要修改的项目。');
+        let revision = 0;
+        const items = proposal.map((edit, i) => {
+            const node = check(output, explain(edit), 'suggestion-' + i);
+            bind(node, 'onchange', () => { revision++; });
+            return node;
+        });
+        button(output, '核对选中变化', 'apply', async () => {
+            const expected = revision;
+            const edits = proposal.filter((_, i) => items[i].checked);
+            if (!edits.length) throw Error('请先勾选一项变化。');
+            await request.verify();
+            for (const edit of edits) {
+                if (edit.type === edit.before.type) continue;
+                request.assertActive();
+                if (!await confirm({ title: '允许这项改型？', description: '只改变下列字段的类型和值。',
+                    preview: explain(edit), dangerous: true, accept: '允许改型' })) return;
+            }
+            request.assertActive();
+            const ok = await confirm({ title: '应用 ' + edits.length + ' 项到草稿？', description: '核对原值、建议值和依据。',
+                preview: edits.map(explain).join('\n\n'), accept: '应用到草稿' });
+            if (!ok) return;
+            await request.verify();
+            request.assertActive();
+            if (revision !== expected) throw Error('勾选项目发生变化，请重新核对。');
+            apply(applySuggestions(value, edits, data.locked));
+        });
+    }
+    function reviewNew(proposal, request) {
+        const replace = request.config.mode === 'replace';
+        const result = applyTemplate(value, proposal, request.config.mode, newId);
+        add(output, 'strong', '', '', replace ? '重建后的面板' : '补缺后的面板');
+        show(output, describe(result), 'new-preview');
+        if (JSON.stringify(result) === JSON.stringify(value)) return notice('没有缺少的项目。');
+        button(output, '核对应用', 'apply', async () => {
+            await request.verify();
+            request.assertActive();
+            const ok = await confirm({ title: replace ? '重新建档？' : '补充缺项？',
+                description: replace ? '原有引用和锁定不会转移到新字段。' : '保留已有值，仅添加缺少的项。',
+                preview: '当前\n' + describe(value) + '\n\n应用后\n' + describe(result),
+                dangerous: replace, accept: '应用到草稿' });
+            if (!ok) return;
+            await request.verify();
+            request.assertActive();
+            apply(result);
+        });
+    }
+    return { invalidate, renderFields, dispose: invalidate };
+}

@@ -1,0 +1,137 @@
+// No imports from applications. Queries over the package list never read a chat or load a package.
+export const themes = { auto: '自动', light: '松绿', dark: '夜色', indigo: '靛蓝', paper: '纸页' };
+export const layouts = { tiles: '磁贴', compact: '紧凑', list: '列表' };
+export const backdrops = { none: '纯色', paper: '方格', aurora: '晨雾', petals: '落樱' };
+export const colors = { jade: '玉绿', apricot: '杏橙', sky: '天蓝', lilac: '丁香', rose: '蔷薇', sand: '麦穗', aqua: '湖水', slate: '石青' };
+export const scales = [90, 100, 110, 120];
+export const tileSizes = { normal: '标准', wide: '宽幅', small: '紧凑' };
+export const tileLimit = 48;
+export const liveLimit = 6;
+export function liveSelection(rows, items) {
+    const valid = new Set(items.filter(item => item.stores?.includes('progress')).map(item => item.id));
+    const selected = [];
+    for (const row of Array.isArray(rows) ? rows : []) {
+        if (!valid.has(row?.id) || typeof row.key !== 'string' || !row.key.trim() || row.key.length > 200) continue;
+        const { id, key } = row;
+        if (!selected.some(tile => tile.id === id && tile.key === key)) selected.push({ id, key });
+        if (selected.length === liveLimit) break;
+    }
+    return selected;
+}
+export function visibleTiles(selection, rows, items) {
+    const output = [];
+    for (const [index, tile] of selection.entries()) {
+        const app = items.find(m => m.id === tile.id && m.enabled && m.compatible);
+        const row = rows.find(r => r?.id === tile.id && r.key === tile.key);
+        if (app && typeof row?.title === 'string' && typeof row.text === 'string') {
+            output.push({ index, app, title: row.title.slice(0, 80), text: row.text.slice(0, 160) });
+        }
+    }
+    return output;
+}
+export const visual = id => id.split('.').at(-1);
+const choice = (table, value, fallback) => typeof value === 'string' && Object.hasOwn(table, value) ? value : fallback;
+const zoom = value => scales.includes(value) ? value : 100;
+
+export function readDesktop(source, items) {
+    const value = source && typeof source === 'object' ? source : {};
+    const keys = new Set(items.map(m => m.id));
+    const unique = ids => [...new Set(Array.isArray(ids) ? ids.filter(id => keys.has(id)) : [])];
+    const order = unique(value.order);
+    const known = new Set(order);
+    for (const id of keys) if (!known.has(id)) order.push(id);
+    const tiles = (Array.isArray(value.tiles) ? value.tiles : []).filter(tile => keys.has(tile?.id))
+        .slice(0, tileLimit).map(tile => ({
+            id: tile.id, label: typeof tile.label === 'string' ? tile.label.trim().slice(0, 32) : '',
+            color: choice(colors, tile.color, ''), size: choice(tileSizes, tile.size, 'normal'),
+        }));
+    const overrides = {};
+    for (const id of keys) {
+        const override = value.overrides?.[id];
+        if (!override) continue;
+        const selected = choice(themes, override.theme, '');
+        const scale = scales.includes(override.zoom) ? override.zoom : null;
+        if (selected || scale) overrides[id] = { theme: selected, zoom: scale };
+    }
+    return {
+        theme: choice(themes, value.theme, 'auto'), layout: choice(layouts, value.layout, 'tiles'),
+        backdrop: choice(backdrops, value.backdrop, 'none'), zoom: zoom(value.zoom), wide: value.wide === true,
+        floorAlign: ['start','center','end'].includes(value.floorAlign) ? value.floorAlign : 'start',
+        floorCount: [2,3,4,6,99].includes(value.floorCount) ? value.floorCount : 4,
+        latestOnly: value.latestOnly === true,
+        order, pins: unique(value.pins), tiles, overrides, live: liveSelection(value.live, items),
+        latest: unique(value.latest).filter(id => items.some(item => item.id === id && item.floor)),
+    };
+}
+
+export function arrangeApps(items, prefs) {
+    const available = new Map(items.filter(m => m.enabled && m.compatible).map(m => [m.id, m]));
+    const apps = prefs.order.map(id => available.get(id)).filter(Boolean);
+    const pinned = new Set(prefs.pins);
+    return { apps, favorites: apps.filter(m => pinned.has(m.id)),
+        latest: apps.filter(m => m.floor && m.floorVisible && prefs.latest.includes(m.id)),
+        tiles: prefs.tiles.flatMap((tile, index) => available.has(tile.id) ?
+            [{ ...tile, index, app: available.get(tile.id) }] : []) };
+}
+
+// Slots of disabled packages don't change when sorting the active subset.
+export function reorder(order, visible, source, target) {
+    const ids = new Set(visible);
+    const list = order.filter(id => ids.has(id));
+    const start = list.indexOf(source), end = list.indexOf(target);
+    if (start < 0 || end < 0 || start === end) return order;
+    list.splice(end, 0, ...list.splice(start, 1));
+    let index = 0;
+    return order.map(id => ids.has(id) ? list[index++] : id);
+}
+
+export const category = item => item.category || (item.stores?.includes('progress') ? '进度' : '工具');
+const folded = text => String(text || '').normalize('NFKC').toLowerCase().trim();
+export function findApps(items, { query = '', group = '', filter = 'all' } = {}) {
+    const keywords = folded(query).split(/\s+/u).filter(Boolean);
+    const results = [];
+    for (const app of items) {
+        if (group && group !== category(app)) continue;
+        if ((filter === 'installed' && !app.installed) || (filter === 'new' && app.installed) ||
+            (filter === 'disabled' && !(app.installed && !app.enabled))) continue;
+        const label = folded(app.name);
+        const haystack = folded([label, app.id, category(app), app.description, app.floor?.label].join(' '));
+        if (!keywords.every(term => haystack.includes(term))) continue;
+        const score = !keywords.length || label === folded(query) ? 0 : label.startsWith(keywords[0]) ? 1 :
+            keywords.every(term => label.includes(term)) ? 2 : 3;
+        results.push({ app, score });
+    }
+    return results.sort((a,b) => a.score - b.score).map(hit => hit.app);
+}
+
+export function groupResults(entries, apps) {
+    const grouped = new Map();
+    for (const app of apps) if (app.enabled && app.compatible) grouped.set(app.id, {app, rows: []});
+    for (const row of Array.isArray(entries) ? entries : []) {
+        const bucket = grouped.get(row?.id);
+        if (bucket && typeof row.title === 'string' && typeof row.text === 'string') {
+            bucket.rows.push({ title: row.title.slice(0, 160), text: row.text.slice(0, 400) });
+        }
+    }
+    return [...grouped.values()].filter(group => group.rows.length);
+}
+
+// Results are ephemeral. A subsequent query, scope change or unmount invalidates the
+// request even for providers which cannot stop their own computation immediately.
+export function searchTask() {
+    let current;
+    function cancel() { current?.abort(); current = null; }
+    return {
+        cancel,
+        async run(query, provider, receive, reject) {
+            cancel();
+            const token = current = new AbortController();
+            try {
+                const rows = await provider(query, token.signal);
+                if (!token.signal.aborted) receive(rows);
+            } catch (error) {
+                if (!token.signal.aborted) reject(error);
+            } finally { if (token === current) current = null; }
+        },
+    };
+}

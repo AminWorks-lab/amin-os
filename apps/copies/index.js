@@ -1,0 +1,403 @@
+import { copyOf, kinds, modified, sourcesOf, subject } from './model.js';
+import { createSheet } from './tree.js';
+import { ruleFor, roles } from './rules.js';
+import { panel } from './panel.js';
+
+const sameSource = (item, row) => item.origin.source === row.source &&
+    item.baseline.title === row.title && item.baseline.text === row.text;
+const sameRow = (a, b) => a && b && a.title === b.title && a.text === b.text && a.source === b.source;
+const excerpt = text => text.length > 48 ? text.slice(0, 48) + '…' : text;
+const nameOf = item => item.title.trim() || '未命名' + kinds[item.kind];
+const preview = item => item.title + '\n\n' + item.text;
+
+export function mountEditor(root, options) {
+    const { value, readOnly, change, signal, host, confirm, notice, newId, preferences } = options;
+    if (signal.aborted) return () => {};
+    const requests = new AbortController();
+    const doc = root.ownerDocument, items = value.items;
+    const remembered = !readOnly && preferences?.read()?.value?.focus;
+    const first = items.find(item => item.id === remembered) || items[0];
+    const expanded = new Set(first ? [first.id] : []);
+    let disposed = false, edition = 0, renderId = 0, searchId = 0, pending = false;
+    let connected = root.isConnected === true;
+    const live = () => {
+        if (root.isConnected) connected = true;
+        if (disposed || signal.aborted || (connected && !root.isConnected) || !root.contains(page)) return false;
+        try { options.assertActive?.(); options.floor?.assertActive?.(); }
+        catch { return false; }
+        return true;
+    };
+    function add(parent, tag, text, css, id) {
+        const el = doc.createElement(tag);
+        if (css) el.className = css;
+        if (id) el.dataset.testid = 'copies-' + id;
+        if (text !== undefined) el.textContent = text;
+        parent.append(el);
+        return el;
+    }
+    function button(parent, text, id, action, css) {
+        const el = add(parent, 'button', text, css, id);
+        el.type = 'button';
+        el.onclick = async () => {
+            if (!live() || readOnly || el.disabled || !page.contains(el)) return;
+            try { await action(); }
+            catch (error) { if (live() && page.contains(el)) notice(error?.message || '操作未完成，请重试。', true); }
+        };
+        return el;
+    }
+    function block(parent, text, css = 'sub') {
+        const el = add(parent, 'p', text, css);
+        el.style.whiteSpace = 'pre-wrap';
+    }
+    function update() {
+        edition++;
+        change(value);
+    }
+    function closeSearch() {
+        searchId++;
+        selection.hidden = true;
+        selection.replaceChildren();
+    }
+    function insert(item) {
+        if (items.some(other => other.id === item.id)) throw Error('副本编号重复，请重新操作。');
+        items.push(item);
+        expanded.add(item.id);
+        closeSearch();
+        update();
+        if (live()) render(item);
+    }
+    async function approve(options) {
+        if (pending) return false;
+        pending = true;
+        const version = edition;
+        try {
+            const allowed = await confirm(options);
+            if (!live() || allowed !== true) return false;
+            if (version === edition) return true;
+            notice('资料已被修改，请重新核对。', true);
+            return false;
+        } finally { pending = false; }
+    }
+
+    const page = add(root, 'section', undefined, 'stack', 'editor');
+    if (!readOnly) {
+        const create = add(page, 'div', undefined, 'row');
+        const load = add(page, 'div', undefined, 'row');
+        for (const [kind, label] of Object.entries(kinds)) {
+            button(create, '新建' + label, 'add-' + kind, () => {
+                insert({ id: newId(), kind, title: '', text: '', origin: null, baseline: null });
+            }, 'stretch');
+            if (typeof host?.listSources === 'function') {
+                button(load, '导入' + (kind === 'character' ? '角色卡' : label), 'import-' + kind,
+                    () => search(kind), 'quiet stretch');
+            }
+        }
+        load.hidden = !load.childElementCount;
+        add(page, 'p', '仅修改本聊天的副本，不会改写原卡或世界书。', 'muted');
+    }
+    const selection = add(page, 'section', undefined, 'panel stack', 'sources');
+    selection.hidden = true;
+    const cards = add(page, 'div', undefined, 'stack', 'cards');
+
+    function findCopy(row) {
+        return items.find(item => item.kind === row.kind && item.origin?.id === row.id);
+    }
+    async function list(kind) {
+        return sourcesOf(await host.listSources(kind), kind);
+    }
+    async function refreshMatch(item) {
+        const version = edition;
+        const find = async () => (await list(item.kind)).find(row => row.id === item.origin.id);
+        const row = await find();
+        if (!live() || version !== edition) return;
+        if (!row) throw Error('本聊天已找不到此来源，保留原有副本。');
+        const old = item.matching ?? item.baseline.text;
+        if (old === row.text) { notice('匹配原文与当前来源一致。'); return; }
+        const ok = await approve({ title: '仅刷新匹配原文？', description: '保留所有本地手改、分区和导入时的原文。仅更换在提示里查找的内容。',
+            preview: row.source + '\n原匹配内容\n' + old + '\n\n新匹配内容\n' + row.text, accept: '刷新匹配原文' });
+        if (!ok || !live()) return;
+        const fresh = await find();
+        if (!live()) return;
+        if (version !== edition || !sameRow(row, fresh)) throw Error('来源或草稿已变化，未更新。');
+        item.matching = row.text;
+        update();
+        if (live()) render();
+    }
+    async function search(kind) {
+        const ticket = ++searchId;
+        const current = () => live() && ticket === searchId;
+        selection.replaceChildren();
+        selection.hidden = false;
+        const bar = add(selection, 'div', undefined, 'row');
+        add(bar, 'h3', '选择' + (kind === 'world' ? '世界资料' : '角色卡'), 'stretch');
+        button(bar, '取消', 'cancel-import', closeSearch, 'quiet');
+        const results = add(selection, 'div', undefined, 'stack');
+        const tip = add(results, 'p', '正在读取本聊天的来源…', 'muted');
+        let rows;
+        try { rows = await list(kind); }
+        catch (error) {
+            if (current()) tip.textContent = error?.message || '暂时无法读取来源。';
+            return;
+        }
+        if (!current()) return;
+        if (!rows.length) { tip.textContent = '当前聊天没有可导入的' + kinds[kind] + '。'; return; }
+        tip.textContent = '点选来源可预览全文，确认后加入草稿。';
+        const filter = add(results, 'input', undefined, undefined, 'filter');
+        filter.type = 'text';
+        filter.placeholder = '搜索名称或来源';
+        filter.setAttribute('aria-label', filter.placeholder);
+        filter.hidden = rows.length <= 5;
+        const picks = new Set(), people = new Set();
+        const batch = kind === 'world' && button(results, '批量预览', 'batch', importBatch);
+        if (batch) batch.disabled = true;
+        const options = add(results, 'div', undefined, 'stack');
+        let limit = 20;
+        function fill() {
+            if (!current()) return;
+            options.replaceChildren();
+            const term = filter.value.trim().toLowerCase();
+            let count = 0;
+            for (const [index, row] of rows.entries()) {
+                if (term && !(row.title + ' ' + row.source).toLowerCase().includes(term)) continue;
+                if (++count > limit) {
+                    button(options, '显示更多', 'more', () => { limit += 20; fill(); }, 'quiet');
+                    break;
+                }
+                const known = findCopy(row);
+                const entry = batch && !known ? add(options, 'div', undefined, 'stack') : options;
+                if (batch && !known) {
+                    const actions = add(entry, 'div', undefined, 'row');
+                    const wrap = add(actions, 'label', undefined, 'check');
+                    const tick = add(wrap, 'input', undefined, undefined, 'pick-source-' + index);
+                    tick.type = 'checkbox';
+                    tick.checked = picks.has(row);
+                    add(wrap, 'span', '选入批次 · ' + row.title);
+                    tick.onchange = () => {
+                        if (!current() || !options.contains(tick)) return;
+                        if (tick.checked) picks.add(row);
+                        else picks.delete(row);
+                        batch.textContent = '批量预览 · ' + picks.size;
+                        batch.disabled = !picks.size;
+                    };
+                    const mode = add(actions, 'label', undefined, 'check');
+                    const person = add(mode, 'input', undefined, undefined, 'as-person-' + index);
+                    person.type = 'checkbox';
+                    person.setAttribute('aria-label', row.source + ' · ' + row.title + '作为人物面板');
+                    person.checked = people.has(row);
+                    add(mode, 'span', '作为人物面板');
+                    person.onchange = () => {
+                        if (!current() || !options.contains(person)) return;
+                        if (person.checked) people.add(row);
+                        else people.delete(row);
+                    };
+                }
+                const duplicate = known && sameSource(known, row);
+                const label = duplicate ? '已导入' : known ? '来源有更新' : '预览';
+                const buttonRow = button(entry, undefined, 'source-' + index, () => choose(row, known), 'stack');
+                buttonRow.style.textAlign = 'left';
+                buttonRow.style.alignItems = 'stretch';
+                add(buttonRow, 'span', row.title + ' · ' + label);
+                add(buttonRow, 'span', row.source + ' · ' + excerpt(row.text), 'muted');
+                buttonRow.disabled = !!duplicate;
+            }
+            if (!count) add(options, 'p', '没有匹配的来源。', 'muted');
+        }
+        filter.oninput = () => { limit = 20; fill(); };
+        fill();
+
+        function personSheet(row) {
+            try { return createSheet(row.text, newId); }
+            catch (error) {
+                throw Error('“' + row.title + '”无法分区。' + error.message + ' 可取消人物面板选项后先导入纯文本。');
+            }
+        }
+        function asCopy(row, sheet) {
+            const item = copyOf(row, newId());
+            if (sheet) Object.assign(item, { asPerson: true, sheet });
+            return item;
+        }
+        async function importBatch() {
+            const version = edition, chosen = [...picks];
+            const sheets = new Map(chosen.filter(row => people.has(row)).map(row => [row, personSheet(row)]));
+            if (!chosen.length || !await approve({ title: '导入 ' + chosen.length + ' 份世界资料？',
+                description: '全部核对无误后一起加入草稿。人物面板仍来自世界书，默认不参与联动。',
+                preview: chosen.map(row => (sheets.has(row) ? '人物面板' : '世界资料') + ' · ' +
+                    row.source + '\n' + preview(row)).join('\n\n'), accept: '批量导入' })) return;
+            if (!current()) return;
+            const fresh = new Map((await list(kind)).map(row => [row.id, row]));
+            if (!current()) return;
+            if (version !== edition || chosen.length !== picks.size ||
+                chosen.some(row => !picks.has(row) || people.has(row) !== sheets.has(row) ||
+                    findCopy(row) || !sameRow(row, fresh.get(row.id))))
+                throw Error('所选资料或来源变化，整批未导入。');
+            const added = chosen.map(row => asCopy(row, sheets.get(row)));
+            const all = [...items, ...added];
+            if (new Set(all.map(item => item.id)).size !== all.length) throw Error('副本编号重复，整批未导入。');
+            items.push(...added);
+            expanded.add(added[0].id);
+            closeSearch();
+            update();
+            if (live()) render(added[0]);
+        }
+
+        async function choose(row, known) {
+            const version = edition;
+            const person = people.has(row);
+            const sheet = person ? personSheet(row) : null;
+            const allowed = await approve({
+                title: known ? '更新这份副本？' : person ? '从世界书创建人物面板？' : '导入' + kinds[kind] + '副本？',
+                description: row.source + (known
+                    ? '。更新将替换本地内容、分区和导入时的原文。若要保留手改，请在副本中仅刷新匹配原文。'
+                    : person ? '。创建人物分区，保留世界书来源。联动默认关闭，不会修改角色卡。'
+                    : '。保存下方名称、正文和来源信息。后续修改不会自动同步。'),
+                preview: known ? '目前的副本\n' + preview(known) + '\n\n新的原文\n' + preview(row) : preview(row),
+                dangerous: !!known, accept: known ? '替换副本' : '加入草稿',
+            });
+            if (!allowed || !current()) return;
+            if (people.has(row) !== person) throw Error('资料用途已变化，请重新核对。');
+            // Confirmation is only valid for the exact source displayed. Reordering is harmless.
+            const check = ++searchId;
+            const valid = () => live() && check === searchId;
+            options.replaceChildren();
+            tip.textContent = '正在核对原件…';
+            let fresh;
+            try { fresh = (await list(kind)).find(candidate => candidate.id === row.id); }
+            catch (error) {
+                if (valid()) tip.textContent = error?.message || '核对失败，未导入。';
+                return;
+            }
+            if (!valid()) return;
+            if (!fresh || fresh.title !== row.title || fresh.text !== row.text || fresh.source !== row.source ||
+                version !== edition || findCopy(row) !== known) {
+                closeSearch();
+                notice('来源或草稿已经变化，未导入。请重新选择。', true);
+                return;
+            }
+            if (!known) { insert(asCopy(row, sheet)); return; }
+            delete known.sheet;
+            delete known.matching;
+            Object.assign(known, copyOf(row, known.id));
+            expanded.add(known.id);
+            closeSearch();
+            update();
+            if (live()) render(known);
+        }
+    }
+
+    async function editRecord(item, remove) {
+        const restore = !remove;
+        const allowed = await approve({
+            title: (remove ? '删除' : '还原') + '“' + nameOf(item) + '”？',
+            description: remove ? '将从当前草稿中移除这份资料，保留原件。' :
+                '名称和正文将替换为下方导入时的内容，移除当前分区和改动记录。不会读取或改写现在的原件。',
+            preview: preview(restore ? item.baseline : item), dangerous: true,
+            accept: remove ? '从草稿删除' : '还原到导入时',
+        });
+        if (!allowed || !live() || !items.includes(item)) return;
+        if (restore) {
+            delete item.sheet;
+            Object.assign(item, item.baseline);
+        }
+        else {
+            items.splice(items.indexOf(item), 1);
+            expanded.delete(item.id);
+        }
+        closeSearch();
+        update();
+        if (live()) render();
+    }
+    function render(focus) {
+        const mount = ++renderId;
+        const prefs = preferences?.read()?.value;
+        const current = () => live() && mount === renderId;
+        cards.replaceChildren();
+        if (!items.length) add(cards, 'p', '暂无角色或世界资料。', 'muted');
+        items.forEach((item, i) => {
+            const type = item.sheet && item.kind === 'world' && item.origin
+                ? roles[ruleFor(item, prefs).role] + '（世界书）' : subject(item);
+            const card = add(cards, 'details', undefined, 'panel', 'card-' + i);
+            const summary = add(card, 'summary', undefined, undefined, 'toggle-' + i);
+            const body = add(card, 'div', undefined, 'stack');
+            let title, text, restore, hint;
+            function refresh() {
+                summary.textContent = type + ' · ' + nameOf(item) + (modified(item) ? ' · 已改动' : '');
+                if (hint) {
+                    const changes = ['title', 'text'].filter(key => item[key] !== item.baseline[key]);
+                    hint.textContent = changes.length ? changes.map(key => key === 'title' ? '名称' : '正文').join('和') +
+                        '与导入时不同' : '与导入时一致';
+                }
+                if (restore) restore.hidden = !modified(item);
+            }
+            function draw() {
+                if (!current() || body.childElementCount) return;
+                add(body, 'p', item.origin ? '来自 ' + item.origin.source : '本聊天自建', 'muted');
+                if (readOnly) block(body, item.text || '正文为空');
+                else {
+                    const name = add(body, 'label', '名称', 'field');
+                    title = add(name, 'input', undefined, undefined, 'title-' + i);
+                    title.type = 'text';
+                    title.placeholder = item.kind === 'character' || item.asPerson ? '角色名' : '例如 车站时刻表';
+                    title.value = item.title;
+                    const area = item.sheet ? add(body, 'details') : body;
+                    if (item.sheet) add(area, 'summary', '查看分区正文');
+                    const content = add(area, 'label', '正文', 'field');
+                    text = add(content, 'textarea', undefined, undefined, 'text-' + i);
+                    text.rows = 5;
+                    text.value = item.text;
+                    text.readOnly = !!item.sheet;
+                    for (const [key, el] of [['title', title], ['text', text]]) {
+                        el.oninput = () => {
+                            if (!current() || el.readOnly) return;
+                            item[key] = el.value;
+                            refresh();
+                            update();
+                        };
+                    }
+                }
+                panel(body, { ...options, signal: requests.signal, add, button, block, approve, item, index: i, active: current, update,
+                    redraw: () => render(), edition: () => edition, refreshText() {
+                        if (text) text.value = item.text;
+                        refresh();
+                    } });
+                if (item.baseline) {
+                    const source = add(body, 'details');
+                    add(source, 'summary', '查看导入原文', undefined, 'baseline-' + i);
+                    hint = add(source, 'p', '', 'muted');
+                    block(source, preview(item.baseline));
+                    if (item.matching !== undefined) block(source, '匹配原文\n' + item.matching);
+                    if (!readOnly && host?.listSources) button(source, '核对并仅刷新匹配原文', 'match-' + i, () => refreshMatch(item));
+                }
+                if (!readOnly) {
+                    const controls = add(body, 'div', undefined, 'row');
+                    if (preferences) button(controls, '下次先看这份', 'focus-' + i, async () => {
+                        const snapshot = preferences.read();
+                        await preferences.write({ ...snapshot.value, focus: item.id }, snapshot.version);
+                        if (current()) { notice('下次打开本聊天时先看这份资料。'); render(); }
+                    }, 'quiet');
+                    if (item.baseline) restore = button(controls, '还原到导入时', 'restore-' + i, () => editRecord(item, false));
+                    button(controls, '删除', 'delete-' + i, () => editRecord(item, true), 'danger-text');
+                }
+                refresh();
+            }
+            card.open = expanded.has(item.id);
+            card.ontoggle = () => {
+                if (!current()) return;
+                if (card.open) { expanded.add(item.id); draw(); }
+                else expanded.delete(item.id);
+            };
+            refresh();
+            if (card.open) draw();
+            if (item === focus) title?.focus();
+        });
+    }
+    function dispose() {
+        if (disposed) return;
+        disposed = true;
+        requests.abort();
+        signal.removeEventListener('abort', dispose);
+        page.remove();
+    }
+    signal.addEventListener('abort', dispose, { once: true });
+    render();
+    return dispose;
+}

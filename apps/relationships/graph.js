@@ -1,155 +1,150 @@
-import { layoutNetwork, networkPath } from './network-layout.js';
-import { uuid } from '../../uuid.js';
+const clamp = (v, min, max) => Math.min(max, Math.max(min, v));
 
-const SVG = 'http://www.w3.org/2000/svg';
-const MAX_NODES = 128;
-export const personLabel = person => person ? `${person.name} · ${person.kind === 'pc' ? 'PC' : person.kind === 'npc' ? 'NPC' : '未解析'}` : '未解析人物';
-
-/** Deterministic, bounded view data. The complete edge list remains available in the editor. */
-export function buildRelationshipGraph(characters, relationships, focusId = '', { width: availableWidth, layout = 'map', activeEdgeIds = null, savedPositions = new Map(), onMove = () => {} } = {}) {
-    const people = new Map(characters.map(person => [person.id, { ...person, missing: false }]));
-    for (const edge of relationships) for (const id of [edge.fromId, edge.toId]) {
-        if (!people.has(id)) people.set(id, { id, name: `未解析人物（${id}）`, missing: true });
+export function layout(nodes, mode = 'ring') {
+    const count = nodes.length, positions = new Map();
+    if (count <= 2) {
+        nodes.forEach((n, i) => positions.set(n.id, { x: count === 1 ? 140 : 53 + 174 * i, y: 60 }));
+        return { width: 280, height: 120, positions };
     }
-    const relevant = relationships;
-    // Keep positions stable while focusing: unrelated people remain in context.
-    const ids = [...people.keys()];
-    const shown = ids.slice(0, MAX_NODES);
-    if (focusId && people.has(focusId) && !shown.includes(focusId)) shown[shown.length - 1] = focusId;
-    const compact = shown.length <= 3;
-    const active = new Set(activeEdgeIds ?? relationships.filter(e => !focusId || e.fromId === focusId || e.toId === focusId).map(e => e.id));
-    const related = new Set([focusId, ...relationships.filter(e => active.has(e.id)).flatMap(e => [e.fromId, e.toId])]);
-    const levels = new Map(), allowed = new Set(shown);
-    const neighbours = new Map(shown.map(id => [id, new Set()]));
-    for (const edge of relationships) if (allowed.has(edge.fromId) && allowed.has(edge.toId)) { neighbours.get(edge.fromId).add(edge.toId); neighbours.get(edge.toId).add(edge.fromId); }
-    // Connectivity layers, not inferred kinship. Cycles and reciprocal edges remain edges.
-    let base = 0;
-    const roots = [...shown].sort((a,b) => Number(people.get(b).kind === 'pc') - Number(people.get(a).kind === 'pc'));
-    for (const root of roots) if (!levels.has(root)) {
-        levels.set(root, base); const queue = [root]; let deepest = base;
-        for (let i = 0; i < queue.length; i++) for (const id of neighbours.get(queue[i])) if (!levels.has(id)) { const level = levels.get(queue[i]) + 1; levels.set(id, level); deepest = Math.max(deepest, level); queue.push(id); }
-        base = deepest + 1;
+    if (mode === 'grid') {
+        const cols = Math.max(2, Math.ceil(Math.sqrt(count / 2)));
+        nodes.forEach((n, i) => positions.set(n.id, { x: 70 + (i % cols) * 140, y: 48 + Math.floor(i / cols) * 96 }));
+        return { width: cols * 140, height: Math.ceil(count / cols) * 96, positions };
     }
-    const rows = new Map();
-    shown.forEach(id => { const level = levels.get(id); if (!rows.has(level)) rows.set(level, []); rows.get(level).push(id); });
-    const radius = Math.max(190, 190 / (2 * Math.sin(Math.PI / Math.max(3, shown.length))));
-    const ring = layout === 'ring' && !compact;
-    const columns = Math.max(2, Math.min(4, Math.floor((availableWidth || 920) / 230)));
-    const slots = new Map(); let rowOffset = 0;
-    for (const [, row] of [...rows.entries()].sort((a,b) => a[0] - b[0])) { row.forEach((id, i) => slots.set(id, { col: i % columns, row: rowOffset + Math.floor(i / columns) })); rowOffset += Math.ceil(row.length / columns); }
-    const width = ring ? Math.ceil(radius * 2 + 190) : compact ? Math.max(220, Math.min(520, availableWidth || 520)) : columns * 230;
-    const height = ring ? Math.ceil(radius * 2 + 110) : Math.max(180, rowOffset * 140);
-    const nodes = shown.map((id, index) => {
-        const angle = index * Math.PI * 2 / shown.length - Math.PI / 2;
-        const slot = slots.get(id);
-        const x = ring ? width / 2 + radius * Math.cos(angle) : compact ? width / 2 : (slot.col + .5) * 230;
-        const y = ring ? height / 2 + radius * Math.sin(angle) : slot.row * 140 + 55;
-        return { ...people.get(id), x, y: compact ? index * 140 + 55 : y, emphasis: !focusId ? 'normal' : id === focusId ? 'focus' : related.has(id) ? 'related' : 'muted' };
+    const r = Math.max(90, Math.ceil(58 / Math.sin(Math.PI / count)));
+    nodes.forEach((n, i) => {
+        const angle = i / count * Math.PI * 2;
+        positions.set(n.id, { x: r + 56 + Math.sin(angle) * r, y: r + 34 - Math.cos(angle) * r });
     });
-    const network = layout === 'network' ? layoutNetwork(nodes, relationships, savedPositions) : null;
-    if (network) { const coordinates = new Map(network.points.map(p => [p.id,p])); nodes.forEach(node => Object.assign(node, coordinates.get(node.id))); }
-    const canvasWidth = network?.width ?? width;
-    const canvasHeight = network?.height ?? (compact ? Math.max(180, shown.length * 140) : height);
-    const positions = new Map(nodes.map(node => [node.id, node]));
-    const edges = relevant.filter(edge => positions.has(edge.fromId) && positions.has(edge.toId)).map((edge, index, all) => {
-        const from = positions.get(edge.fromId), to = positions.get(edge.toId);
-        const dx = to.x - from.x, dy = to.y - from.y, distance = Math.hypot(dx, dy) || 1;
-        // Clip lines at rectangular node boundaries so arrow heads remain visible.
-        const clip = Math.min(78 / Math.max(Math.abs(dx / distance), .001), 25 / Math.max(Math.abs(dy / distance), .001));
-        const start = { x: from.x + dx / distance * clip, y: from.y + dy / distance * clip };
-        const end = { x: to.x - dx / distance * (clip + 7), y: to.y - dy / distance * (clip + 7) };
-        const parallel = all.filter(item => item.fromId === edge.fromId && item.toId === edge.toId);
-        const order = parallel.findIndex(item => item.id === edge.id);
-        const reciprocal = all.some(item => item.fromId === edge.toId && item.toId === edge.fromId);
-        const bend = (parallel.length > 1 ? (order - (parallel.length - 1) / 2) * 34 : 0) + (reciprocal ? 24 : 0);
-        const cx = (start.x + end.x) / 2 - dy / distance * bend, cy = (start.y + end.y) / 2 + dx / distance * bend;
-        const lane = Math.min(width - from.x - 8, 95 + (index % 5) * 5);
-        const route = `M ${from.x + 78} ${from.y} H ${from.x + lane} V ${to.y - 45} H ${to.x} V ${to.y - 32}`;
-        return { ...edge, from, to, active: active.has(edge.id), bend, path: network ? networkPath(from,to,bend) : ring ? `M ${start.x} ${start.y} Q ${cx} ${cy} ${end.x} ${end.y}` : route, labelX: (start.x + 2 * cx + end.x) / 4, labelY: (start.y + 2 * cy + end.y) / 4 - 6, index };
-    });
-    return { nodes, edges, width: canvasWidth, height: canvasHeight, totalNodes: ids.length, totalEdges: relevant.length, omittedNodes: Math.max(0, ids.length - nodes.length), omittedEdges: Math.max(0, relevant.length - edges.length) };
+    return { width: 2 * r + 112, height: 2 * r + 68, positions };
 }
 
-export function renderRelationshipGraph(document, characters, relationships, { focusId = '', onSelect = () => {}, width, layout = 'map', activeEdgeIds = null, savedPositions = new Map(), onMove = () => {} } = {}) {
-    const graph = buildRelationshipGraph(characters, relationships, focusId, { width, layout, activeEdgeIds, savedPositions });
-    const container = document.createElement('div'); container.className = 'amin-stack';
-    const details = document.createElement('p'); details.className = 'amin-relationship-direction'; details.setAttribute('role', 'status');
-    details.textContent = '选择一条关系查看完整说明；点击人物可聚焦。';
-    const picker = document.createElement('select'); picker.setAttribute('aria-label', '查看图中关系');
-    const placeholder = document.createElement('option'); placeholder.value = ''; placeholder.textContent = '选择关系查看完整说明'; picker.append(placeholder);
-    const groups = [], personGroups = [];
-    const selectEdge = index => {
-        const edge = graph.edges[index];
-        details.textContent = edge ? `${edge.from.name} → ${edge.to.name}：${edge.label || edge.type}${edge.strength !== undefined ? ' · 强度：' + edge.strength : ''}` : '选择一条关系查看完整说明；点击人物可聚焦。';
-        picker.value = edge ? String(index) : '';
-        personGroups.forEach((group, i) => { const person = graph.nodes[i]; group.setAttribute('data-emphasis', edge ? (person.id === edge.fromId || person.id === edge.toId ? 'related' : 'muted') : person.emphasis); });
-        groups.forEach((group, i) => group.setAttribute('data-selected', edge ? String(i === index) : 'none'));
+export function route(from, to, double) {
+    const dx = to.x - from.x, dy = to.y - from.y;
+    const length = Math.hypot(dx, dy);
+    if (length < 1) return null;
+    const bend = double ? Math.min(45, length * 0.25) : 0;
+    const control = { x: (from.x + to.x) / 2 + dy / length * bend, y: (from.y + to.y) / 2 - dx / length * bend };
+    const port = p => {
+        const x = control.x - p.x, y = control.y - p.y;
+        const radius = Math.min(0.95, 1 / Math.max(Math.abs(x) / 43, Math.abs(y) / 19));
+        return { x: p.x + radius * x, y: p.y + radius * y };
     };
-    picker.addEventListener('change', () => selectEdge(picker.value === '' ? -1 : Number(picker.value)));
-    container.append(picker, details);
-    const wrap = document.createElement('div'); wrap.className = 'amin-relationships-graph-scroll';
-    wrap.setAttribute('role', 'region'); wrap.setAttribute('aria-label', '有向人物关系图，可横向滚动；完整关系见下方列表'); wrap.tabIndex = 0;
-    const make = (tag, attributes = {}, text) => {
-        const element = document.createElementNS(SVG, tag);
-        for (const [key, value] of Object.entries(attributes)) element.setAttribute(key, String(value));
-        if (text != null) element.textContent = text;
-        return element;
+    const a = port(from), b = port(to);
+    const theta = Math.atan2(b.y - control.y, b.x - control.x);
+    const end = offset => [b.x - 9 * Math.cos(theta + offset), b.y - 9 * Math.sin(theta + offset)].join(',');
+    return {
+        path: 'M' + a.x + ',' + a.y + ' Q' + control.x + ',' + control.y + ' ' + b.x + ',' + b.y,
+        triangle: [end(-0.46), b.x + ',' + b.y, end(0.46)].join(' '),
     };
-    const id = 'amin-rel-' + uuid(), svg = make('svg', { viewBox: `0 0 ${graph.width} ${graph.height}`, width: graph.width, height: graph.height, class: 'amin-relationships-graph' + (layout === 'network' ? ' amin-relationship-network' : ''), 'aria-label': '人物关系地图', 'aria-describedby': id + '-description' });
-    svg.append(make('desc', { id: id + '-description' }, '箭头从关系发起者指向对象。选择人物可聚焦其关系。每一条关系都在下方列表提供文字与编辑操作。'));
-    const defs = make('defs'), marker = make('marker', { id: id + '-arrow', viewBox: '0 0 10 10', refX: 9, refY: 5, markerWidth: 7, markerHeight: 7, orient: 'auto-start-reverse', markerUnits: 'strokeWidth' });
-    marker.append(make('path', { d: 'M 0 0 L 10 5 L 0 10 Z', class: 'amin-relationship-arrow' })); defs.append(marker); svg.append(defs);
-    for (const edge of graph.edges) {
-        const group = make('g', { class: 'amin-relationship-edge', 'data-relationship-id': edge.id, 'data-relevant': String(edge.active) });
-        const label = `${edge.from.name} → ${edge.to.name}：${edge.label || edge.type}`;
-        const option = document.createElement('option'); option.value = String(edge.index); option.textContent = label; picker.append(option);
-        group.append(make('title', {}, label), make('path', { d: edge.path, 'marker-end': `url(#${id}-arrow)` }), make('path', { d: edge.path, class: 'amin-relationship-hit' }));
-        group.addEventListener('click', () => selectEdge(edge.index)); groups.push(group);
-        svg.append(group);
-    }
-    for (const person of graph.nodes) {
-        const group = make('g', { transform: `translate(${person.x} ${person.y})`, class: 'amin-relationship-person', role: 'button', tabindex: '0', 'aria-label': '聚焦 ' + personLabel(person), 'aria-pressed': String(focusId === person.id), 'data-person-id': person.id, 'data-emphasis': person.emphasis });
-        if (layout === 'network') {
-            group.append(make('title', {}, personLabel(person)), make('circle', {r:24,class:'amin-node-hit'}), make('circle', {r:12,class:'amin-node-dot'}), make('path', {d:'M 0 -5 L 5 0 L 0 5 L -5 0 Z',class:'amin-node-symbol'}), make('text', {y:34,'text-anchor':'middle'}, Array.from(person.name).slice(0,9).join('') + (Array.from(person.name).length>9?'…':'')));
-        } else {
-        group.append(make('title', {}, personLabel(person)), make('rect', { x: -78, y: -25, width: 156, height: 50, rx: 8 }), make('text', { y: -3, 'text-anchor': 'middle' }, Array.from(person.name).slice(0, 13).join('') + (Array.from(person.name).length > 13 ? '…' : '')), make('text', { y: 15, 'text-anchor': 'middle', class: 'amin-relationship-person-kind' }, person.missing ? '人物引用未解析' : person.kind === 'pc' ? 'PC · 玩家人物' : 'NPC · 非玩家人物'));
-        }
-        let drag = null, moved = false;
-        const redraw = () => {
-            group.setAttribute('transform', `translate(${person.x} ${person.y})`);
-            graph.edges.forEach((edge,i) => { if(edge.fromId !== person.id && edge.toId !== person.id)return; edge.path=networkPath(edge.from,edge.to,edge.bend); for(const path of groups[i].querySelectorAll('path'))path.setAttribute('d',edge.path); });
-        };
-        if(layout === 'network') {
-            group.addEventListener('pointerdown', event => {if(event.button !== undefined && event.button !== 0)return;drag={id:event.pointerId,x:event.clientX,y:event.clientY,px:person.x,py:person.y};moved=false;group.setPointerCapture?.(event.pointerId);event.preventDefault();});
-            group.addEventListener('pointermove', event => {if(!drag || event.pointerId!==drag.id)return; const rect=svg.getBoundingClientRect();const dx=(event.clientX-drag.x)*graph.width/rect.width,dy=(event.clientY-drag.y)*graph.height/rect.height;if(Math.hypot(dx,dy)>4)moved=true;if(!moved)return;person.x=Math.max(25,Math.min(graph.width-25,drag.px+dx));person.y=Math.max(25,Math.min(graph.height-45,drag.py+dy));redraw();});
-            group.addEventListener('pointerup', event => {if(!drag || event.pointerId!==drag.id)return; if(moved)onMove(person.id,{x:person.x,y:person.y});drag=null;});
-            group.addEventListener('pointercancel', () => {if(drag){person.x=drag.px;person.y=drag.py;redraw();}drag=null;moved=true;});
-        }
-        group.addEventListener('click', () => { if(!moved)onSelect(person.id);moved=false; });
-        group.addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onSelect(person.id); } });
-        personGroups.push(group); svg.append(group);
-    }
-    const zoomTools = document.createElement('div'); zoomTools.className = 'amin-toolbar';
-    let zoom = 1;
-    const applyZoom = value => { zoom = Math.max(.15, Math.min(2, value)); svg.setAttribute('width', graph.width * zoom); svg.setAttribute('height', graph.height * zoom); };
-    for (const [label, action] of [['缩小地图', () => applyZoom(zoom / 1.25)], ['放大地图', () => applyZoom(zoom * 1.25)], ['查看全图', () => { applyZoom(Math.min(1, (wrap.clientWidth || graph.width) / graph.width, (wrap.clientHeight || graph.height) / graph.height)); wrap.scrollLeft = 0; wrap.scrollTop = 0; }], ['原始大小', () => applyZoom(1)]]) {
-        const button = document.createElement('button'); button.type = 'button'; button.textContent = label; button.addEventListener('click', action); zoomTools.append(button);
-    }
-    wrap.append(svg); container.append(zoomTools, wrap);
-    const connections = document.createElement('div'); connections.className = 'amin-relationship-connections';
-    if (focusId) for (const edge of graph.edges.filter(e => e.active)) {
-        const button = document.createElement('button'); button.type = 'button';
-        button.textContent = `${edge.from.name} → ${edge.to.name}：${edge.label || edge.type}`;
-        button.addEventListener('click', () => selectEdge(edge.index)); connections.append(button);
-    }
-    container.append(connections);
-    document.defaultView?.requestAnimationFrame?.(() => {
-        if (!wrap.isConnected) return;
-        const anchor = graph.nodes.find(node => node.id === focusId) ?? graph.nodes[0];
-        if (!anchor) return;
-        wrap.scrollLeft = Math.max(0, anchor.x - wrap.clientWidth / 2);
-        wrap.scrollTop = Math.max(0, anchor.y - 90);
-    });
+}
 
-    return { element: container, graph };
+// Layout is view state. Dragging nodes never edits or saves a relationship.
+export function drawGraph(container, value, view, focus, select) {
+    container.replaceChildren();
+    const doc = container.ownerDocument;
+    if (!doc.createElementNS || !value.nodes.length) return;
+    const all = value.nodes, limit = 64;
+    const nodes = all.slice(0, limit);
+    if (focus && !nodes.some(n => n.id === focus)) {
+        const chosen = all.find(n => n.id === focus);
+        if (chosen) nodes[limit - 1] = chosen;
+    }
+    if (all.length > limit) {
+        const note = doc.createElement('p');
+        note.textContent = '本图显示 ' + limit + ' / ' + all.length + ' 人，列表仍可查看全部。';
+        note.className = 'muted';
+        container.append(note);
+    }
+    const { width, height, positions } = layout(nodes, view.mode);
+    for (const [id, item] of view.positions) {
+        if (positions.has(id)) positions.set(id, { x: clamp(item.x, 46, width - 46), y: clamp(item.y, 22, height - 22) });
+    }
+    const scroll = doc.createElement('div');
+    scroll.style.cssText = 'overflow:auto;max-height:48dvh;max-width:100%;border-radius:12px;background:var(--paper)';
+    container.append(scroll);
+    function svg(parent, tag, attributes, text) {
+        const el = doc.createElementNS('http://www.w3.org/2000/svg', tag);
+        for (const [key, v] of Object.entries(attributes)) el.setAttribute(key, String(v));
+        if (text) el.textContent = text;
+        parent.append(el);
+        return el;
+    }
+    const graph = svg(scroll, 'svg', { viewBox: '0 0 ' + width + ' ' + height,
+        width: width * view.zoom, height: height * view.zoom, role: 'group', 'aria-label': '有向关系图' });
+    graph.style.cssText = 'display:block;margin:auto';
+    const lines = svg(graph, 'g', {});
+    const directions = new Map(), highlighted = new Set([focus]);
+    const pair = (a, b) => JSON.stringify([a, b]);
+    for (const e of value.edges) {
+        if (!positions.has(e.from) || !positions.has(e.to)) continue;
+        const key = pair(e.from, e.to);
+        if (!directions.has(key)) directions.set(key, { from: e.from, to: e.to, types: [] });
+        directions.get(key).types.push(e.type);
+        if (focus === e.from || focus === e.to) {
+            highlighted.add(e.from);
+            highlighted.add(e.to);
+        }
+    }
+    function arrows() {
+        lines.replaceChildren();
+        for (const { from, to, types } of directions.values()) {
+            const line = route(positions.get(from), positions.get(to), directions.has(pair(to, from)));
+            if (!line) continue;
+            const visible = !focus || focus === from || focus === to;
+            const color = focus === to ? 'var(--sub)' : 'var(--brand)';
+            const group = svg(lines, 'g', { opacity: visible ? 1 : 0.16 });
+            svg(group, 'title', {}, types.join('、'));
+            svg(group, 'path', { d: line.path, fill: 'none', stroke: color, 'stroke-width': 1.7 });
+            svg(group, 'polygon', { points: line.triangle, fill: color });
+        }
+    }
+    arrows();
+    nodes.forEach((node, i) => {
+        const name = node.name || '未命名', index = all.indexOf(node) + 1;
+        const g = svg(graph, 'g', { role: 'button', tabindex: 0, 'aria-label': '聚焦 ' + index + ' ' + name,
+            'aria-pressed': focus === node.id, opacity: !focus || highlighted.has(node.id) ? 1 : 0.42,
+            'data-testid': 'relationships-node-' + i });
+        const move = () => {
+            const p = positions.get(node.id);
+            g.setAttribute('transform', 'translate(' + p.x + ' ' + p.y + ')');
+        };
+        move();
+        g.style.cssText = 'touch-action:none;cursor:grab';
+        svg(g, 'title', {}, name);
+        svg(g, 'rect', { x: -42, y: -17, width: 84, height: 34, rx: 12,
+            fill: node.id === focus ? 'var(--mint)' : 'var(--card)', stroke: 'var(--brand)' });
+        const chars = Array.from(name);
+        svg(g, 'text', { 'text-anchor': 'middle', y: 4, 'font-size': 11, fill: 'var(--ink)' },
+            index + ' ' + (chars.length > 4 ? chars.slice(0, 4).join('') + '…' : name));
+        let start, dragged = false;
+        g.onpointerdown = e => {
+            if (e.button !== 0 || !graph.getScreenCTM?.()) return;
+            start = { x: e.clientX, y: e.clientY, original: positions.get(node.id) };
+            dragged = false;
+            g.setPointerCapture?.(e.pointerId);
+        };
+        g.onpointermove = e => {
+            if (!start) return;
+            const matrix = graph.getScreenCTM();
+            if (!matrix || !matrix.a || !matrix.d) return;
+            const x = e.clientX - start.x, y = e.clientY - start.y;
+            if (!dragged && Math.hypot(x, y) < 4) return;
+            const p = { x: clamp(start.original.x + x / matrix.a, 46, width - 46),
+                y: clamp(start.original.y + y / matrix.d, 22, height - 22) };
+            if ([...positions].some(([id, q]) => id !== node.id && Math.abs(p.x - q.x) < 92 && Math.abs(p.y - q.y) < 46)) return;
+            dragged = true;
+            view.positions.set(node.id, p);
+            positions.set(node.id, p);
+            move();
+            arrows();
+        };
+        g.onlostpointercapture = g.onpointercancel = g.onpointerup = () => { start = null; };
+        g.onclick = () => { if (!dragged) select(node.id); dragged = false; };
+        g.onkeydown = e => {
+            if (e.key !== 'Enter' && e.key !== ' ') return;
+            e.preventDefault();
+            select(node.id);
+        };
+    });
 }

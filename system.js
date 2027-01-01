@@ -1,0 +1,96 @@
+import { catalog, contracts } from './catalog.js';
+import { createDirectory } from './core/directory.js';
+import { openSession } from './core/session.js';
+import { createStorage } from './core/storage.js';
+import { bindServices, watchTavern } from './host/tavern.js';
+import { createFloors } from './host/floors.js';
+import { watchPrompts } from './host/prompts.js';
+import { createShell } from './ui/shell.js';
+
+export function startPlatform({ document, getContext, surface, preview = false,
+    storage = createStorage(), directory = createDirectory(catalog, contracts), channel } = {}) {
+    let disposed = false, session, active, life, pending;
+    const drafts = new Map();
+    const sessions = new Map();
+    const shell = createShell({ document, directory, preview,
+        retry: () => watcher.reload(),
+        getLatestFloor: id => floors.latest(id),
+        exportRaw: () => storage.raw(active.key, life.signal),
+    });
+    const floors = createFloors(document, surface, shell.openApp, error => {
+        shell.show();
+        shell.report({ text: error.message, error: true });
+    });
+    function changed() {
+        if (!session || disposed) return;
+        try {
+            const { apps } = session.snapshot();
+            floors.reset(active, apps, session.appearance?.());
+            shell.changed();
+        } catch (error) {
+            if (error.code !== 'EXPIRED') shell.report({ text: '更新界面失败，请重新打开。', error: true });
+        }
+    }
+    function transition(next) {
+        if (!next || next.key !== active?.key || next.reason === 'chat') sessions.clear();
+        session = null;
+        life?.abort();
+        const task = life = new AbortController();
+        active = next;
+        if (disposed) return;
+        floors.reset(null);
+        shell.setScope(next, null, task.signal);
+        if (!next) return;
+        if (!drafts.has(next.key)) drafts.set(next.key, new Map());
+        pending = openSession({
+            scope: next, storage, directory, contracts, signal: task.signal, drafts: drafts.get(next.key),
+            confirm: shell.confirm, bindServices, changed, openApp: shell.openApp, sessions,
+            report: notice => { if (!task.signal.aborted) shell.report(notice); },
+            committed(key, token) {
+                try { channel?.postMessage({ key, token }); } catch { /* storage still checks versions */ }
+            },
+        }).then(ready => {
+            if (task.signal.aborted) return;
+            next.assertActive();
+            session = ready;
+            shell.setScope(next, session, task.signal);
+            changed();
+            if (next.completed) void ready.afterReply().catch(error => {
+                if (!task.signal.aborted) shell.report({ error: true, text: '本楼分析未启动。' + error.message });
+            });
+            return ready;
+        }).catch(error => {
+            if (!task.signal.aborted) shell.setScope(next, null, task.signal, error);
+        });
+    }
+    const watcher = watchTavern(getContext, transition);
+    const prompts = watchPrompts({
+        getContext, current: () => active,
+        async provide(request) {
+            const ready = session ?? await pending;
+            if (!ready || request.scope !== active || !ready.hasPrompts()) return null;
+            return ready.materials({ signal: request.signal, excludeLast: request.excludeLast });
+        },
+        report: notice => { if (!disposed && active) shell.report(notice); },
+    });
+    if (channel) channel.onmessage = ({ data }) => {
+        if (active && active.key === data?.key && (!session || !session.isCurrent(data.token))) watcher.reload();
+    };
+    const ui = {
+        open: () => shell.show(), close: () => shell.hide(),
+        openApp: id => shell.openApp(id),
+        dispose() {
+            if (disposed) return;
+            disposed = true;
+            prompts.dispose();
+            watcher.dispose();
+            shell.dispose();
+            floors.dispose();
+            drafts.clear();
+            channel?.close();
+            void storage.close?.();
+        },
+    };
+    watcher.start();
+    return ui;
+}

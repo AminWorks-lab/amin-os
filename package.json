@@ -1,10 +1,14 @@
 {
-  "name": "amin-os",
-  "version": "0.30.0",
+  "name": "amin-os-platform",
+  "version": "0.7.0",
   "private": true,
   "type": "module",
   "scripts": {
-    "check": "node scripts/check.mjs",
-    "test": "node --test \"test/*.test.js\" \"apps/*/test/*.test.js\" \"apps/*/*.test.mjs\""
+    "test": "node --test \"tests/*.test.mjs\"",
+    "test:platform": "node --test \"tests/*.test.mjs\"",
+    "package:platform": "python scripts/package-platform.py"
+  },
+  "devDependencies": {
+    "jsdom": "24.1.3"
   }
 }

@@ -1,0 +1,42 @@
+#chat .amin-platform-actions,
+#chat .amin-platform-actions > .amin-platform-overflow {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    flex-wrap: wrap;
+    justify-content: flex-start;
+    min-width: 0;
+}
+#chat .amin-platform-actions {
+    margin: 0.45rem 0;
+}
+#chat .amin-platform-actions[data-align=center] { justify-content: center; }
+#chat .amin-platform-actions[data-align=end] { justify-content: flex-end; }
+#chat .amin-platform-actions > .amin-platform-overflow {
+    justify-content: inherit;
+    flex-basis: 100%;
+    padding: 0.4em 0;
+}
+#chat .amin-platform-actions > .amin-platform-overflow[hidden] { display: none; }
+#chat .amin-platform-actions button {
+    font: inherit;
+    font-size: max(12px, 0.84em);
+    color: inherit;
+    background: transparent;
+    border: 1px solid color-mix(in srgb, currentColor 22%, transparent);
+    border-radius: 999px;
+    padding: 0.32em 0.8em;
+    line-height: 1.5;
+    cursor: pointer;
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    touch-action: manipulation;
+}
+#chat .amin-platform-actions button:hover,
+#chat .amin-platform-actions .amin-platform-more[aria-expanded=true] {
+    background: color-mix(in srgb, currentColor 10%, transparent);
+}
+@media (pointer: coarse) {
+    #chat .amin-platform-actions button { min-height: 40px; }
+}

@@ -1,0 +1,136 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { defaults, definition, draftPrompt, validatePreferences, importSkills, exportSkills, removeGroup } from '../apps/effects/library.js';
+import { empty, validate, activation, launch, maintain, pending, settle, advance, reminders,
+    references, targets, applyTarget, mapText, state, describe, summary } from '../apps/effects/model.js';
+
+const skill = (props = {}) => ({ ...definition('skill', { title: '灯火', source: '夜间', text: '  原始\n正文  ' }),
+    rule: '只能看清近处', scope: '甲板\n舱内', ...props });
+const use = (s, props = {}) => ({ ...activation(s), target: '乙', user: '甲', notify: true, ...props });
+const active = (props = {}) => launch(empty(), skill(), use(skill(), props), 'record');
+const prefs = { ...defaults(), enabled: true };
+const charge = { interval: 10, app: 'amin.status', target: 'field', delta: '-3', scale: true };
+
+test('能力库跨聊天只导出所选定义，复制原文、规则和分组，重新分配标识', () => {
+    const library = { ...prefs, groups: [{ id: 'g', name: '夜' }], skills: [skill({ group: 'g' }), skill({ id: 'other', name: '不公开' })] };
+    const raw = exportSkills(library, ['skill']);
+    assert.doesNotMatch(raw, /不公开|enabled|limit/);
+    let n = 0;
+    const next = importSkills(defaults(), raw, () => 'n' + ++n);
+    assert.equal(next.enabled, false);
+    assert.equal(next.skills[0].original, skill().original);
+    assert.equal(next.skills[0].rule, skill().rule);
+    assert.equal(next.skills[0].group, next.groups[0].id);
+    assert.notEqual(next.skills[0].id, 'skill');
+    const removed = removeGroup(next, next.groups[0].id);
+    assert.equal(removed.skills[0].group, '');
+    assert.equal(removed.groups.length, 0);
+    assert.equal(validatePreferences(removed), true);
+    for (const invalid of ['{}','[',raw.replace('"icon"', '"__proto__"'),raw.replace('"targeted"', '"invalid"')])
+        assert.throws(() => importSkills(next, invalid, () => 'x'));
+    assert.throws(() => importSkills(next, raw, () => 'n1'), /重复/);
+    assert.throws(() => exportSkills({ ...prefs, skills:[skill({ deleted:true })] }, ['skill']));
+    assert.match(draftPrompt(skill(), '短一些'), /只能看清近处.*短一些/);
+});
+
+test('直接发动不隐含自己或所有人，指定目标不得留空，使用者及作用范围必填', () => {
+    for (const invalid of [{ target:' ' }, { user:'' }, { mode:'direct' }, { scope:'' }, { rule:' ' }, { scope:'船\n 船 ' }])
+        assert.throws(() => active(invalid));
+    const direct = active({ mode:'direct', target:'' });
+    assert.match(describe(direct), /无指定目标/);
+    assert.throws(() => maintain(direct,'record','transfer',{ target:'人' }));
+    assert.throws(() => launch(empty(), skill({ hidden:true }), use(skill()), 'rec'));
+    assert.throws(() => launch(empty(), skill({ deleted:true }), use(skill()), 'rec'));
+    assert.equal(validate(direct), true);
+    for (const x of [null, { ...direct, extra:1 }, { ...direct, clock:-1 },
+        { ...direct, effects:[...direct.effects,...direct.effects] }, { ...direct, effects:[{ ...direct.effects[0], notify:1 }] }])
+        assert.throws(() => validate(x));
+});
+
+test('规则快照与能力库、其他候选、分割结果互不污染，转让和解除可追溯', () => {
+    const source = skill();
+    const value = launch(empty(), source, use(source), 'record');
+    source.rule = '外部变化';
+    const modified = maintain(value,'record','adjust',{ rule:'分支规则' });
+    const moved = maintain(modified,'record','transfer',{ target:'丙' });
+    assert.equal(value.effects[0].target, '乙');
+    assert.equal(value.effects[0].skill.rule, skill().rule);
+    assert.match(moved.effects[0].history.at(-1), /乙 → 丙/);
+    for (const parts of [[],['甲板','舱内'],['甲板','甲板'],['未知']])
+        assert.throws(() => maintain(moved,'record','split',{ id:'new', parts }));
+    const split = maintain(moved,'record','split',{ id:'new', parts:['甲板'] });
+    assert.deepEqual(split.effects.map(r=>r.scope), ['舱内','甲板']);
+    const ended = maintain(split,'new','end');
+    assert.equal(ended.effects.length, 2);
+    assert.equal(references(ended).length, 1);
+    assert.throws(() => maintain(ended,'new','resume'));
+    assert.equal(maintain(ended,'new','remove').effects.length,1);
+    assert.match(summary(ended), /1 条生效/);
+    const mapped = mapText(value, x => x.replaceAll('甲','丙'));
+    assert.equal(mapped.effects[0].id, 'record');
+    assert.equal(mapped.effects[0].user, '丙');
+    assert.equal(value.effects[0].user, '甲');
+});
+
+test('双重明确授权，超限不截断，暂停不提供提醒，锁定时联动拒绝', () => {
+    assert.deepEqual(reminders(active(), defaults()), []);
+    assert.deepEqual(reminders(active({notify:false}), prefs), []);
+    assert.deepEqual(reminders(active(), { ...prefs, limit:'1' }), []);
+    const a = active({locked:false});
+    const paused = maintain(a,'record','pause');
+    assert.deepEqual(reminders(paused, prefs), []);
+    assert.deepEqual(targets(paused), []);
+    assert.deepEqual(targets(active()), []);
+    assert.equal(reminders(maintain(paused,'record','resume'),prefs).length, 1);
+    assert.doesNotMatch(reminders(a,prefs)[0].text, /原始/);
+    const edit = { id:targets(a)[0].id, before:skill().scope, after:'甲板', by:'联动' };
+    const b = applyTarget(a,edit);
+    assert.equal(b.effects[0].scope,'甲板');
+    assert.throws(() => applyTarget(b,edit));
+    assert.throws(() => applyTarget(active(),edit));
+    assert.throws(() => applyTarget(a,{ ...edit, by:{} }));
+    assert.throws(() => applyTarget(a,{ ...edit, id:'record.notify' }));
+});
+
+test('时限只看剧情分钟，授权场景分钟可阻止过期提醒，刷新不覆写快照', () => {
+    const s = skill({ policy:'refresh', duration:'20' });
+    assert.throws(() => launch(empty(),s,use(s),'one'), /时钟/);
+    const a = launch(advance(empty(),0),s,use(s),'one');
+    assert.equal(reminders(a,prefs,19).length,1);
+    assert.equal(reminders(a,prefs,20).length,0);
+    const b = launch(advance(a,5),s,use(s),'two');
+    assert.equal(b.effects.length,1);
+    assert.equal(b.effects[0].until,25);
+    assert.equal(state(b.effects[0],25),'expired');
+    assert.throws(() => advance(b,4));
+    assert.throws(() => launch(b,s,use(s,{ rule:'不同规则' }),'three'), /快照/);
+});
+
+test('叠层、暂停前到期周期、结算重验与分割不复制消耗', () => {
+    const s = skill({ policy:'stack', cap:'2', duration:'40' });
+    const a = launch(advance(empty(),0),s,use(s),'one',charge);
+    const b = launch(a,s,use(s),'two',charge);
+    assert.throws(() => launch(b,s,use(s),'three',charge), /上限/);
+    const c = advance(b,21);
+    assert.equal(pending(c)[0].amount, '-12');
+    assert.throws(() => launch(c,s,use(s),'other',charge), /待结算/);
+    assert.throws(() => maintain(c,'one','split',{ id:'x', parts:['甲板'] }), /待结算/);
+    const paused = advance(maintain(c,'one','pause'),25);
+    assert.throws(() => maintain(paused,'one','remove'), /待结算/);
+    const selected = pending(paused);
+    assert.equal(selected[0].cycles,2);
+    assert.throws(() => settle(paused,[{ ...selected[0], amount:'100' }]));
+    assert.throws(() => settle(paused,[...selected,...selected]));
+    const paid = settle(paused,selected);
+    assert.throws(() => settle(paid,selected));
+    const once = pending(b,10);
+    const firstPaid = settle(b,once,10);
+    assert.throws(() => settle(firstPaid,once,20), /变化/);
+    const resumed = maintain(paid,'one','resume');
+    const split = maintain(resumed,'one','split',{ id:'split', parts:['甲板'] });
+    assert.equal(pending(split,33).length,0);
+    assert.equal(pending(split,100).length,1);
+    assert.equal(pending(split,100)[0].amount,'-6');
+    assert.equal(settle(split,pending(split,100),100).clock,100);
+    assert.equal(pending(paused)[0].cycles,2);
+});

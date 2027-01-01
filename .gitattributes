@@ -1,0 +1,2 @@
+# Keep reviewed package bytes unchanged across checkouts.
+* -text

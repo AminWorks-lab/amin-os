@@ -1,42 +1,344 @@
-const listeners=new Map();
-const events=Object.fromEntries(['GENERATION_AFTER_COMMANDS','CHAT_COMPLETION_PROMPT_READY','GENERATE_AFTER_COMBINE_PROMPTS','GENERATION_STOPPED','APP_INITIALIZED','CHAT_CHANGED','MESSAGE_SENT','MESSAGE_RECEIVED','MESSAGE_DELETED','MESSAGE_SWIPED','MESSAGE_UPDATED','GENERATION_ENDED','CHARACTER_MESSAGE_RENDERED'].map(x=>[x,x]));
-const state=name=>JSON.stringify({版本:1,项目:{玩家:{姓名:name,生命:{当前:76,最大:100},金币:128,背包:['地图','恢复药剂']},世界:{地点:'星港 · 观测站',时间:'黄昏',天气:'微雨'}}});
-const contexts=['a','b'].map((id,i)=>({id,integrity:'amin-preview-'+id,variables:{状态栏:state(i?'另一位旅人':'旅人')}}));let active=0;
-const settings={dynamicMapNamespace:'amin-preview-only',world_status_hud_v1:{floorButtons:true}};
-const ctx={characterId:0,characters:[{avatar:'amin-preview.png',name:'向导',data:{description:'星港的向导',extensions:{}}}],chatMetadata:contexts[0],chat:[{name:'旅人',is_user:true,mes:'我来到观测站。',extra:{}},{name:'向导',is_user:false,mes:'我们一起出发吧。',extra:{}}],name1:'旅人',name2:'向导',extensionSettings:settings,worldInfoSettings:{world_info:{globalSelect:['演示技能']}},powerUserSettings:{persona_description:'探索未知的旅人'},eventTypes:events,event_types:events,getCurrentChatId:()=>contexts[active].id,
-eventSource:{on(e,f){if(!listeners.has(e))listeners.set(e,new Set());listeners.get(e).add(f);},removeListener(e,f){listeners.get(e)?.delete(f);},async emit(e,...args){for(const f of listeners.get(e)??[])await f(...args);}},
-async saveMetadata(){},saveMetadataDebounced(){},saveSettingsDebounced(){},async saveChat(){},setExtensionPrompt(key,text){if(!['amin-os-persistent-effects','amin-os-information-panel'].includes(key))return;document.getElementById('preview-effects-prompt')?.replaceChildren(document.createTextNode(text));},async loadWorldInfo(){return {entries:{0:{uid:0,comment:'所有权（演示）',content:'所有权：持有者可声明目标特定层面的所有权。关系持续至主动解除或转让；当前指令变化不自动解除关系。死亡与继承按规则确认。'}}};},
-async generateRaw(request){await new Promise(r=>setTimeout(r,350));
-  if(request.systemPrompt?.includes('信息面板资料检索助手'))return JSON.stringify({queries:['向导','观测站']});
-  if(request.systemPrompt?.includes('信息面板资料整理助手'))return JSON.stringify({fields:[{category:'身份',label:'身份说明',value:'星港的向导',status:'known',sources:[{id:'card:amin-preview.png:0',quote:'星港的向导'}]},{category:'能力',label:'星语资质',value:'能理解星辰低语',status:'invented',sources:[]},{category:'档案',label:'年龄',value:'未查到',status:'unknown',sources:[]}]});
-  if(request.systemPrompt?.includes('信息面板模拟推演助手'))return JSON.stringify({summary:'模拟：新增职业可能需要配套经历。尚未应用。',proposals:[{category:'经历',label:'学习记录',value:'曾在星港学习星象学',reason:'为新增能力提供履历基础'}]});
-  if(request.systemPrompt?.includes('持续效果规则编辑助手'))return '适用范围：仅对已确认目标和指定层面生效。\n持续：直到主动解除或转让。\n指令变更不解除所有权关系。\n死亡及继承：依原规则人工确认。';
-  if(request.systemPrompt?.includes('作者与编剧'))return JSON.stringify(['下一幕让队伍抵达观测站，发现地图与真实地形不符；围绕是否继续前进产生分歧，结尾留下站内传来的求救信号。','安排向导隐瞒一段与观测站有关的经历，通过旧物揭示线索；暂不揭露全部真相，以队伍的信任危机推动后续。','放缓节奏，让队伍在山脚整理补给，通过共同解决小问题建立默契；以远处异常的星光为下一幕埋下伏笔。']);
-  if(request.systemPrompt?.includes('回复拟稿助手'))return JSON.stringify(['“那就出发吧。”我跟上她，沿着旧路向山脊走去。','“你来过这里多少次？”我望向观测站，放慢了脚步。','我把地图展开，仔细核对通往山顶的另一条路线。']);
-  if(request.systemPrompt?.includes('状态')||request.prompt?.includes('状态栏'))return state('旅人');
-  const {createDemoDocument}=await import('./apps/map/src/core/demo.js');return JSON.stringify(createDemoDocument());
-}};
-// Native route fixtures are local simulations, never real host/API requests.
-ctx.mainApi='openai';
-ctx.getPresetManager=()=>({getSelectedPresetName:()=> '演示酒馆预设（模拟）'});
-ctx.generateQuietPrompt=({quietPrompt})=>ctx.generateRaw({systemPrompt:quietPrompt,prompt:quietPrompt});
-ctx.ConnectionManagerRequestService={getSupportedProfiles:()=>[{id:'demo-profile',name:'演示连接（模拟）',api:'openai',model:'demo',preset:'演示参数预设'}],async sendRequest(_id,messages){return {content:await ctx.generateRaw({systemPrompt:messages[0]?.content,prompt:messages.map(m=>m.content).join('\n')})};}};
-globalThis.SillyTavern={getContext:()=>ctx};
-// Demo chats carry an initialized Amin story state (blank modules plus the demo world state), like a chat set up in 存档与历史 → 剧情存储.
-const {emptyState,validateState,STATE_KEY}=await import('./apps/story-state/schema.js');
-const storyState=status=>{const value=emptyState();value.modules.status=status==null?null:JSON.parse(status);return validateState(value);};
-for(const chat of contexts)chat[STATE_KEY]=storyState(chat.variables.状态栏);
-document.getElementById('preview-switch').onclick=()=>{active=1-active;ctx.chatMetadata=contexts[active];ctx.chat=ctx.chat.map(m=>({...m,extra:{}}));ctx.eventSource.emit(events.CHAT_CHANGED);};
-document.getElementById('preview-group').onclick=()=>{ctx.groupId=ctx.groupId?undefined:'preview-group';ctx.groups=[{id:'preview-group',members:['amin-preview.png']}];ctx.eventSource.emit(events.CHAT_CHANGED);};
-document.getElementById('preview-empty').onclick=()=>{delete ctx.chatMetadata.variables.状态栏;ctx.chatMetadata[STATE_KEY]=storyState(null);ctx.eventSource.emit(events.CHAT_CHANGED);};
-document.getElementById('preview-send').onclick=async()=>{const input=document.getElementById('send_textarea'),text=input.value.trim();if(!text)return;const index=ctx.chat.length;ctx.chat.push({name:ctx.name1,is_user:true,mes:text,extra:{}});const row=document.createElement('article');row.className='mes';row.setAttribute('mesid',index);const block=document.createElement('div');block.className='mes_block';const name=document.createElement('small');name.textContent=ctx.name1;const body=document.createElement('div');body.className='mes_text';body.style.whiteSpace='pre-wrap';body.textContent=text;block.append(name,body);row.append(block);document.getElementById('chat').append(row);input.value='';input.dispatchEvent(new Event('input',{bubbles:true}));await ctx.eventSource.emit(events.MESSAGE_SENT,index);await ctx.eventSource.emit(events.CHARACTER_MESSAGE_RENDERED,index);};
-const testButton=document.createElement('button');testButton.textContent='预览本轮持续提醒';testButton.onclick=()=>ctx.eventSource.emit(events.GENERATION_AFTER_COMMANDS,'normal',{},false);const prompt=document.createElement('pre');prompt.id='preview-effects-prompt';document.body.append(testButton,prompt);
-// Preview-only in-memory transport. Never installed into the actual host entry point.
-const {initializeAI}=await import('./ai/service.js');
-initializeAI(localStorage,settings.dynamicMapNamespace,{
- resolveConnection:async c=>({...c,enabled:true,baseUrl:'https://preview.invalid/v1',model:'demo'}),
- fetchImpl:async(_url,options)=>{const body=JSON.parse(options.body);if(options.signal.aborted)throw Error('预览已取消');const content=await ctx.generateRaw({systemPrompt:body.messages[0].content,prompt:body.messages.map(m=>m.content).join('\n')});return {ok:true,json:async()=>({choices:[{message:{content},finish_reason:'stop'}]})};}
-});
+// This host is excluded from the installable extension. It never sends a request.
+const rooms = {
+    a: { label: '甲 · 车站', opener: '我们还有多久出发？', replies: [
+        '林岚收起车票。“还有十分钟，去三号站台吧。”', '广播忽然响起。“列车晚点了，要不要去楼下等？”'] },
+    b: { label: '乙 · 书房', opener: '你上次看的那本书在哪里？', replies: [
+        '她指了指书架。“靠窗的第二排，夹着一片银杏叶。”', '“我把书借给朋友了。”林岚从桌上拿起一本笔记。'] },
+    g: { label: '群聊 · 海边', opener: '我们今天走哪条路？', replies: [
+        '阿澈看了一眼潮汐表。“沿着灯塔往北走吧。”', '“去码头等船怎么样？”林岚摊开了地图。'] },
+    t: { label: '车票 · 读档示例', opener: '我带了一百元。今天的末班车还赶得上吗？', replies: [
+        '林岚和我一起上了车。我花了三十元买票，她把靠窗的位置让给了我。',
+        '广播说末班车停运了。林岚向我道别，我把没花出去的钱放回口袋。'] },
+    j: { label: '港口 · 联动示例', opener: '我们从钟楼出发。我带了 100 元，船票还买得到吗？', replies: [
+        '我花了30元买了一张船票。林岚在钟楼旁等我。',
+        '售票处已经关门，我没买票。林岚指了指大钟，提议明天再来。'] },
+};
+const element = id => document.getElementById(id);
+const eventTypes = Object.fromEntries(['CHAT_CHANGED', 'MESSAGE_SENT', 'MESSAGE_SWIPED', 'APP_READY',
+    'MESSAGE_EDITED', 'MESSAGE_UPDATED', 'MESSAGE_RECEIVED', 'MESSAGE_SWIPE_DELETED', 'MESSAGE_DELETED',
+    'GENERATION_STARTED', 'GENERATION_STOPPED', 'GENERATION_ENDED', 'GENERATION_AFTER_COMMANDS',
+    'GENERATE_AFTER_DATA', 'WORLD_INFO_ACTIVATED']
+    .map(name => [name, name]));
+const wrapped = new Map();
+const eventSource = {
+    on(name, fn) {
+        if (!wrapped.has(name)) wrapped.set(name, new Set());
+        wrapped.get(name).add(fn);
+    },
+    removeListener(name, fn) { wrapped.get(name)?.delete(fn); },
+    emit(name, ...args) { return Promise.all([...(wrapped.get(name) ?? [])].map(fn => fn(...args))); },
+};
+let current;
+const ctx = {
+    aminPreview: true, user: { handle: 'isolated-preview' }, mainApi: 'openai',
+    name1: '我', powerUserSettings: { persona_description: '来自南岸的旅人，习惯随身携带纸笔。' },
+    maxContext: 16384, amountGen: 1000,
+    chatCompletionSettings: { openai_max_context: 16384, openai_max_tokens: 1000 },
+    characters: [
+        { name: '林岚', avatar: 'example.png', data: { description: '一位刚认识的旅人。', personality: '细心。',
+            extensions: { world: '旅行手册' } } },
+        { name: '阿澈', avatar: 'guest.png', data: { description: '喜欢徒步的朋友。' } },
+    ],
+    groups: [{ id: 'guests', name: '远足计划', members: ['example.png', 'guest.png'] }],
+    readPreviewWorld: async name => name === '旅行手册' ? { entries: {
+        0: { uid: 0, comment: '末班车', content: '列车还没有出发。' },
+        1: { uid: 1, comment: '灯塔', content: '码头北侧有一座白色的灯塔。' },
+    } } : null,
+    saveChat() { rooms[current].saved = structuredClone([{ chat_metadata: ctx.chatMetadata }, ...ctx.chat]); },
+    readPreviewChat() { return structuredClone(rooms[current].saved); },
+    extensionSettings: {}, eventTypes, eventSource,
+    getCurrentChatId: () => rooms[current].label,
+    async generateRaw({ prompt }) {
+        const origin = current;
+        if (prompt.startsWith('AminOS 剧情核对 v1')) {
+            const { reply, fields } = JSON.parse(prompt.split('\n').at(-1));
+            const events = [], ready = fields.find(f => f.usage === '仅可购入');
+            const count = fields.find(f => f.usage === '允许建议' && f.title.endsWith('行程 · 人数'));
+            if (ready && reply.startsWith('我花了30元买了一张船票。')) {
+                events.push({ quote: '我花了30元买了一张船票。', reason: '支付船票费用并收下船票',
+                    changes: [{ field: ready.field, purchase: { item: '船票', amount: '30.00', quantity: 1 } }] });
+            }
+            if (count && count.value !== '3' && reply === '行程 · 人数=3') {
+                events.push({ quote: reply, reason: '核对新人数', changes: [{ field: count.field, after: '3' }] });
+            }
+            await new Promise(resolve => setTimeout(resolve, 220));
+            return JSON.stringify({ events });
+        }
+        if (prompt.startsWith('按用户说明和所选资料为剧情应用首次建档')) {
+            const list = JSON.parse(prompt.split('\n').find(row => row.startsWith('应用：')).slice(3));
+            return JSON.stringify({ items: list.map(row => ({ owner: row.owner, data: row.example })) });
+        }
+        if (!prompt.includes('草稿') && !prompt.includes('本次参考')) throw Error('本例没有模拟此类生成。');
+        const material = JSON.parse(prompt.split('\n').at(-1));
+        const draft = material.草稿;
+        const alternate = ctx.chat[1]?.swipe_id === 1;
+        const budget = material.本次参考?.find(item => item.项目.endsWith(' · 余额'))?.内容;
+        const money = /^\d{1,6}$/u.test(budget ?? '') ? '我把剩下的' + budget + '元收好。' : '';
+        await new Promise(resolve => setTimeout(resolve, 400));
+        const samples = {
+            j: ['我收好船票，朝钟楼旁的林岚招手。', '“到东港的路还有多远？”我问。', '我看了看时间，和她一起出发。'],
+            a: ['我先确认一下车次，免得跑错站台。', '“一起走吧。”我接过她手里的行李。', '我抬头望向电子屏，寻找最近的检票口。'],
+            b: ['我走向窗边，指尖拂过旧书脊。', '“那片叶子是你留下的吗？”', '我把灯调亮了一些，拉开书桌旁的椅子。'],
+            g: ['“潮涨之前能回来吗？”', '我给两个人递了水，朝北面望过去。', '不如先去码头看一看，再决定今天的路线。'],
+            t: alternate ? [money + '我看了一眼明天的班次。', '“路上小心，明天见。”', '我转身去问售票员还有没有别的路线。']
+                : [money + '我坐到窗边，向她道谢。', '“下一站到了，我来叫你。”', '我靠着车窗，看站台慢慢退到身后。'],
+        };
+        return JSON.stringify(samples[origin].map(s => draft ? draft + ' ' + s : s));
+    },
+};
+function response(name, swipes, stamp) {
+    return { name, mes: swipes[0], swipes: [...swipes], swipe_id: 0, send_date: stamp, extra: {},
+        swipe_info: swipes.map(() => ({ send_date: stamp, extra: {} })) };
+}
+function activate(reply, id) {
+    reply.swipe_id = id;
+    reply.mes = reply.swipes[id];
+    reply.send_date = reply.swipe_info[id].send_date;
+    reply.extra = structuredClone(reply.swipe_info[id].extra);
+}
+function render() {
+    const room = rooms[current];
+    element('who').textContent = (current === 'g' ? '远足计划' : '林岚') + ' · ' + room.label;
+    const rows = ctx.chat.map(({ name, mes, swipes, swipe_id }, index) => {
+        const row = document.createElement('article');
+        row.className = 'mes';
+        row.setAttribute('mesid', index);
+        const body = document.createElement('div'), title = document.createElement('small');
+        body.className = 'mes_block';
+        title.textContent = name + ' · 第 ' + (index + 1) + ' 楼';
+        if (swipes) {
+            const button = document.createElement('button');
+            button.className = 'choice';
+            button.textContent = '切换候选 ' + (swipe_id + 1) + '/' + swipes.length;
+            button.onclick = () => {
+                const reply = ctx.chat[index];
+                activate(reply, (reply.swipe_id + 1) % reply.swipes.length);
+                render();
+                eventSource.emit('MESSAGE_SWIPED', index);
+            };
+            body.append(button);
+        }
+        const text = document.createElement('div');
+        text.className = 'mes_text';
+        text.textContent = mes;
+        body.append(title, text);
+        row.append(body);
+        return row;
+    });
+    element('chat').replaceChildren(...rows);
+    element('rewind').disabled = ctx.chat.length <= 2;
+    element('regenerate').disabled = element('twin').disabled = !ctx.chat.at(-1)?.swipes;
+}
+function select(id) {
+    const room = rooms[id];
+    if (current) rooms[current].draft = element('send_textarea').value;
+    current = id;
+    element('ticket-help').hidden = id !== 't';
+    element('harbor-help').hidden = id !== 'j';
+    element('prompt-result').hidden = true;
+    element('prompt-result').querySelector('pre').textContent = '';
+    ctx.characterId = 0;
+    ctx.groupId = id === 'g' ? 'guests' : null;
+    ctx.chatMetadata = room.metadata ??= { integrity: 'sample-' + id };
+    ctx.chat = room.messages ??= [
+        { name: '我', mes: room.opener, is_user: true },
+        response(id === 'g' ? '阿澈' : '林岚', room.replies, 'opening'),
+    ];
+    for (const button of document.querySelectorAll('[data-room]')) {
+        button.setAttribute('aria-pressed', String(button.dataset.room === current));
+    }
+    element('send_textarea').value = room.draft || '';
+    element('sending').textContent = '填入后可编辑，发送由你决定';
+    render();
+    eventSource.emit('CHAT_CHANGED', ctx.getCurrentChatId());
+}
+
+// An opt-in example in a separate preview chat. Seed once through the same
+// version model and atomic transaction as the editors. Never re-seed changes.
+async function prepareTicket() {
+    const room = rooms.t;
+    const [{ describeChat }, { selection }, { createStorage }, { apply, emptyGraph, encode, locate },
+        { uniqueId }, status, copies] = await Promise.all([
+        import('./host/tavern.js'), import('./host/selection.js'), import('./core/storage.js'),
+        import('./services/progress/model.js'), import('./core/guard.js'),
+        import('./apps/status/model.js'), import('./apps/copies/model.js'),
+    ]);
+    const reply = response('林岚', room.replies, 'opening');
+    const mock = { ...ctx, chat: [{ name: '我', mes: room.opener, is_user: true }, reply],
+        groupId: null, characterId: 0, chatMetadata: { integrity: 'sample-t' }, getCurrentChatId: () => room.label };
+    const { key } = describeChat(mock);
+    const storage = createStorage({ name: 'amin-os-platform-preview-v1' });
+    try {
+        const before = await storage.load(key);
+        if (before.revision) return;
+        const next = { ...structuredClone(before), revision: 1, token: uniqueId() };
+        const S = 'amin.status', C = 'amin.copies';
+        for (const id of [S, C, 'amin.writing', 'amin.reading']) next.apps[id] = { instance: uniqueId(), enabled: true };
+        const models = new Map([[S, { ...status, schema: 1 }], [C, { ...copies, schema: 1 }]]);
+        let graph = emptyGraph(key);
+        const path = () => selection({ context: () => mock, assertActive() {} }).tokens;
+        function save(tokens, owner, job) {
+            graph = apply(graph, tokens, owner, models, { ...job, head: locate(graph, tokens).head });
+        }
+        function checkpoint(tokens, balance, person, journey) {
+            save(tokens, S, { type: 'edit', value: { groups: [{ id: 'trip', title: '行程', fields: [
+                { id: 'money', name: '余额', type: 'number', value: balance },
+            ] }] } });
+            save(tokens, C, { type: 'edit', value: { items: [
+                { id: 'friend', title: '林岚', kind: 'character', text: person, origin: null, baseline: null },
+                { id: 'train', title: '末班车', kind: 'world', text: journey, origin: null, baseline: null },
+            ] } });
+        }
+        const start = path().slice(0, 1);
+        checkpoint(start, '100', '初识', '未发车');
+        save(start, S, { type: 'pin', title: '出发前' });
+        checkpoint(path(), '70', '同行', '已发车');
+        activate(reply, 1);
+        checkpoint(path(), '100', '道别', '停运');
+        const payload = encode(graph, key, models);
+        next.progress = payload.meta;
+        await storage.commit(before, next, () => {}, undefined, { ...payload, previous: undefined });
+    } finally { await storage.close(); }
+}
+async function prepareHarbor() {
+    const room = rooms.j;
+    const [{ describeChat }, { selection }, { createStorage }, { apply, emptyGraph, encode, locate }, { uniqueId },
+        status, copies, { createSheet }, { defaults }, inventory, map, scene, { harbor }, effects, library] = await Promise.all([
+        import('./host/tavern.js'), import('./host/selection.js'), import('./core/storage.js'),
+        import('./services/progress/model.js'), import('./core/guard.js'),
+        import('./apps/status/model.js'), import('./apps/copies/model.js'), import('./apps/copies/tree.js'),
+        import('./apps/copies/rules.js'), import('./apps/inventory/model.js'), import('./apps/map/model.js'),
+        import('./apps/scene/model.js'), import('./apps/map/sample.js'), import('./apps/effects/model.js'),
+        import('./apps/effects/library.js'),
+    ]);
+    const mock = { ...ctx, chat: [{ name: '我', mes: room.opener, is_user: true }], groupId: null, characterId: 0,
+        chatMetadata: { integrity: 'sample-j' }, getCurrentChatId: () => room.label };
+    const { key } = describeChat(mock);
+    const storage = createStorage({ name: 'amin-os-platform-preview-v1' });
+    try {
+        const before = await storage.load(key);
+        if (before.revision) return;
+        const next = { ...structuredClone(before), revision: 1, token: uniqueId(), preferences: {} };
+        const models = new Map();
+        const tokens = selection({ context: () => mock, assertActive() {} }).tokens;
+        let graph = emptyGraph(key);
+        function save(id, model, value) {
+            models.set(id, { ...model, schema: 1 });
+            graph = apply(graph, tokens, id, models, { type: 'edit', value, head: locate(graph, tokens).head });
+        }
+        save('amin.status', status, { groups: [{ id: 'trip', title: '行程', fields: [
+            { id: 'travelers', name: '人数', type: 'number', value: '2' },
+        ] }] });
+        const atlas = harbor(uniqueId);
+        save('amin.map', map, atlas);
+        const here = map.currentLocation(atlas), world = scene.empty();
+        const town = { ...scene.place('clocktower', here.name), nodeId: here.id, mapId: here.mapId, share: true,
+            description: '钟楼旁就是售票处。', weather: '晴朗，海风微凉。', people: '我，林岚' };
+        Object.assign(world, { clock: 510, shareClock: true, places: [town], current: town.id });
+        save('amin.scene', scene, world);
+        save('amin.inventory', inventory, inventory.transact(inventory.empty(),
+            { type: 'account', id: 'cash', amount: '100.00', data: { owner: '我', name: '钱包', unit: '元' } }));
+        const panel = (id, title, kind, text) => ({ id, title, kind, text, origin: null, baseline: null,
+            sheet: createSheet(text, uniqueId) });
+        const items = [
+            panel('guide', '林岚', 'character', '林岚=[\n性格:[\n喜好：海风\n]\n外貌:[\n衣服：蓝色风衣\n]\n]'),
+            panel('shore', '东港', 'world', '东港=[\n航线:[\n状态：通航\n]\n]'),
+        ];
+        save('amin.copies', copies, { items });
+        next.preferences['amin.copies'] = { version: 1,
+            value: { panels: items.map(item => ({ ...defaults(item), enabled: true })) } };
+        const skill = { ...library.definition('bird', { title: '听懂鸟语', source: '旅人手册', text: '听懂海鸟的对话' }),
+            mode: 'direct', rule: '使用者能听懂身边海鸟的叫声。', scope: '沿海驿路', condition: '离开海岸' };
+        const skills = { ...library.defaults(), skills: [skill] };
+        library.validatePreferences(skills);
+        next.preferences['amin.effects'] = { version: 1, value: skills };
+        save('amin.effects', effects, effects.launch(effects.empty(), skill,
+            { ...effects.activation(skill), user: '我', target: '', notify: true }, 'seagulls'));
+        graph = apply(graph, tokens, 'amin.status', models, { type: 'pin', head: locate(graph, tokens).head, title: '购票前' });
+        for (const id of ['amin.linkage', ...models.keys(), 'amin.writing', 'amin.reading']) {
+            next.apps[id] = { instance: uniqueId(), enabled: true };
+        }
+        const payload = encode(graph, key, models);
+        next.progress = payload.meta;
+        await storage.commit(before, next, () => {}, undefined, { ...payload, previous: undefined });
+    } finally { await storage.close(); }
+}
+let roomRequest = 0;
+for (const button of document.querySelectorAll('[data-room]')) button.onclick = async () => {
+    const id = button.dataset.room, request = ++roomRequest;
+    const error = element('example-error');
+    error.hidden = true;
+    try {
+        if (id === 't') await prepareTicket();
+        if (id === 'j') await prepareHarbor();
+        if (request !== roomRequest) return;
+        select(id);
+        if (id === 't' || id === 'j') globalThis.AminOSPlatform?.open();
+    } catch {
+        if (request !== roomRequest) return;
+        error.textContent = '当前浏览器暂时无法打开示例，请检查本机存储后重试。其他聊天仍可使用。';
+        error.hidden = false;
+    }
+};
+element('send').onclick = () => {
+    const input = element('send_textarea');
+    if (!input.value.trim()) return;
+    ctx.chat.push({ name: '我', is_user: true, mes: input.value });
+    input.value = '';
+    element('sending').textContent = '仅在本次示例中发送';
+    render();
+    eventSource.emit('MESSAGE_SENT', ctx.chat.length - 1);
+};
+element('show').onclick = () => globalThis.AminOSPlatform?.open();
+async function preparePrompt(type) {
+    const id = current, rows = ctx.chat, seq = roomRequest, host = element('prompt-result');
+    const opts = {};
+    await eventSource.emit('GENERATION_STARTED', type, opts, false);
+    if (id !== current || seq !== roomRequest) return false;
+    await eventSource.emit('GENERATION_AFTER_COMMANDS', type, opts, false);
+    const prompt = rows.slice(0, type === 'swipe' ? -1 : undefined).map(row =>
+        ({ role: row.is_user ? 'user' : 'assistant', content: row.mes }));
+    const data = { type, prompt };
+    await eventSource.emit('GENERATE_AFTER_DATA', data, false);
+    if (id !== current || seq !== roomRequest || rows !== ctx.chat) return false;
+    const additions = data.prompt.filter(row => row.role === 'system').map(row => row.content);
+    host.hidden = false;
+    host.querySelector('pre').textContent = additions.join('\n') || '本次没有附加资料。';
+    return true;
+}
+element('advance').onclick = async () => {
+    if (!await preparePrompt('normal')) return;
+    const next = current === 'a' ? ['“车票三十元，我们一起上车吧。”', '“停运了，改天再见吧。”']
+        : current === 'j' ? ['行程 · 人数=3', '林岚对我说：“只有我们两个人。”']
+        : current === 'b' ? ['她取下那本书，递了过来。', '那本书被夹在两本词典中间。']
+            : ['我们赶在涨潮前到了灯塔。', '我们坐上了去小岛的渡船。'];
+    ctx.chat.push(response('林岚', next, 'step-' + ctx.chat.length));
+    render();
+    eventSource.emit('MESSAGE_RECEIVED', ctx.chat.length - 1);
+    eventSource.emit('GENERATION_ENDED', ctx.chat.length);
+};
+async function appendCandidate(twin) {
+    const reply = ctx.chat.at(-1);
+    if (!reply?.swipes) return;
+    if (!await preparePrompt('swipe')) return;
+    const i = reply.swipes.length;
+    reply.swipes.push(twin ? reply.mes : '另一种走向 · ' + (i + 1) + '。林岚想了想，决定再等一会儿。');
+    reply.swipe_info.push(twin ? structuredClone(reply.swipe_info[reply.swipe_id])
+        : { send_date: 'regenerated-' + i, extra: {} });
+    activate(reply, i);
+    render();
+    eventSource.emit('MESSAGE_SWIPED', ctx.chat.length - 1);
+    eventSource.emit('MESSAGE_RECEIVED', ctx.chat.length - 1, 'swipe');
+    eventSource.emit('GENERATION_ENDED', ctx.chat.length);
+}
+element('regenerate').onclick = () => appendCandidate(false);
+element('twin').onclick = () => appendCandidate(true);
+element('rewind').onclick = () => {
+    if (ctx.chat.length <= 2) return;
+    ctx.chat.pop();
+    render();
+    eventSource.emit('MESSAGE_DELETED', ctx.chat.length);
+};
+globalThis.SillyTavern = { getContext: () => ctx };
+select('a');
 await import('./index.js');
-// The host announces a loaded chat with CHAT_CHANGED; chat-lifecycle only accepts a chat after it.
-await ctx.eventSource.emit(events.CHAT_CHANGED,ctx.getCurrentChatId());
