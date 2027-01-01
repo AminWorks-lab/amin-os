@@ -69,7 +69,7 @@ def preview(entries):
                         '<script type="importmap">' + json.dumps({'imports': urls}) +
                         '</script><script type="module">import "amin-preview/preview.js";</script>')
     page = page.replace('<head>', """<head>
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' data:; style-src 'unsafe-inline' data:; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">""")
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' data:; style-src 'unsafe-inline' data:; img-src data: blob:; media-src blob:; connect-src 'none'; base-uri 'none'; form-action 'none'">""")
     target = DIST / (BASENAME + '-preview.html')
     target.write_text(page, encoding='utf-8')
     print(target, target.stat().st_size, 'bytes')

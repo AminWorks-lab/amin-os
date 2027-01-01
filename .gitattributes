@@ -1,2 +1,4 @@
 # Keep reviewed package bytes unchanged across checkouts.
 * -text
+# Existing scripts can use CRLF. Treat the CR as part of the line ending.
+*.js whitespace=cr-at-eol

@@ -19,7 +19,7 @@ export function record(id,kind,title) {
         chronicle:{draft:false},
         prior:{work:''}
     };
-    return {id,kind,title:title??('新'+kinds[kind]),body:'',time:'',source:[],share:false,...extra[kind]};
+    return {id,kind,title:title??('新'+kinds[kind]),body:'',time:'',source:[],share:false,tool:false,analysis:false,...extra[kind]};
 }
 function sourceCheck(list){
     need(Array.isArray(list) && list.length<=20,'来源上限为 20 条。');
@@ -37,7 +37,11 @@ export function validate(v) {
     for(const a of v.ignored){sourceCheck(a);need(a.length,'忽略范围不可为空。');}
     const all=new Map();
     for(const r of v.records) {
-        shape(r,Object.keys(record(r?.id,r?.kind)));
+        // Early v2 records only have share. Reading a save must not grant additional uses.
+        const complete={tool:false,analysis:false,...r};
+        shape(complete,Object.keys(record(r?.id,r?.kind)));
+        need(typeof complete.tool==='boolean' && typeof complete.analysis==='boolean' &&
+            !(r.draft && (complete.tool || complete.analysis)),'请检查工具和分析取材范围。');
         need(label(r.id) && !all.has(r.id),'档案标识无效或重复。');
         all.set(r.id,r);
         need(label(r.title) && text(r.body) && text(r.time,160) && typeof r.share==='boolean','请检查标题、时间与正文。');
@@ -121,7 +125,16 @@ function reference(r) {
     };
     return {id:r.id,title:kinds[r.kind]+' · '+r.title,text:[r.time,...info[r.kind],r.body].filter(Boolean).join(' · ') || r.title};
 }
-export function references(v) {return v.records.filter(active).map(reference);}
+export function references(v,prefs,purpose='tool') {
+    if(purpose!=='tool' && purpose!=='analysis')return [];
+    return v.records.filter(r=>active(r) && r[purpose]===true).map(reference);
+}
+export function personOverview(v,personId,prefs) {
+    const people=new Map(v.records.filter(r=>r.kind==='memory').map(r=>[r.id,r.person]));
+    return references(v,prefs,'tool').filter(row=>people.has(row.id)).map(({id,title,text})=>({
+        ref:id,kind:'memory',title:people.get(id)+' · '+title,text,subject:people.get(id)
+    }));
+}
 // Hook thresholds are one-based chat floors, independent of elapsed scene time.
 export function hookDue(r,floor) {
     return r.kind==='hook' && !r.resolved && Number.isSafeInteger(floor) && r.at>0 && r.at<=floor;
@@ -130,7 +143,22 @@ export function reminders(v,prefs,nowMinutes,floor) {
     return v.records.filter(r=>active(r) && r.share && (r.kind!=='hook' || hookDue(r,floor))).map(reference);
 }
 export function summary(v) {return v.records.length+' 条档案 · '+v.records.filter(r=>r.kind==='task' && r.status==='open').length+' 项进行中';}
-export function describe(v) {return [summary(v),...v.records.map(r=>[reference(r).title,r.draft?'待审核':'',reference(r).text].filter(Boolean).join(' · '))].join('\n');}
+function uses(r) {
+    return [r?.share&&'正文',r?.tool&&'工具',r?.analysis&&'分析'].filter(Boolean).join('、')||'关闭';
+}
+export function restoreNote(before,after) {
+    const old=new Map(before.records.map(r=>[r.id,r]));
+    const notes=[];
+    for(const r of after.records) {
+        const previous=old.get(r.id);
+        if(!previous && !r.tool)notes.push('新增 · '+reference(r).title+' · 取材 '+uses(r));
+        else if(previous && uses(previous)!==uses(r))notes.push('取材变化 · '+
+            reference(r).title+' · '+uses(previous)+' → '+uses(r));
+    }
+    if(notes.length>6)return [...notes.slice(0,6),'另有 '+(notes.length-6)+' 项，展开查看详情。'].join('\n');
+    return notes.join('\n');
+}
+export function describe(v) {return [summary(v),...v.records.map(r=>[reference(r).title,r.draft?'待审核':'取材 '+uses(r),reference(r).text].filter(Boolean).join(' · '))].join('\n');}
 export function mapText(v,map) {
     const next=structuredClone(v);
     for(const r of next.records) for(const k of ['title','body','time','work','person','origin','learnedAt','learnedFrom','reward','deadline'])
@@ -140,14 +168,33 @@ export function mapText(v,map) {
 export function targets(v,prefs){
     validate(v);
     const locked=new Set(prefs?.locked??[]);
-    return v.records.filter(r=>active(r) && !locked.has(r.id) && !r.receipt && r.kind!=='prior').flatMap(r=>{
+    const fieldsForEdit=v.records.filter(r=>active(r) && r.analysis===true && !locked.has(r.id) && !r.receipt && r.kind!=='prior').flatMap(r=>{
         const fields=[{id:r.id+':body',title:kinds[r.kind]+' · '+r.title,value:r.body,kind:'text'}];
         if(r.kind==='task')fields.push({id:r.id+':progress',title:r.title+' · 进度',value:String(r.progress),kind:'number',hint:'0–100 的整数，不自动发奖。'});
         return fields;
     });
+    const additions=['clue','task'].map(kind=>({
+        id:'add-'+kind,title:'新增'+kinds[kind],kind:'text',value:'',manualOnly:true,
+        hint:'仅根据本楼明确出现的新'+kinds[kind]+'填写 entry，形如 {"field":"F1","entry":{"title":"单行标题","body":"内容"}}。使用实际字段号，已有内容不要重复。需要手动确认。'
+    }));
+    return fieldsForEdit.concat(additions.filter(t=>!locked.has(t.id) && v.records.length<2000));
+}
+export function appendJournal(v,arg){
+    validate(v);
+    shape(arg,['id','kind','title','body','source']);
+    const {id,kind,title,body,source}=arg;
+    need(['clue','task'].includes(kind) && label(title) && text(body) && body.trim(),'仅支持有标题和正文的线索或任务。');
+    need(Array.isArray(source)&&source.length===1,'新增档案需提供当前一楼的依据。');
+    const refs=sourceOf(source);
+    need(!v.records.some(r=>r.kind===kind && r.title.trim()===title.trim() &&
+        (r.body.trim()===body.trim()||sameSource(r.source,refs))),'这条档案已经记录，请勿重复添加。');
+    const next=structuredClone(v);
+    next.records.unshift({...record(id,kind,title.trim()),body:body.trim(),source:refs});
+    validate(next);
+    return next;
 }
 export function applyTarget(v,edit,prefs){
-    const field=targets(v,prefs).find(t=>t.id===edit?.id);
+    const field=targets(v,prefs).find(t=>!t.manualOnly && t.id===edit?.id);
     need(field && edit.before===field.value && text(edit.after),'档案已修改、锁定或建议格式无效。');
     const next=structuredClone(v), i=field.id.lastIndexOf(':'), r=next.records.find(x=>x.id===field.id.slice(0,i));
     if(field.kind==='number'){
@@ -161,7 +208,7 @@ export function exportFile(v) {
     validate(v);
     // Export portable notes only. Never import another candidate's claim or source proof.
     const records=structuredClone(v.records.filter(r=>!r.draft));
-    for(const r of records){r.source=[];r.share=false;if(r.kind==='task')r.receipt='';}
+    for(const r of records){r.source=[];r.share=false;r.tool=false;r.analysis=false;if(r.kind==='task')r.receipt='';}
     return JSON.stringify({format:'amin.journal.v2',records},null,2);
 }
 export function importFile(v,raw,newId) {
@@ -175,7 +222,7 @@ export function importFile(v,raw,newId) {
     const ids=new Map(imported.records.map(r=>[r.id,newId()]));
     const next=structuredClone(v);
     for(const r of imported.records){
-        need(!r.draft && !r.source.length && !r.share && !r.receipt,'导入文件不能携带草稿、授权、来源楼层或领取记录。');
+        need(!r.draft && !r.source.length && !r.share && !r.tool && !r.analysis && !r.receipt,'导入文件不能携带草稿、授权、来源楼层或领取记录。');
         r.id=ids.get(r.id);
         if(r.taskId)r.taskId=ids.get(r.taskId);
         if(r.factId)r.factId=ids.get(r.factId);

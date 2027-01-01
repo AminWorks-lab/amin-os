@@ -1,6 +1,25 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createVoiceLibrary } from '../host/voice-library.js';
+import { createVoiceLibrary, verifyVoiceTarget } from '../host/voice-library.js';
+
+test('主库先核对账号再读取目标，仅返回音频版本，拒绝清除中或已换聊天', async () => {
+    const key = (kind, user, identity) => JSON.stringify([[kind, user], 'group', '12', '同名聊天', identity]);
+    const here = key('user', 'A', 'first'), other = key('user', 'A', 'second');
+    const loads = [];
+    let pending = false;
+    const storage = { async load(id) {
+        loads.push(id);
+        return { key: id, voiceEpoch: 'v2', preferences: { sensitive: true }, audioPending: pending };
+    } };
+    for (const id of [here, key('profile', 'A', 'x'), key('user', 'B', 'x'), 'malformed'])
+        await assert.rejects(verifyVoiceTarget(storage, here, id), { code: 'VOICE_EXPIRED' });
+    assert.deepEqual(loads, []);
+    assert.deepEqual(await verifyVoiceTarget(storage, here, other), { voiceEpoch: 'v2' });
+    pending = true;
+    await assert.rejects(verifyVoiceTarget(storage, here, other), { code: 'VOICE_EXPIRED' });
+    await assert.rejects(verifyVoiceTarget(storage, here, other, AbortSignal.abort()), { name: 'AbortError' });
+    assert.deepEqual(loads, [other, other]);
+});
 import { createVoiceService } from '../services/voice/index.js';
 
 function hanging() {

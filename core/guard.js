@@ -10,6 +10,11 @@ export function checkLive(signal) {
     ensure(!signal?.aborted, 'EXPIRED', '操作已经取消，或原聊天已切换。');
 }
 
+export function unfinished(memory) {
+    return Boolean(memory?.draft && memory.draft.dirty !== false ||
+        memory?.floorDrafts instanceof Map && [...memory.floorDrafts.values()].some(item => item && item.dirty !== false));
+}
+
 export function connect(signal, controller) {
     const abort = () => controller.abort();
     if (signal?.aborted) abort();

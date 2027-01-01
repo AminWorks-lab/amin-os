@@ -20,6 +20,22 @@ function fixture() {
     return { ctx, watch, current: () => history.at(-1), history, emit: (name, value) => ctx.eventSource.emit(name, value) };
 }
 
+test('TT 可原地重装同名聊天，重载与应用数据刷新、单楼事件使用不同的行身份范围', () => {
+    const { ctx, watch, current, emit } = fixture();
+    watch.start();
+    const first = current();
+    assert.equal(typeof first.chatLoad,'object');
+    emit('MESSAGE_EDITED',0);
+    assert.equal(current().chatLoad,first.chatLoad);
+    watch.reload();
+    assert.equal(current().chatLoad,first.chatLoad);
+    ctx.chat.splice(0,ctx.chat.length,...structuredClone(ctx.chat));
+    emit('CHAT_CHANGED',ctx.chatId);
+    assert.equal(current().key,first.key);
+    assert.notEqual(current().chatLoad,first.chatLoad);
+    watch.dispose();
+});
+
 test('同名角色、账号、群聊、聊天文件和宿主标识分别隔离，能识别编号 0', () => {
     const { ctx } = fixture();
     const key = change => describeChat({ ...ctx, ...change }).key;

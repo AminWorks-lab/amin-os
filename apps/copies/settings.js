@@ -1,4 +1,4 @@
-import { roles, methods, awareness, contrasts, how, sections, transfer, ruleFor, withRule } from './rules.js';
+import { roles, methods, awareness, contrasts, how, sections, transfer, ruleFor, withRule, privateCopies } from './rules.js';
 import { entries } from './tree.js';
 
 const summary = rule => [
@@ -33,6 +33,11 @@ export function settings(parent, ui) {
         const el = select(body, label, key, Object.entries(values), rule[key]);
         el.onchange = () => { rule[key] = el.value; };
     };
+    const privateIds = privateCopies(prefs);
+    const share = check(body, '允许其他工具按次选取本副本', 'share', !!privateIds && !privateIds.has(item.id));
+    share.disabled = !privateIds;
+    if (!privateIds) add(body, 'p', '副本共享设置无法识别，已暂停提供。', 'notice');
+    add(body, 'p', '普通工具可按次选取全文。剧情分析选取参考时只列允许提议且未锁定的字段。关闭后不能再选取本副本或读取已建关联。正文提示和剧情提议另行控制。', 'muted');
     bind('send', item.origin ? '本次生成提示中匹配并替换原文' : '将本资料附加到正文提示');
     if (item.kind === 'world' && item.origin) bind('fallback', '世界书未触发时允许另附一次');
     if (item.sheet) {
@@ -95,16 +100,24 @@ export function settings(parent, ui) {
     async function persist(target, next, title, explanation = '', copying = false) {
         const updated = withRule(prefs, next, target);
         let ask = '';
+        const sharing = share.checked;
+        if (!copying && privateIds) {
+            const blocked = new Set(privateIds);
+            if (sharing) blocked.delete(target.id);
+            else blocked.add(target.id);
+            updated.privateCopies = [...blocked];
+            ask += sharing ? '\n其他工具每次需手动勾选此副本' : '\n禁止其他工具选取此副本';
+        }
         if (remember && !copying) {
             const by = remember.checked ? ui.actor.value.trim() : (prefs?.ask?.by ?? '');
             updated.ask = { by, story:story.checked };
-            ask = '\n本聊天默认署名 · ' + (by || '无') + (story.checked ? ' · 优先显示填回' : '');
+            ask += '\n本聊天默认署名 · ' + (by || '无') + (story.checked ? ' · 优先显示填回' : '');
         }
         const data = JSON.stringify(next);
         const ok = await approve({ title, description: explanation || '仅更新本聊天的设置。资料正文仍需单独保存。',
             preview: target.title + '\n' + summary(next) + ask, accept: '保存设置' });
         if (!ok || !active()) return;
-        if (data !== JSON.stringify(next) || preferences.read().version !== snapshot.version ||
+        if (data !== JSON.stringify(next) || preferences.read().version !== snapshot.version || (!copying && sharing !== share.checked) ||
             (copying && other.value !== copying))
             throw Error('设置已变化，请重新打开并核对。');
         await preferences.write(updated, snapshot.version);

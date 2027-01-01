@@ -1,5 +1,20 @@
 import { liveLimit, liveSelection, visibleTiles, searchTask } from './home.js';
 
+// Never parse a truncated snippet, infer units or add only the rows which
+// happened to load. Integer arithmetic avoids introducing rounding errors.
+export function tileSummary(mode, rows, expected) {
+    if (!rows.length || mode === 'none') return '';
+    if (mode === 'count') return '可见 ' + rows.length + ' 项';
+    if (mode !== 'sum' || rows.length !== expected) return '';
+    const parts = rows.map(row => /^(-?)(\d{1,24})(?:\.(\d{1,12}))?$/.exec(row.text.trim()));
+    if (parts.some(part => !part)) return '';
+    const decimals = Math.max(...parts.map(part => part[3]?.length || 0));
+    const sum = parts.reduce((n, [,sign,whole,fraction='']) => n + BigInt(sign + whole + fraction.padEnd(decimals,'0')), 0n);
+    if (!decimals) return String(sum);
+    const raw = (sum < 0n ? -sum : sum).toString().padStart(decimals+1,'0');
+    return (sum < 0n ? '-' : '') + raw.slice(0,-decimals) + '.' + raw.slice(-decimals);
+}
+
 // A tile stores a reference only. Never carry a title, value or last result to
 // another view or treat a previous successful fetch as permission for a new one.
 export function livePanel(ui, session, prefs, active) {
@@ -19,15 +34,24 @@ export function livePanel(ui, session, prefs, active) {
         void task.run({ tiles: selected }, (request, signal) => session.tileData(request, signal), rows => {
             if (!active() || !panel.isConnected) return;
             const grid = box('desktop-grid');
-            for (const { index, app, title, text } of visibleTiles(selected, rows, session.snapshot().apps)) {
-                const node = button('live-' + index, title, () => openApp(app.id), 'desk-value');
+            const visible = visibleTiles(selected, rows, session.snapshot().apps);
+            for (const { index, app, title, text, key } of visible) {
+                const node = button('live-' + index, title, () => openApp(app.id, {focusId:key}), 'desk-value');
                 node.prepend(label(app.name, 'muted'));
                 node.append(element('strong', '', text));
                 node.title = [app.name, title, text].join('\n');
                 grid.append(node);
             }
             if (!grid.childElementCount) return;
-            panel.append(element('h3', 'desk-subtitle', '当前候选'), grid);
+            const heading = element('h3', 'desk-subtitle row', '当前候选');
+            const total = tileSummary(prefs.summaryMode, visible, prefs.live.length);
+            if (total) {
+                const caption = prefs.summaryName || (prefs.summaryMode === 'sum' ? '合计' : '');
+                const summary = label((caption ? caption + ' · ' : '') + total, 'badge');
+                summary.dataset.testid = 'live-summary';
+                heading.append(summary);
+            }
+            panel.append(heading, grid);
             panel.hidden = false;
         }, () => {
             if (!active() || !panel.isConnected) return;
@@ -46,6 +70,22 @@ export function editLive(ui, session, draft, items, section, select, signal, sav
     const { element, box, button, label, confirm } = ui;
     const area = section('资料磁贴');
     area.append(element('p', 'muted', '最多 6 项。保存后，每次打开桌面都会在本机读取当前候选的所选摘要。'));
+    const summary = box('desk-options'), name = element('label','field'), input = element('input');
+    input.dataset.testid = 'live-summary-name';
+    input.value = draft.summaryName;
+    input.maxLength = 18;
+    input.placeholder = '跟随汇总方式';
+    input.oninput = () => { draft.summaryName = input.value; };
+    name.append(label('汇总名称'),input);
+    const hint = element('p','muted','请只选同单位的纯数字。缺项或含文字时不显示合计。');
+    const setMode = mode => {
+        draft.summaryMode = mode;
+        hint.hidden = mode !== 'sum';
+        name.hidden = mode === 'none';
+    };
+    setMode(draft.summaryMode);
+    summary.append(select('汇总方式','live-summary-mode',{none:'不汇总',count:'可见项数',sum:'数字合计'},draft.summaryMode,setMode),name);
+    area.append(summary,hint);
     const rows = box('stack'), controls = box('row'), notice = element('p', 'muted');
     notice.setAttribute('role', 'status');
     const titles = new Map();

@@ -126,7 +126,9 @@ export function createPlayer({ speechSynthesis: synth, SpeechSynthesisUtterance:
             item.voice = voice;
             item.lang = voice.lang;
             item.rate = part.speed;
-            item.volume = part.volume;
+            // Service playback can amplify quiet recordings. Web Speech
+            // accepts 0–1 only, including automatic linked playback.
+            item.volume = Math.min(1, part.volume);
             current.item = item;
             item.onend = () => {
                 if (job !== current || current.item !== item) return;

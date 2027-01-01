@@ -58,3 +58,25 @@ test('真实骰子模型预览周期，余额不足不结算，充足时一次�
     assert.equal(effects.pending(value,35)[0].amount,'-9');
     assert.equal(dice.receipt(dice.empty(),commands[2].arg).actions.length,1);
 });
+
+test('固定检定回执跟随进度读档和候选隔离，分割和移除均不释放原检定',()=>{
+    const models=new Map([[owner,{ ...effects,schema:1 }]]);
+    const value=dice.empty();
+    value.rolls.push(dice.makeRoll(value,{mode:'dnd'},'check-d20',()=>17,10));
+    const [block]=dice.blocks(value);
+    const launch=(state,key)=>effects.launch(state,skill,{...use,scope:'船头\n船舱',command:block.text},key,null,[block]);
+    let graph=emptyGraph('chat');
+    const pathA=[sha256HexSync('A')],pathB=[sha256HexSync('B')];
+    const read=path=>content(graph,locate(graph,path).head,owner,effects);
+    const write=next=>{
+        graph=apply(graph,pathA,owner,models,{type:'edit',value:next,head:locate(graph,pathA).head});
+        const {meta,raw}=encode(graph,'chat',models);
+        graph=decode('chat',meta,raw,models);
+    };
+    write(launch(effects.empty(),'first'));
+    const split=effects.maintain(read(pathA),'first','split',{id:'child',parts:['船舱']});
+    write(effects.maintain(effects.maintain(split,'child','remove'),'first','remove'));
+    assert.equal(read(pathA).effects.length,0);
+    assert.throws(()=>launch(read(pathA),'second'),/重复/);
+    assert.equal(launch(read(pathB),'sibling').effects.length,1);
+});

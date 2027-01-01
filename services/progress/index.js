@@ -3,15 +3,17 @@ import { selection, identify, hydrate } from '../../host/selection.js';
 import { mountWorkspace, mountUnavailable } from '../../ui/progress.js';
 import { apply, applyBatch, comparison, content, decode, destination, encode, erase, findPin, locate, parts, receipts } from './model.js';
 import * as history from './history.js';
+import { sha256HexSync } from './digest.js';
+import { startBranch } from './branch.js';
 
-const verbs = { undo: '撤销上次修改', recover: '恢复历史版本', load: '读取存档' };
+const verbs = { undo: '撤销上次修改', rewind: '撤销本楼全部变化', recover: '恢复历史版本', load: '读取存档' };
 const actionLabels = { ...verbs, edit: '保存', erased: '已清除', restoreFile: '恢复文件中的进度' };
 const conflict = '其他操作已更新这份资料，请重新打开并核对。';
 
 // This service can see all retained participants for verification and atomic
 // restores. Each editor is given only its own copied fragment and host methods.
 export function createProgress({ scope, directory, storage, signal, confirm, drafts, current, commit,
-    checkpoints = () => ({}), setCheckpoints }) {
+    checkpoints = () => ({}), setCheckpoints, backups = () => [] }) {
     const models = new Map();
     const name = id => directory.get(id).manifest.name;
     const guard = () => { checkLive(signal); scope.assertActive(); };
@@ -41,20 +43,57 @@ export function createProgress({ scope, directory, storage, signal, confirm, dra
         return { graph: decode(scope.key, meta, raw, models), raw, meta };
     }
 
-    async function write(snapshot, graph, guard, dropPreferences) {
+    async function verified(owner, active) {
+        active();
+        const expected = current();
+        const checkDisk = async () => {
+            const stored = await storage.load(scope.key, signal);
+            active();
+            assertMeta(expected);
+            ensure(JSON.stringify(stored.progress) === JSON.stringify(expected), 'CONFLICT', conflict);
+        };
+        await checkDisk();
+        const snapshot = await read(owner, active);
+        await checkDisk();
+        return snapshot;
+    }
+
+    async function verify() {
+        guard();
+        const owner = Object.keys(current()?.owners ?? {})[0];
+        ensure(owner, 'EMPTY', '本聊天暂无已保存的进度。');
+        const { graph, meta } = await verified(owner, guard);
+        return { bytes: meta.bytes, pins: graph.pins.length, owners: Object.keys(graph.owners).length,
+            versions: graph.changes.length };
+    }
+
+    async function write(snapshot, graph, guard, dropPreferences, vault) {
         guard();
         const { raw, meta } = graph === null ? {} : encode(graph, scope.key, models);
         const expected = snapshot.meta;
         const verify = () => { guard(); assertMeta(expected); };
         verify();
-        await commit({ previous: snapshot.raw, raw, meta, uncertain: snapshot.uncertain, dropPreferences }, verify, () => {
+        await commit({ previous: snapshot.raw, raw, meta, uncertain: snapshot.uncertain, dropPreferences,
+            ...(vault ? { backups: vault } : {}) }, verify, () => {
             Object.assign(snapshot, { raw, graph, meta });
         });
     }
 
     async function clear(owner, active) {
         const snapshot = await read(owner, active);
-        await write(snapshot, erase(snapshot.graph, owner), active, owner);
+        let vault;
+        const previous = backups();
+        const ready = () => {
+            active();
+            ensure(JSON.stringify(previous) === JSON.stringify(backups()), 'CONFLICT', conflict);
+        };
+        if (previous.some(item => item.owners.includes(owner))) {
+            const { redact } = await import('./vault.js');
+            vault = await redact({ owner, index: previous, models, loadModels, active: ready, storage, scope, signal });
+        }
+        const graph = snapshot.graph.owners[owner] ? erase(snapshot.graph, owner) : snapshot.meta ? snapshot.graph : null;
+        ensure(vault || graph !== snapshot.graph && snapshot.meta, 'PROGRESS_OWNER', '找不到需要清除的进度资料。');
+        await write(snapshot, graph, ready, owner, vault);
     }
 
     // Internal read frame. Callers receive scoped projections, never these
@@ -113,12 +152,17 @@ export function createProgress({ scope, directory, storage, signal, confirm, dra
             await write(snapshot, updated, ready);
             return true;
         }
+        let cited;
         function cite(at, quote) {
             check();
             const row = scope.context().chat[ticket.end];
             ensure(row && !row.is_user && !row.is_system && Number.isSafeInteger(at) && at >= 0 &&
                 typeof quote === 'string' && quote.trim() && quote.length <= 1600 &&
                 row.mes.slice(at, at + quote.length) === quote, 'EXPIRED', '本楼原文已经变化，请重新分析。');
+            // Match host/selection.timeline's ancestry hash, once per immutable ticket.
+            cited ??= { floor: ticket.end + 1, candidate: ticket.tokens.at(-1),
+                revision: ticket.tokens.reduce((previous, token) => sha256HexSync(previous + '/' + token), '') };
+            return { ...cited };
         }
         return { entries, check, verify, submit, cite, key: ticket.key, head, label: ticket.label,
             receipts: receipts(graph, head), readOnly: ticket.readOnly };
@@ -147,7 +191,8 @@ export function createProgress({ scope, directory, storage, signal, confirm, dra
 
     // No data (including the list of field names) reaches the requesting app
     // until the user has picked exact rows in a system-owned dialog.
-    async function pick({ owners, receiver, floor, caller, check, matches, includeRef = false }) {
+    async function pick({ owners, receiver, floor, caller, check, matches, prefs, purpose = 'tool', includeRef = false,
+        clock = owners.find(id => directory.get(id).manifest.clock) }) {
         check();
         const ticket = selection(scope, floor);
         const active = () => { check(); ticket.assertActive(); };
@@ -164,10 +209,12 @@ export function createProgress({ scope, directory, storage, signal, confirm, dra
                 '其他窗口已修改应用或参考资料，请重新载入本聊天。');
         };
         const { head } = locate(graph, ticket.tokens);
+        const time = clock && models.get(clock);
+        const now = time?.minutes?.(content(graph, head, clock, time));
         const choices = owners.flatMap(id => {
             const codec = models.get(id);
             if (!codec.references) return [];
-            return codec.references(content(graph, head, id, codec)).map(row => ({
+            return codec.references(content(graph, head, id, codec), prefs?.(id), purpose, now).map(row => ({
                 owner: id, title: name(id) + ' · ' + row.title, text: row.text, ...(includeRef ? { ref: row.id } : {}),
             }));
         });
@@ -187,7 +234,7 @@ export function createProgress({ scope, directory, storage, signal, confirm, dra
         return { items: selected.map(i => ({ ...choices[i] })), assertActive: checkSelection, verify };
     }
 
-    async function open(owner, ctx, { floor, viewSignal } = {}) {
+    async function open(owner, ctx, { floor, viewSignal, beforeWrite, historyOwners } = {}) {
         const ticket = selection(scope, floor);
         const active = () => {
             guard();
@@ -218,17 +265,44 @@ export function createProgress({ scope, directory, storage, signal, confirm, dra
             const graph = snapshot.graph, position = positions(), revision = position.head;
             const ref = known(parts(graph, revision)[owner]);
             const saved = content(graph, revision, owner, model);
+            const included = historyOwners?.().filter(id => graph.owners[id]);
+            function describePin(version) {
+                if (!included) return model.summary(content(graph, version, owner, model));
+                const selected = parts(graph, version);
+                const lines = included.filter(id => selected[id] !== undefined).map(id => {
+                    const codec = models.get(id);
+                    const summary = String(codec.summary(content(graph, version, id, codec)) ?? '');
+                    return name(id) + ' · ' + (summary.length > 130 ? summary.slice(0, 130) + '…' : summary);
+                });
+                const others = Object.keys(selected).length - lines.length;
+                if (others) lines.push('另有 ' + others + ' 款未启用应用的保留资料');
+                return lines.join('\n') || '此处尚无已保存的资料';
+            }
+            let previousSaved = null;
+            if (directory.get(owner).manifest.showPrevious && revision >= 0 && ref !== null) {
+                // Follow only the successful edits that led to this head. A
+                // neighbouring version may belong to a different candidate.
+                for (let i = graph.changes[revision].before; i >= 0; i = graph.changes[i].before) {
+                    const prior = parts(graph, i)[owner];
+                    if (prior === ref) continue;
+                    if (prior !== undefined) previousSaved = content(graph, i, owner, model);
+                    break;
+                }
+            }
             const local = ticket.readOnly ? null : stash();
             const changed = !!local && JSON.stringify(local.value) !== JSON.stringify(saved);
             if (local && !changed) keep(null);
             return {
-                ...position, saved, ref, originalRef: local?.ref, draft: changed ? structuredClone(local.value) : null,
+                ...position, saved, previousSaved, ref, originalRef: local?.ref, draft: changed ? structuredClone(local.value) : null,
+                draftScope: { key: sha256HexSync(JSON.stringify([scope.key, ticket.key])),
+                    head: position.head, version: snapshot.meta?.digest ?? '' },
+                autoPoints: [...(graph.autoPoints ?? [])], retention: graph.retention ?? 10,
                 changedElsewhere: changed && local.ref !== ref, readOnly: ticket.readOnly, label: ticket.label,
                 canUndo: position.own && graph.changes[revision]?.action !== 'erased',
                 names: names(), bytes: snapshot.meta?.bytes || 0,
                 history: history.historyDetails(graph, name, snapshot.meta, ticket.tokens, scope.context().chat),
                 pins: graph.pins.slice().reverse().map(p => ({ id: p.id, title: p.title, when: p.when, note: p.note ?? '',
-                    version: p.version, summary: model.summary(content(graph, p.version, owner, model)) })),
+                    version: p.version, summary: describePin(p.version) })),
                 versions: graph.changes.map((entry, version) => ({
                     version, when: entry.when, title: entry.action === 'edit' ?
                         name(entry.owner) + ' · 保存' : entry.action === 'batch' ? entry.label : actionLabels[entry.action],
@@ -270,7 +344,9 @@ export function createProgress({ scope, directory, storage, signal, confirm, dra
                             job.type === 'recover' ? ' · 版本 ' + (to + 1) : '';
                         request = {
                             title: verbs[job.type] + label + '？',
-                            description: ticket.label + ' 的进度将一起恢复。保留修改前版本、聊天原文、原卡、原世界书、应用设置和授权。' +
+                            description: (job.type === 'rewind' ? '包括本楼手动编辑、联动和读档，回到' +
+                                (to < 0 ? '初始空白' : '楼前版本 ' + (to + 1)) + '。' : '') +
+                                ticket.label + ' 的进度将一起恢复。保留修改前版本、聊天原文、原卡、原世界书、应用设置和授权。' +
                                 '不会运行模型或联动。',
                             ...comparison(graph, job.head, graph, to, models, name),
                             accept: verbs[job.type],
@@ -284,6 +360,7 @@ export function createProgress({ scope, directory, storage, signal, confirm, dra
                 }
                 const ready = () => {
                     active();
+                    beforeWrite?.();
                     if (!['edit', 'unpin'].includes(job.type)) {
                         const dirty = [...drafts].find(([, app]) => app.memory.draft?.entries?.[ticket.key]);
                         ensure(!dirty, 'DIRTY', '“' + (dirty ? name(dirty[0]) : '') + '”出现了新的未保存编辑，请先处理。');
@@ -298,7 +375,38 @@ export function createProgress({ scope, directory, storage, signal, confirm, dra
             } finally { busy = false; }
         }
         return { read: readView, keep, run, check, verifySelection: ticket.assertActive,
+            async reload() {
+                check();
+                ensure(!busy, 'BUSY', '请等待上一次保存结束。');
+                busy = true;
+                try {
+                    const latest = await verified(owner, check);
+                    Object.assign(snapshot, latest);
+                    return readView();
+                } finally { busy = false; }
+            },
+            async branch(pin) {
+                check();
+                return startBranch({ scope, graph: snapshot.graph, models, pin, check, confirm, signal: viewSignal, drafts,
+                    verify: async () => {
+                        check();
+                        ensure(await storage.rawProgress(scope.key, viewSignal) === snapshot.raw, 'CONFLICT', conflict);
+                        check();
+                    } });
+            },
             checkpoints() { check(); return checkpoints(); },
+            backups() { check(); return backups(); },
+            async protect(action, options) {
+                check();
+                ensure(!ticket.readOnly && !busy, 'READ_ONLY', '请回到当前进度并等待保存结束。');
+                busy = true;
+                try {
+                    const result = await protect(action, options, active, viewSignal);
+                    if (result) Object.assign(snapshot, await read(owner, active));
+                    check();
+                    return result;
+                } finally { busy = false; }
+            },
             setCheckpoints(config) { check(); return setCheckpoints(config, check); },
             async restoreFile(file) {
                 check();
@@ -361,11 +469,15 @@ export function createProgress({ scope, directory, storage, signal, confirm, dra
                             return fn(...args);
                         }])));
                     const refs = ctx.references && { ...ctx.references,
+                        ...(ctx.references.people ? { people: opts => {
+                            view.check(); return ctx.references.people({ ...opts, floor: options.floor });
+                        } } : {}),
                         ...(ctx.references.resolve ? { resolve: (items, opts) => {
                             view.check(); return ctx.references.resolve(items, { ...opts, floor: options.floor });
                         } } : {}),
                         pick: opts => { view.check(); return ctx.references.pick({ ...opts, floor: options.floor }); } };
-                    release = mountWorkspace(root, { view, mountEditor: module.mountEditor,
+                    release = mountWorkspace(root, { view, mountEditor: module.mountEditor, focusId: options.focusId,
+                        historyVersion: options.historyVersion, historyOnly: options.historyOnly,
                         signal: life, confirm: ask, host, newId: uniqueId, name: name(owner),
                         preferences: ctx.preferences, references: refs, batch, floor: options.floor,
                         prompt: models.get(owner)?.reminders || models.get(owner)?.replacements ? ctx.prompt : null });
@@ -398,5 +510,30 @@ export function createProgress({ scope, directory, storage, signal, confirm, dra
         return restoreProgress({ file, ticket, scope, models, storage, current, name, guard: active, drafts,
             loadModels, write, confirm, signal: caller });
     }
-    return { open, activate, clear, pick, inspect, material, restore };
+    async function protect(action, options = {}, active = guard, caller = signal) {
+        active();
+        const ticket = selection(scope), meta = current(), index = backups();
+        const { protectProgress } = await import('./vault.js');
+        return protectProgress({ action, options, ticket, scope, models, storage, meta, current, name, index, backups,
+            guard: active, drafts, loadModels, read, write, confirm, signal: caller });
+    }
+    async function turns(owners, active) {
+        const ticket = selection(scope);
+        const check = () => { guard(); active(); ticket.assertActive(); };
+        const { turnIndex } = await import('./turns.js');
+        check();
+        const { graph, meta } = await verified(owners[0], check);
+        const validate = () => { check(); assertMeta(meta); };
+        return turnIndex({ graph, models, name, ticket, chat: scope.context().chat, owners, validate,
+            async run(command, caller, verifyFloor) {
+                const ready = () => { validate(); checkLive(caller); verifyFloor(); };
+                ready();
+                const view = await open(owners[0], { assertActive: verifyFloor, scratch: {}, signal },
+                    { viewSignal: caller, beforeWrite: ready });
+                ready();
+                return view.run(command);
+            },
+        });
+    }
+    return { open, activate, clear, pick, inspect, material, restore, backups, protect, verify, turns };
 }

@@ -31,7 +31,7 @@ function fixture(key) {
             return {version:++version};
         },
     };
-    const scope={key,context:()=>({mainApi:'host',generateRaw:async()=>'原连接'})};
+    const scope={key,accountKey:'synthetic-account',context:()=>({mainApi:'host',generateRaw:async()=>'原连接'})};
     const bind=id=>createAI({scope,manifest:{id},assertActive(){},signal:control.signal,confirm:()=>true,
         settings:()=>store.read().value,apps:()=>[{id:'amin.writing',name:'写作'}],
         fetchImpl:async(url,init)=>{
@@ -117,4 +117,52 @@ test('编辑器管理预设，维护请求块和自定义文字；失效版本�
     await f.click('reload');
     assert.equal(f.get('preset-name').value,'新名称');
     f.close();
+});
+
+test('设置窗口显式保存模板、移除参数、加密与解锁，另一聊天复制后仍需保存',async()=>{
+    const store=new Map();
+    const before=Object.getOwnPropertyDescriptor(globalThis,'localStorage');
+    Object.defineProperty(globalThis,'localStorage',{configurable:true,value:{
+        setItem:(k,v)=>store.set(k,v),getItem:k=>store.get(k)??null,removeItem:k=>store.delete(k),
+    }});
+    try {
+        const f=fixture('本机模板一');
+        f.change('mode','direct');
+        f.change('base','https://mock.invalid/v1');
+        f.change('model','demo');
+        f.change('params','{"temperature":0.9,"top_p":0.8}');
+        f.change('param-name','temperature');
+        await f.click('param-delete');
+        await f.click('save');
+        assert.deepEqual(f.store.read().value.profiles[0].params,{top_p:0.8});
+        f.get('secret').value='mock-credential';
+        await f.click('set-key');
+        const pw='mock passphrase for test';
+        f.get('passphrase').value=pw;
+        await f.click('remember');
+        await f.click('lock');
+        assert.equal(f.admin.hasKey('host'),false);
+        f.get('passphrase').value=pw;
+        await f.click('unlock');
+        assert.equal(f.admin.hasKey('host'),true);
+        await f.click('defaults');
+        await f.click('template-save');
+        assert.doesNotMatch(JSON.stringify([...store]),/mock-credential|mock passphrase/);
+        const other=fixture('本机模板二');
+        await other.click('defaults');
+        await other.click('template-copy');
+        assert.equal(other.store.read().value,null);
+        await other.click('save');
+        const next=other.store.read().value;
+        assert.equal(next.profiles.length,2);
+        assert.equal(other.admin.hasKey(next.defaultId),false);
+        assert.equal(other.admin.hasLocal(next.defaultId),false);
+        await f.click('erase-all');
+        await f.click('template-clear');
+        assert.equal(store.size,0);
+        f.close();other.close();
+    } finally {
+        if(before)Object.defineProperty(globalThis,'localStorage',before);
+        else delete globalThis.localStorage;
+    }
 });

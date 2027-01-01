@@ -95,3 +95,28 @@ test('地图编辑器 · 选择另一张图再返回保留视野和选点，编�
     assert.equal(value.current,initial);
     close();
 });
+
+test('桌面定位已发现地点和道路，不切实际位置、不揭开隐藏子图',()=>{
+    let n=0;
+    const value=harbor(()=>String(++n)), [main,child]=value.maps;
+    const current=value.current;
+    function open(focusId) {
+        const page=surface(), notices=[];
+        const close=mountEditor(page.root,{value,focusId,change:()=>assert.fail('定位不应修改草稿'),
+            notice:text=>notices.push(text),newId:()=>String(++n)});
+        return {...page,notices,close};
+    }
+    const place=open('place:'+child.nodes[0].id);
+    assert.equal(place.get('jump').value,child.nodes[0].id);
+    assert.equal(place.get('sheet').value,child.id);
+    place.close();
+    const road=open('road:'+main.edges[0].id);
+    assert.equal(road.get('edge-name').value,main.edges[0].name);
+    road.close();
+    main.nodes.find(p=>p.id===child.gate).found=false;
+    const stale=open('place:'+child.nodes[0].id);
+    assert.equal(stale.get('sheet').value,main.id);
+    assert.match(stale.notices[0],/不可见/);
+    assert.equal(value.current,current);
+    stale.close();
+});

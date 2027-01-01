@@ -4,6 +4,26 @@ import { actionText, loadPresets, makeRoll, replay, rollName, savePreset } from 
 import { append, undoAppend, checkMessage } from './draft.js';
 import { actionPanel } from './actions.js';
 
+export async function quick(action, { view, host, newId, assertActive }) {
+    assertActive();
+    if (action !== 'd20') throw Error('未知骰子动作。');
+    const state = view.read();
+    if (state.readOnly || state.draft) throw Error('请从当前进度操作，先保存或放弃骰子草稿。');
+    const roll = makeRoll(state.saved, { formula:'1d20', label:'快捷 d20' }, newId());
+    const value = { ...state.saved, rolls:[...state.saved.rolls,roll] };
+    if (!await view.run({ type:'edit',head:state.head,value })) throw Error('未保存本次骰点。');
+    const message = replay(roll).text;
+    return { message, ...(host?.input && host?.setInput ? {
+        append() {
+            assertActive();
+            const live = view.read();
+            if (live.readOnly || !live.saved.rolls.some(r => r.id===roll.id && replay(r).text===message))
+                throw Error('本次骰点已失效，请重新核对。');
+            append(host,[message]);
+        },
+    } : {}) };
+}
+
 function configuration(parent, ui, options, roll) {
     const { add, button, field, fold, say, live } = ui;
     const { value, preferences, newId, confirm } = options;
@@ -123,6 +143,8 @@ function configuration(parent, ui, options, roll) {
 export function mountEditor(root, options) {
     const { value, readOnly, saved, host, signal, newId, change, save } = options;
     if (signal.aborted) return () => {};
+    const jump = options.focusId;
+    if (jump) options.assertActive?.();
     const ui = controls(root, options);
     const { add, button, check, fold, page, say, live } = ui;
     const canAppend = !readOnly && host?.input && host?.setInput;
@@ -132,8 +154,24 @@ export function mountEditor(root, options) {
     const selected = new Set();
     let undo, offset = 0, busy = false;
     const pageSize = 6;
+    // The fixed history is newest first. Locate a saved ID without rolling
+    // again or loading its settings into the next roll.
+    function pageOf(kind) {
+        if (!jump || !(saved ?? value)[kind].some(row => row.id === jump)) return -1;
+        const rows = value[kind], index = rows.findIndex(row => row.id === jump);
+        return index < 0 ? -1 : Math.floor((rows.length - 1 - index) / pageSize) * pageSize;
+    }
+    const rollPage = pageOf('rolls'), receiptPage = pageOf('actions');
+    if (rollPage >= 0) offset = rollPage;
+    let focusBox, locating = !!jump;
+    function locate(node, id) {
+        if (locating && id === jump) focusBox = add(node, 'span', 'badge', '已定位', 'focus');
+    }
 
     const feedback = add(page, 'p', 'muted', '');
+    if (jump && rollPage < 0 && receiptPage < 0) {
+        add(page, 'p', 'notice', '当前候选找不到这条已保存的骰点或结算记录。', 'missing-focus');
+    }
     const latest = add(page, 'div', 'stack');
     const toolbar = add(page, 'div', 'row');
     const undoButton = canAppend && button(toolbar, 'undo', '撤销上次追加', () => {
@@ -186,12 +224,18 @@ export function mountEditor(root, options) {
         if (!clean()) feedback.textContent = '当前为未保存的编辑。保存后可将固定结果追加到输入框。';
         if (value.actions.length) {
             const body = fold(actions, 'receipts', '结算记录 · ' + value.actions.length);
-            let count = 0;
+            let count = locating && receiptPage > 0 ? receiptPage : 0;
+            if (locating && receiptPage >= 0) body.parentNode.open = true;
             const rows = value.actions.slice().reverse();
+            if (count) button(body, 'latest-actions', '从最新结算开始查看', () => {
+                draw();
+                actions.children[0].open = true;
+            }, 'quiet');
             const holder = add(body, 'div', 'stack');
             function more() {
                 for (const row of rows.slice(count, count + pageSize)) {
                     const node = add(holder, 'div', 'stack panel');
+                    if (receiptPage >= 0) locate(node, row.id);
                     const copy = actionText(row, value);
                     add(node, 'span', 'muted', fmt(row.createdAt));
                     add(node, 'div', 'sub', copy, 'receipt-' + count).style.whiteSpace = 'pre-wrap';
@@ -246,6 +290,7 @@ export function mountEditor(root, options) {
         }
         for (const [i, record] of rolls.slice(offset, offset + pageSize).entries()) {
             const card = add(records, 'section', 'panel stack');
+            if (rollPage >= 0) locate(card, record.id);
             const text = replay(record).text;
             if (canAppend && fixed.has(record.id)) {
                 const box = check(card, 'select-' + i, fmt(record.createdAt));
@@ -303,5 +348,7 @@ export function mountEditor(root, options) {
     }
 
     draw();
+    locating = false;
+    focusBox?.scrollIntoView?.({ block: 'center' });
     return ui.dispose;
 }

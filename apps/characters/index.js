@@ -1,11 +1,19 @@
 import { person, fields, ruleFor, withExcerpts, applyTarget, validate } from './model.js';
 import { bindings } from './bindings.js';
+import { overview } from './overview.js';
+
+// A workspace redraws the editor on save. Keep the selection on that root
+// only, so two people with the same display name never swap places on save.
+const selection = new WeakMap();
 
 export function mountEditor(root, options) {
     const { value, readOnly, change, signal, host, newId, confirm, notice, preferences, references } = options;
     if (signal.aborted) return () => {};
     const doc = root.ownerDocument;
-    let active = value.people[0]?.id, disposed = false, epoch = 0, frame, generation, invalidate = () => {};
+    const selected = value.people.find(p => p.id === (options.focusId ?? selection.get(root)));
+    if (options.focusId && !selected) notice('原人物已不在此进度，已返回人物列表。', true);
+    let active = selected?.id ?? value.people[0]?.id, disposed = false, epoch = 0, frame, generation;
+    let invalidate = () => {};
     const expanded = new Set();
     function add(parent, tag, label, id, css = '') {
         const node = doc.createElement(tag);
@@ -265,6 +273,7 @@ export function mountEditor(root, options) {
         page.replaceChildren();
         const head = add(page, 'div', '', '', 'row');
         const p = value.people.find(item => item.id === active);
+        if (p) selection.set(root, p.id); else selection.delete(root);
         const label = (row, i) => (i + 1) + ' · ' + (row.name || '未命名') + (row.lead ? '（主角）' : '');
         const picker = p && select(head, '查看人物', 'select',
             value.people.map((row, i) => [row.id, label(row, i)]), active, id => {
@@ -295,9 +304,18 @@ export function mountEditor(root, options) {
         else if (p.lead) add(main, 'span', '主角', '', 'badge');
         field(main, fields.age, 'age', p.age ?? '', v => update('age', v));
         for (const key of ['identity', 'personality', 'status']) field(main, fields[key], key, p[key] ?? '', v => update(key, v), 2);
+        let appearance;
         if (!readOnly || p.appearance || p.wear || p.skills) {
             const body = open(page, 'appearance-section', '外观、穿戴与技能');
             for (const key of ['appearance', 'wear', 'skills']) field(body, fields[key], key, p[key], v => update(key, v), 2);
+            if (!readOnly && p.sources?.some(s => s.owner === 'amin.inventory')) appearance = add(body, 'div', '', 'inventory-wear', 'stack');
+        }
+        if (p.sources?.length || (!readOnly && references?.people)) {
+            const body = open(page, 'live', '关联总览 · ' + (p.sources?.length ?? 0));
+            overview(body, appearance, p, {
+                add, button, remove, ticket, changed, live, signal: frame.signal,
+                redraw() { expanded.add('live'); draw(); },
+            }, options);
         }
         collection(p, 'traits', '自定属性', '属性', { name: '', kind: 'text', value: '' }, (body, t, i) => {
             field(body, '名称', 'traits-' + i, t.name, v => { t.name = v; changed(); });

@@ -9,6 +9,49 @@ function session(ctx) {
     return {scope, task, list:(kind,ids)=>listSources(kind,{...scope,ids})};
 }
 
+test('人设专属书独立按次读取，与其他入口同一编号，不扩大已有绑定或泄露人设', async () => {
+    const reads = [];
+    const ctx = {
+        aminPreview:true, name1:'旅人', userAvatar:'private.png', chatMetadata:{integrity:'hidden'},
+        worldInfoSettings:{selected_world_info:[]},
+        powerUserSettings:{ persona_description_lorebook:'私人书',
+            get persona_description(){assert.fail('不读人设正文');},
+            get personas(){assert.fail('不枚举其他人设');} },
+        readPreviewWorld(file) {
+            reads.push(file);
+            return {entries:{0:{uid:0,comment:'行程',content:'去港口'},1:{uid:1,disable:true,content:'不读'}}};
+        },
+    };
+    const {list} = session(ctx);
+    assert.deepEqual(await list('world'),[]);
+    assert.deepEqual(await list('world-global'),[]);
+    assert.deepEqual(await list('world-persona',['["world","他人","id","0"]']),[]);
+    assert.deepEqual(reads,[]);
+    const rows = await list('world-persona');
+    assert.equal(rows.length,1);
+    assert.equal(rows[0].text,'去港口');
+    assert.doesNotMatch(JSON.stringify(rows), /private|hidden|旅人/u);
+    assert.deepEqual(reads,['私人书']);
+    const ids = [rows[0].id];
+    assert.deepEqual(await list('world-persona',ids),rows);
+    ctx.chatMetadata.world_info = '私人书';
+    assert.equal((await list('world'))[0].id,ids[0]);
+    ctx.userAvatar = 'another.png';
+    assert.notEqual((await list('world-persona',ids))[0].binding,rows[0].binding);
+    ctx.powerUserSettings.persona_description_lorebook = '';
+    const before = reads.length;
+    assert.deepEqual(await list('world-persona',ids),[]);
+    assert.equal(reads.length,before);
+});
+
+test('人设书异步读取中换人设或解除绑定时丢弃响应', async () => {
+    for (const change of [ctx => {ctx.name1 = '乙';}, ctx => {ctx.powerUserSettings.persona_description_lorebook = '';}]) {
+        const ctx = { aminPreview:true, name1:'甲', powerUserSettings:{persona_description_lorebook:'书'},
+            async readPreviewWorld() { change(ctx); return {entries:{0:{uid:0,content:'过期'}}}; } };
+        await assert.rejects(session(ctx).list('world-persona'),{code:'SOURCE_CHANGED'});
+    }
+});
+
 test('当前用户人设只读当前名称与已激活描述，绝不读取其他人设、角色或书', async () => {
     let reads = 0;
     const ctx = {

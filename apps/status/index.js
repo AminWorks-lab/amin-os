@@ -41,7 +41,13 @@ export function mountEditor(root, options) {
     if (signal?.aborted) return () => {};
     const doc = root.ownerDocument;
     const saved = structuredClone(options.saved ?? value);
-    const baseline = new Map(saved.groups.flatMap(g => g.fields.map(field => [field.id, field])));
+    const fieldsById = state => new Map(state.groups.flatMap(g => g.fields.map(field => [field.id, field])));
+    const baseline = fieldsById(saved);
+    const jump = options.focusId;
+    if (jump) options.assertActive?.();
+    const focused = jump && baseline.has(jump) && value.groups.find(group => group.fields.some(field => field.id === jump));
+    let focusBox, opened = focused?.id;
+    const previous = options.previousSaved && fieldsById(options.previousSaved);
     let closed = false, pending = false, revision = 0, overview = !!readOnly, organizing = false;
     let tools, permissions;
     const locks = new Map();
@@ -63,14 +69,26 @@ export function mountEditor(root, options) {
         .status-workspace .status-compact > progress { grid-column:2; }
         .status-workspace .status-profile { border-inline-start:3px solid var(--brand); }
         .status-workspace .status-profile h3 { text-align:center; }
+        .status-workspace .status-profile summary { text-align:center; }
+        .status-workspace .status-group > summary { cursor:pointer; font-weight:650; }
+        .status-workspace .status-group[open] > summary { margin-bottom:8px; }
+        .status-workspace .status-compact > .badge { grid-column:2; justify-self:start; white-space:normal; }
         .status-workspace .status-profile .field { border-top:1px solid var(--line); padding-top:8px; }
     `);
+    const refreshArea = options.refreshSaved && add(container, 'div', 'row');
     const policyArea = !readOnly && add(container, 'div', 'stack');
     const page = add(container, 'div', 'stack');
     const active = () => !closed && !signal?.aborted && root.contains(container) && root.isConnected !== false;
     const report = error => { if (active()) notice(error.message || '未完成操作，请重试。', true); };
     const { data, save: persist } = preferencesOf(preferences, notice, active);
-    const folded = new Set(readOnly ? [] : data.folded);
+    const folded = new Set(data.folded);
+    // Opening a search result must not change the saved folding preference.
+    const isFolded = id => folded.has(id) && id !== opened;
+    function mark(box, field) {
+        if (!focused || field.id !== jump) return;
+        focusBox = box;
+        add(box, 'span', 'badge', 'focus', '已定位');
+    }
     async function save(patch) {
         try {
             const writing = persist(patch);
@@ -102,7 +120,7 @@ export function mountEditor(root, options) {
 
     function bind(node, event, action) {
         node[event] = () => {
-            if (readOnly || !active() || !container.contains(node)) return;
+            if (readOnly || container.inert || !active() || !container.contains(node)) return;
             try { action()?.catch?.(report); } catch (error) { report(error); }
         };
     }
@@ -156,26 +174,42 @@ export function mountEditor(root, options) {
         bar.style.width = '100%';
         bar.style.accentColor = 'var(--brand)';
     }
+    function savedDelta(field) {
+        const current = baseline.get(field.id);
+        return previous && current ? difference(previous.get(field.id), current) : '';
+    }
     function preview(group, i) {
-        const card = add(page, 'section', 'panel stack' + (data.layout === 'profile' ? ' status-profile' : ''), 'group-' + i);
-        add(card, 'h3', '', 'title-' + i, group.title || '未命名分组');
+        const details = add(page, 'details', 'panel status-group' + (data.layout === 'profile' ? ' status-profile' : ''), 'group-' + i);
+        const heading = add(details, 'summary', '', 'fold-' + i);
+        add(heading, 'span', '', 'title-' + i, group.title || '未命名分组');
+        add(heading, 'span', 'muted', '', ' · ' + group.fields.length + ' 项');
+        details.open = !isFolded(group.id);
+        details.ontoggle = () => {
+            if (!active() || container.inert || !page.contains(details) || details.open === !isFolded(group.id)) return;
+            if (opened === group.id) opened = undefined;
+            if (details.open) folded.delete(group.id);
+            else folded.add(group.id);
+            if (!readOnly) void remember({ folded: [...folded] });
+        };
+        const card = add(details, 'div', 'stack');
         if (!group.fields.length) add(card, 'p', 'muted', '', '暂无字段');
         group.fields.forEach((field, j) => {
             const key = i + '-' + j;
             const box = add(card, 'div', data.layout === 'compact' ? 'status-compact' : 'field');
+            mark(box, field);
             add(box, 'span', 'muted', 'name-' + key, field.name || '未命名');
             const body = add(box, 'div', '', 'value-' + key);
             body.style.whiteSpace = 'pre-wrap';
             if (field.type === 'list' && field.value.length > 6) {
                 body.textContent = field.value.slice(0, 6).join('\n');
                 const extra = add(body, 'details');
+                if (focused && field.id === jump) extra.open = true;
                 add(extra, 'summary', '', '', '还有 ' + (field.value.length - 6) + ' 项');
                 add(extra, 'div', '', '', field.value.slice(6).join('\n'));
             } else body.textContent = asText(field) || '（空白）';
-            if (!readOnly) {
-                const diff = difference(baseline.get(field.id), field);
-                if (diff) add(box, 'span', 'badge', 'delta-' + key, diff);
-            }
+            const diff = readOnly ? '' : difference(baseline.get(field.id), field);
+            const recorded = savedDelta(field);
+            if (diff || recorded) add(box, 'span', 'badge', 'delta-' + key, diff || '上次保存 · ' + recorded);
             if (field.type === 'progress') progress(box, field.value);
         });
     }
@@ -187,7 +221,8 @@ export function mountEditor(root, options) {
         let editor, upperBound;
         function feedback() {
             const message = valueError(field.type, field.value);
-            diff.textContent = message ? '' : difference(baseline.get(field.id), field);
+            const recorded = savedDelta(field);
+            diff.textContent = message ? '' : difference(baseline.get(field.id), field) || (recorded && '上次保存 · ' + recorded);
             diff.hidden = !diff.textContent;
             metric.replaceChildren();
             metric.className = 'notice' + (message ? ' error' : '');
@@ -241,6 +276,7 @@ export function mountEditor(root, options) {
     function editField(parent, group, i, field, j) {
         const key = i + '-' + j, prefix = '第 ' + (i + 1) + ' 组第 ' + (j + 1) + ' 项的';
         const box = add(parent, 'div', 'field');
+        mark(box, field);
         box.style.borderTop = '1px solid var(--line)';
         box.style.paddingTop = '12px';
         const row = add(box, 'div', 'row');
@@ -336,13 +372,14 @@ export function mountEditor(root, options) {
         const fold = add(row, 'button', 'quiet', 'fold-' + i);
         fold.type = 'button';
         function toggle() {
-            body.hidden = folded.has(group.id);
+            body.hidden = isFolded(group.id);
             fold.textContent = body.hidden ? '展开 ' + group.fields.length + ' 项' : '收起';
             fold.setAttribute('aria-expanded', String(!body.hidden));
         }
         bind(fold, 'onclick', () => {
-            if (folded.has(group.id)) folded.delete(group.id);
+            if (isFolded(group.id)) folded.delete(group.id);
             else folded.add(group.id);
+            if (opened === group.id) opened = undefined;
             toggle();
             void remember({ folded: [...folded] });
         });
@@ -376,6 +413,7 @@ export function mountEditor(root, options) {
     function draw(focus) {
         locks.clear();
         page.replaceChildren();
+        if (jump && !focused) add(page, 'p', 'notice', 'missing-focus', '当前进度找不到这个状态字段，请重新选择。');
         if (!value.groups.length) {
             if (readOnly) { add(page, 'p', 'muted', '', '这里还没有记录。'); return; }
             const empty = add(page, 'section', 'panel stack');
@@ -385,7 +423,7 @@ export function mountEditor(root, options) {
             button(actions, '添加第一项', 'add', () => addGroup(true), 'primary');
             button(actions, '自定义分组', 'add-group', () => addGroup(false));
         } else {
-            if (!readOnly) {
+            if (!readOnly || options.floor || options.refreshSaved || preferences) {
                 const actions = add(page, 'div', 'row');
                 if (!overview) {
                     button(actions, '添加分组', 'add-group', () => addGroup(false));
@@ -400,17 +438,24 @@ export function mountEditor(root, options) {
                         add(select, 'option', '', '', title).value = mode;
                     }
                     select.value = data.layout;
-                    bind(select, 'onchange', () => {
-                        void remember({ layout: select.value });
+                    select.onchange = () => {
+                        if (!active() || container.inert || !page.contains(select)) return;
+                        if (readOnly) data.layout = select.value;
+                        else void remember({ layout: select.value });
                         draw('layout');
-                    });
+                    };
                 }
-                add(actions, 'span', 'spacer');
-                button(actions, overview ? '返回编辑' : '简览', 'overview', () => {
-                    overview = !overview;
-                    draw('overview');
-                }, 'quiet');
+                if (readOnly) add(actions, 'span', 'muted', '', '样式和折叠仅本次查看生效。');
+                else {
+                    add(actions, 'span', 'spacer');
+                    button(actions, overview ? '返回编辑' : '简览', 'overview', () => {
+                        overview = !overview;
+                        draw('overview');
+                    }, 'quiet');
+                }
             }
+            if (previous) add(page, 'p', 'muted', 'comparison', '上次保存与当前分支前一个不同的已存状态相比。' +
+                (readOnly ? '' : '编辑后，变化标记优先显示草稿相对已存值的差异。'));
             value.groups.forEach(overview ? preview : groupEditor);
         }
         if (focus) {
@@ -426,6 +471,30 @@ export function mountEditor(root, options) {
         tools?.dispose();
         container.remove();
     }
+    if (refreshArea) {
+        const refresh = add(refreshArea, 'button', 'quiet', 'refresh', readOnly ? '刷新本楼状态' : '刷新已存状态');
+        refresh.type = 'button';
+        add(refreshArea, 'span', 'muted', '', '重读当前候选，重新加载会清空临时选材和表单。');
+        refresh.onclick = async () => {
+            if (!active() || refresh.disabled) return;
+            if (pending || JSON.stringify(saved) !== JSON.stringify(value)) {
+                return notice('请先完成操作并保存或放弃草稿，再刷新状态。', true);
+            }
+            refresh.disabled = true;
+            container.inert = true;
+            try {
+                options.assertActive?.();
+                tools?.invalidate();
+                await options.refreshSaved();
+            } catch (error) { report(error); }
+            finally {
+                if (active()) {
+                    container.inert = false;
+                    refresh.disabled = false;
+                }
+            }
+        };
+    }
     if (!readOnly && (baseline.size || data.remind.length)) {
         permissions = mountPermissions({ root: policyArea, add, button, bind, active, confirm, data, save, saved, onLock });
     } else if (policyArea) policyArea.hidden = true;
@@ -435,6 +504,7 @@ export function mountEditor(root, options) {
         apply(next) { value.groups = next.groups; overview = false; revise(); },
     });
     draw();
+    focusBox?.scrollIntoView?.({ block: 'center' });
     signal?.addEventListener('abort', dispose, { once: true });
     return dispose;
 }

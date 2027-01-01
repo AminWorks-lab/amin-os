@@ -1,15 +1,6 @@
-import { asText, types, validate, valueError } from './model.js';
+import { asText, resolveRules, types, validate, valueError } from './model.js';
 
-export function resolveRules(rules, mode, role, user) {
-    const phase = mode === 'update' ? 'update' : 'create';
-    return rules.filter(rule => rule.enabled && (!rule.role || rule.role === role) &&
-        (rule.mode === 'both' || rule.mode === phase))
-        .sort((a, b) => Number(!!a.role) - Number(!!b.role))
-        .map(rule => ({
-            范围: rule.role || '通用', 标题: rule.title,
-            要求: rule.body.replace(/\{\{(user|char)\}\}/gu, (key, name) => (name === 'user' ? user : role) || key),
-        }));
-}
+export { resolveRules };
 
 export function selectedFields(value, ids, locked) {
     validate(value);

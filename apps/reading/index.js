@@ -9,12 +9,12 @@ function clean(value) {
         text: typeof value?.text === 'string' ? value.text : '',
         voice: typeof value?.voice === 'string' ? value.voice : '',
         rate: number(value?.rate, 0.5, 2),
-        volume: number(value?.volume, 0, 1),
+        volume: number(value?.volume, 0, 2),
         engine: value?.engine === 'legacy' ? 'legacy' : 'local',
-        pauseMs: number(value?.pauseMs, 0, 2000, 0),
+        pauseMs: number(value?.pauseMs, 0, 5000, 0),
         dialogueRate: number(value?.dialogueRate ?? value?.rate, 0.5, 2),
-        dialogueVolume: number(value?.dialogueVolume ?? value?.volume, 0, 1),
-        dialoguePauseMs: number(value?.dialoguePauseMs, 0, 2000, 0),
+        dialogueVolume: number(value?.dialogueVolume ?? value?.volume, 0, 2),
+        dialoguePauseMs: number(value?.dialoguePauseMs, 0, 5000, 0),
     };
 }
 
@@ -98,6 +98,10 @@ export function activate(ctx) {
             if (state.active && !state.linked && !historyId) stopPlayback('朗读内容已更改，请重新开始。');
         }
         function runHistory(operation, id) {
+            if (legacy && operation === 'regenerate') {
+                status.textContent = '请先结束当前任务，再重新生成。';
+                return;
+            }
             if (operation === 'regenerate' && !ctx.voice.available()) {
                 status.textContent = '请先配置语音服务，再重新生成。';
                 return;
@@ -112,7 +116,7 @@ export function activate(ctx) {
             function onStatus({ phase, message }) {
                 if (valid()) update({ active: phase !== 'idle', paused: phase === 'paused', loading: phase === 'loading', message });
             }
-            onStatus({ phase: 'loading', message: operation === 'replay' ? '正在读取音频…' : '等待本次合成确认…' });
+            onStatus({ phase: 'loading', message: operation.startsWith('replay') ? '正在读取音频…' : '等待本次合成确认…' });
             function result(data) {
                 if (!valid() || !data) return;
                 if (data.retryId) {
@@ -153,6 +157,7 @@ export function activate(ctx) {
                 const selected = script.selected();
                 if (!selected.length) throw Error('没有可朗读的内容，请检查文字和段落选择。');
                 if (play.disabled) throw Error(info.textContent);
+                if (legacy) return;
                 if (draft.engine === 'legacy') return serviceJob('play', plan(selected, draft), {
                     generateOnly, source: sourceFor(floor, selected),
                 });
@@ -197,7 +202,7 @@ export function activate(ctx) {
         add(engine, 'option', '', '浏览器本机声音').value = 'local';
         add(engine, 'option', '', '语音服务（可沿用旧版配置）').value = 'legacy';
         engine.value = draft.engine;
-        engine.onchange = () => { invalidate(); edit('engine', engine.value); refresh(); };
+        engine.onchange = () => { invalidate(); edit('engine', engine.value); refresh(); updateLevels(); };
         add(panel, 'span', 'muted', '联动只用浏览器本机声音，不能生成文件。语音服务按段合成，每次发送前确认，音频和选段保存在本机。');
         mountService({ ...ui, panel, applied(useService) {
             invalidate();
@@ -206,6 +211,7 @@ export function activate(ctx) {
                 edit('engine', engine.value);
             }
             refresh();
+            updateLevels();
         } });
         const voices = add(panel, 'div', 'row');
         const voice = add(add(voices, 'label', 'field stretch', '本机声音'), 'select', '', '', 'voice');
@@ -240,20 +246,31 @@ export function activate(ctx) {
         voice.onchange = () => { edit('voice', voice.value); refresh(); };
         refresh();
         globalThis.speechSynthesis?.addEventListener?.('voiceschanged', refresh);
+        const gainNotice = add(panel, 'div', 'muted', '', 'gain-notice');
         const profiles = add(panel, 'div', 'pair');
         const restoreSliders = [];
+        function updateLevels() {
+            gainNotice.textContent = draft.engine !== 'legacy' ? '浏览器本机声音及自动朗读音量上限为 100%。' :
+                ctx.voice?.supportsGain?.() ? '服务音频可放大至 200%。高增益可能失真，请从较低音量开始。下载文件不含播放增益。' :
+                '此环境不支持 Web Audio 增益，音量上限为 100%。';
+            restoreSliders.forEach(restore => restore());
+        }
         let sliders;
         function slider(key, label, min, max, step, format) {
             const field = add(sliders, 'label', 'field');
             const output = add(field, 'span', '', label + format(draft[key]));
             const input = add(field, 'input', '', '', key);
             Object.assign(input, { type: 'range', min, max, step, value: draft[key] });
+            const volume = key === 'volume' || key === 'dialogueVolume';
             restoreSliders.push(() => {
-                input.value = draft[key];
-                output.textContent = label + format(draft[key]);
+                const limit = volume && draft.engine === 'legacy' && ctx.voice?.supportsGain?.() ? 2 : max;
+                input.max = limit;
+                input.value = Math.min(draft[key], limit);
+                output.textContent = label + format(Number(input.value)) +
+                    (draft[key] > limit ? '（已存 ' + format(draft[key]) + '）' : '');
             });
             input.oninput = () => {
-                edit(key, Number(input.value));
+                edit(key, Math.min(Number(input.max), Number(input.value)));
                 output.textContent = label + format(draft[key]);
             };
         }
@@ -262,8 +279,9 @@ export function activate(ctx) {
             add(sliders, 'strong', '', dialogue ? '对话' : '旁白');
             slider(dialogue ? 'dialogueRate' : 'rate', '语速 ', 0.5, 2, 0.1, v => v.toFixed(1) + '×');
             slider(dialogue ? 'dialogueVolume' : 'volume', '音量 ', 0, 1, 0.05, v => Math.round(v * 100) + '%');
-            slider(dialogue ? 'dialoguePauseMs' : 'pauseMs', '段后停顿 ', 0, 2000, 100, v => v + ' 毫秒');
+            slider(dialogue ? 'dialoguePauseMs' : 'pauseMs', '段后停顿 ', 0, 5000, 100, v => v + ' 毫秒');
         }
+        updateLevels();
 
         const footer = add(page, 'div', 'row');
         const save = button(footer, floor ? '保存本聊天设置' : '保存文本与设置', 'save', commit);
@@ -285,7 +303,7 @@ export function activate(ctx) {
             }
             if (!floor) script.restore();
             engine.value = draft.engine;
-            restoreSliders.forEach(restore => restore());
+            updateLevels();
             refresh();
             sync();
         });
@@ -378,4 +396,3 @@ export function activate(ctx) {
         },
     };
 }
-

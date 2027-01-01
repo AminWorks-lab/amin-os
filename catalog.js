@@ -1,5 +1,5 @@
 // The directory is the one registration point. Entry modules load on demand.
-const version = '0.7.0';
+const version = '0.8.0';
 function entry(id, name, description, category, color, permissions, load, loadModel, label, extra) {
     return {
         manifest: {
@@ -18,7 +18,7 @@ export const catalog = [
             manifest: 1, api: 1, id: 'amin.writing', name: '写作', kind: 'app', version, dataVersion: 1, category: '写作',
             description: '结合聊天拟写回复、扩写草稿，选好后填回输入框。',
             icon: 'pen', color: 'jade', surfaces: ['window', 'floor'], floor: { label: '拟写回复' },
-            stores: ['chat'], permissions: ['input', 'protectInput', 'sources', ...assistance],
+            stores: ['chat'], shareBackup: true, backupLibrary: true, permissions: ['input', 'protectInput', 'sources', ...assistance],
             provides: [], uses: ['speech.speak@1'], background: ['self.saved@1'],
             automation: {
                 name: 'speech.speak@1', field: 'text', label: '保存草稿后朗读',
@@ -32,7 +32,7 @@ export const catalog = [
             manifest: 1, api: 1, id: 'amin.reading', name: '朗读', kind: 'app', version, dataVersion: 1, category: '写作',
             description: '听一条消息或自己输入的文字，可分别调整旁白与对话。',
             icon: 'wave', color: 'apricot', surfaces: ['window', 'floor'], floor: { label: '朗读本楼', action: 'play' },
-            stores: ['chat'], permissions: ['voice', 'preferences'], provides: ['speech.speak@1'], uses: [], background: [],
+            stores: ['chat'], shareBackup: true, permissions: ['voice', 'preferences'], provides: ['speech.speak@1'], uses: [], background: [],
         },
         load: () => import('./apps/reading/index.js'),
     },
@@ -40,7 +40,7 @@ export const catalog = [
         manifest: {
             manifest: 1, api: 1, id: 'amin.status', name: '状态面板', kind: 'app', version, dataVersion: 1, category: '资料',
             description: '自定义项目和字段，记下此刻的地点、进度或余额。切换候选时查看各自的记录。',
-            icon: 'status', color: 'sky', surfaces: ['window', 'floor'], floor: { label: '看状态' },
+            icon: 'status', color: 'sky', surfaces: ['window', 'floor'], floor: { label: '看状态' }, showPrevious: true,
             stores: ['progress'], permissions: [...assistance, 'sources'], provides: [], uses: [], background: [],
         },
         load: () => import('./apps/status/index.js'),
@@ -61,7 +61,7 @@ export const catalog = [
     entry('effects', '能力面板', '整理能力，选择使用者和对象，管理生效、暂停与到期。', '资料', 'lilac',
         ['sources', 'generate', 'preferences', 'batch'], () => import('./apps/effects/index.js'), () => import('./apps/effects/model.js'), '看能力'),
     entry('characters', '人物卡', '整理人物经历、外观和近况，按需引用已保存的设定。', '资料', 'rose',
-        [...assistance, 'batch'], () => import('./apps/characters/index.js'), () => import('./apps/characters/model.js'), '看人物'),
+        [...assistance, 'batch', 'people'], () => import('./apps/characters/index.js'), () => import('./apps/characters/model.js'), '看人物'),
     entry('relationships', '人物关系', '记录谁认识谁、彼此怎么看，追踪关系的变化。', '资料', 'sky',
         [...assistance], () => import('./apps/relationships/index.js'), () => import('./apps/relationships/model.js'), '看关系'),
     entry('scene', '场景与时间', '管理当前场景、在场人物与故事中的时钟。', '世界', 'sand',
@@ -71,12 +71,13 @@ export const catalog = [
     entry('inventory', '背包与账本', '记录物品归属、数量和收支，核对余额与每笔变动。', '资料', 'apricot',
         ['input'], () => import('./apps/inventory/index.js'), () => import('./apps/inventory/model.js'), '看背包'),
     entry('information', '信息面板', '查询和推演信息，记录来源及可信程度。', '世界', 'sky',
-        [...assistance], () => import('./apps/information/index.js'), () => import('./apps/information/model.js'), '看信息',
+        [...assistance, 'research'], () => import('./apps/information/index.js'), () => import('./apps/information/model.js'), '看信息',
         { directoryLinks: true }),
     entry('organizations', '势力概览', '整理组织、成员、资源和各方往来。', '世界', 'slate',
         [...assistance], () => import('./apps/organizations/index.js'), () => import('./apps/organizations/model.js'), '看势力'),
     entry('worldbooks', '世界书管理', '浏览酒馆世界书，整理本聊天需要的条目组合。', '世界', 'jade',
-        ['worldbooks'], () => import('./apps/worldbooks/index.js')),
+        ['worldbooks'], () => import('./apps/worldbooks/index.js'), undefined, '世界书管理',
+        { floor: { label: '世界书管理', single: true } }),
     entry('ai', 'AI 设置', '为不同任务选连接和预设，查看请求结果和失败原因。', '工具', 'slate',
         ['modelSettings'], () => import('./apps/ai/index.js')),
     entry('linkage', '剧情联动', '正文完成后核对变化建议，按来源逐项采纳，一次保存或撤销。', '工具', 'aqua',

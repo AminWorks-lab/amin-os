@@ -58,6 +58,18 @@ test('外观偏好兼容新增应用并拒绝无效颜色、缩放、任意类�
     assert.deepEqual(readDesktop(structuredClone(prefs),apps),prefs);
 });
 
+test('空平台默认展示选装，只有明确布尔选择才延后推荐或隐藏楼层存档', () => {
+    for (const value of [{}, {deferSetup:'true',floorSaves:0}, {deferSetup:1,floorSaves:'false'}]) {
+        const prefs = readDesktop(value,fixture());
+        assert.equal(prefs.deferSetup,false);
+        assert.equal(prefs.floorSaves,true);
+    }
+    const custom = readDesktop({deferSetup:true,floorSaves:false},fixture());
+    assert.equal(custom.deferSetup,true);
+    assert.equal(custom.floorSaves,false);
+    assert.deepEqual(readDesktop(custom,fixture()),custom);
+});
+
 test('移动首尾不改变隐藏应用的位置，错误目标不改顺序', () => {
     const order=[scene,map,writing,status], visible=[scene,writing,status];
     const first=reorder(order,visible,status,scene);

@@ -1,4 +1,4 @@
-"""Offline acceptance for two local sample packages in the shipped 0.7.0 preview."""
+"""Offline acceptance for two local sample packages in the shipped preview."""
 import argparse
 import hashlib
 import json
@@ -8,7 +8,8 @@ from pathlib import Path
 from playwright.sync_api import expect, sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
-PREVIEW = ROOT / 'dist/AminOS-platform-0.7.0-preview.html'
+VERSION = json.loads((ROOT / 'manifest.json').read_text(encoding='utf-8'))['version']
+PREVIEW = ROOT / 'dist' / f'AminOS-platform-{VERSION}-preview.html'
 SAMPLES = ROOT / 'docs/sample-app'
 FIRST = SAMPLES / 'scene-notes.json'
 UPDATE = SAMPLES / 'scene-notes-1.1.json'

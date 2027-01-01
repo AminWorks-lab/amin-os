@@ -6,15 +6,29 @@
 
 适配器订阅生成开始、命令处理后、请求数据就绪、切换聊天、停止和结束事件。缺少关键事件或无法解除监听时不启用。只处理 normal、continue、swipe、regenerate 的正式生成，跳过静默请求、模拟用户、试算、身份不明的交叠请求以及未识别的后端。多个工具调用可能触发多次正式生成，每次都要重新核对来源与权限。
 
-在原版酒馆 1.20.2 的 [Generate 生命周期](https://github.com/SillyTavern/SillyTavern/blob/ee4bd4fd7bcafc58e35bbad0df2af8b8498859e4/public/script.js#L4140-L4168)中，处理命令后仍可能删除旧回复或加入用户消息。到 [GENERATE_AFTER_DATA](https://github.com/SillyTavern/SillyTavern/blob/ee4bd4fd7bcafc58e35bbad0df2af8b8498859e4/public/script.js#L5079-L5115) 才取这次生成的资料。普通生成已经包含用户新消息，重新生成时旧尾楼已移除，切候选生成时只排除仍在原位置的旧回复。[历史处理顺序](https://github.com/SillyTavern/SillyTavern/blob/ee4bd4fd7bcafc58e35bbad0df2af8b8498859e4/public/script.js#L4255-L4346)
+在原版酒馆 1.20.2 的 [Generate 生命周期](https://github.com/SillyTavern/SillyTavern/blob/ee4bd4fd7bcafc58e35bbad0df2af8b8498859e4/public/script.js#L4140-L4168)中，处理命令后仍可能删除旧回复或加入用户消息。到 [GENERATE_AFTER_DATA](https://github.com/SillyTavern/SillyTavern/blob/ee4bd4fd7bcafc58e35bbad0df2af8b8498859e4/public/script.js#L5079-L5115) 才取这次生成的资料。普通生成包含用户新消息，切候选生成时只排除仍在原位置的旧回复。[历史处理顺序](https://github.com/SillyTavern/SillyTavern/blob/ee4bd4fd7bcafc58e35bbad0df2af8b8498859e4/public/script.js#L4255-L4346)
+
+重新生成时按实际消息判断。旧回复仍在原位置，取材时排除这一楼。宿主已经移除旧回复，且原来的上一楼仍在原位并成为末楼时，直接读到上一楼。两种情况都不会带入旧回复专属的进度，也不会多退一楼。原消息被替换、回复对象变更、末楼为空、无法确认删除范围，或在等待取材和预算核对期间再次变化时，本次保留宿主原提示。
 
 ## 可以改哪些部分
 
 - 文本补全的 textgenerationwebui、kobold 和 koboldhorde 只在原提示前附加获准的提醒。扁平文本无法证明原件所在位置。
 - OpenAI 兼容聊天补全在首批系统消息之后插入单独的系统提醒。替换需要核对 [宿主保留的分区](https://github.com/SillyTavern/SillyTavern/blob/ee4bd4fd7bcafc58e35bbad0df2af8b8498859e4/public/scripts/PromptManager.js#L1428-L1433) 与 [最终消息顺序](https://github.com/SillyTavern/SillyTavern/blob/ee4bd4fd7bcafc58e35bbad0df2af8b8498859e4/public/scripts/openai.js#L3851-L3868)。仅处理有明确来源且唯一命中的纯文字系统区段。
-- 人物面板要求单聊、角色文件名相符、原文与当前卡一致。多字段副本必须在对应独立分区逐项精确匹配，才合为一份副本。群聊或缺失任一分区时跳过。
+- 角色卡副本要求角色文件名相符、原文与当前卡一致。多字段副本必须在对应独立分区逐项精确匹配，才合为一份副本。群聊只处理本轮明确选中的成员，核对群编号、成员名单与头像文件名。名字相同也不会按名字猜测。角色身份不唯一、成员停用、成员设定相同、角色段合并或等待期间回复对象变化时跳过。世界书摘录的人物仍按书和条目编号核对。
 - 世界面板还需要本轮 [WORLD_INFO_ACTIVATED](https://github.com/SillyTavern/SillyTavern/blob/ee4bd4fd7bcafc58e35bbad0df2af8b8498859e4/public/scripts/world-info.js#L834-L843) 的书名、编号、内容和位置。只有明确允许补发、宿主支持触发事件且未发现该条触发或同文时，才可改用一条提醒。
 - 历史消息、已载入候选中出现相同原文，或者存在重复来源、签名、工具调用、复合消息、被合并的分区、宏改写等无法核实的情况，会保留原文。主动关闭本聊天的资料授权可阻止后续提供。
+
+## 未加入提示时如何核对
+
+在本次提示通知中展开“查看处理记录”，可逐项查看资料标题和处理原因。仅列本轮已授权、已提供给适配器的材料。未启用的资料、无法核对授权的过期请求以及超时未取得的材料不会列出标题。
+
+| 回执原因 | 可以核对的内容 |
+| --- | --- |
+| 世界书未触发 | 检查激活条件。确实希望在未触发时仍提供资料，可单独开启“世界书未触发时允许另附一次” |
+| 来源已变化 | 在副本中核对当前原文，确认后仅刷新匹配原文，保留手改 |
+| 已有相同内容、重复来源或与历史重合 | 核对是否选了同一条内容。不会替换聊天记录，也不再重复附加 |
+| 角色或系统段无法核实 | 核对本次回复对象和宿主是否保留了独立的角色及世界书分区 |
+| 可能超出上下文 | 减少本轮材料或调整预留空间。整个候选提示未通过预算核对时，原拟加入的每一项都标为跳过 |
 
 ## 上下文预算
 
@@ -25,5 +39,7 @@
 ## 接口和验收
 
 `watchPrompts({ getContext, current, provide, report })` 返回 `{ supported, dispose }`。提供方在 `provide({ scope, type, signal, excludeLast })` 中获取已获准的材料并返回 `{ reminders, replacements, assertActive? }`。每项需有 id、title 和 text。替换另含 original、kind、sourceId 和布尔 fallback。适配器在异步取材后重新检查会话、宿主、提示是否改动和提供方的有效性校验。应用授权、安装状态以及进度版本由提供方核验。
+
+`report` 的 `details` 为逐项回执数组，每项包含 `id`、`title`、`reason` 和 `status`。状态为 `replaced`、`appended`、`fallback` 或 `skipped`，不附资料正文或聊天原文。
 
 运行 `node --test tests/prompts.test.mjs`。测试使用本地合成事件和消息。宿主接口依据上述固定版本源码核对，未在此测试中发送真实模型请求。宿主未给出统一的请求标识，遇到重叠事件会保守跳过，其他版本需单独验证。

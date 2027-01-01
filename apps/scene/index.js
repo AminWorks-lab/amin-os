@@ -1,6 +1,31 @@
 import {controls} from './controls.js';
-import {generationSpec,applyGeneration} from './model.js';
+import {generationSpec,applyGeneration,personOverview} from './model.js';
 import {place,validate,advance,enter,due,acceptEvent,forecasts,stamp,timeText,toMinutes,dateAt,summary,reminders,log} from './model.js';
+
+export async function quick(action, { view, assertActive }) {
+    assertActive();
+    const state = view.read();
+    if (state.readOnly || state.draft) throw Error('请从当前进度操作，先保存或放弃场景草稿。');
+    const value = state.saved;
+    const label = { shortRest:'短休', longRest:'长休', advance10:'推进 10 分钟' }[action];
+    if (!['shortRest','longRest','advance10'].includes(action)) throw Error('未知的时钟动作。');
+    const matches = value.activities.filter(a => a.name.trim() === label);
+    if (action !== 'advance10' && matches.length !== 1) throw Error('请在场景面板核对唯一的“'+label+'”活动与耗时。');
+    const next = advance(value, action === 'advance10' ? 10 : matches[0].cost, label);
+    validate(next);
+    if (!await view.run({ type:'edit', head:state.head, value:next })) throw Error('未保存时间变化。');
+    const head = view.read().head, clock = next.clock;
+    return {
+        message: label+' · '+stamp(value)+' → '+stamp(next),
+        async undo() {
+            assertActive();
+            const live = view.read();
+            if (live.draft || live.readOnly || live.head!==head || live.saved.clock!==clock)
+                throw Error('剧情进度或时钟已有变化，请在场景面板核对。');
+            return view.run({ type:'undo',head });
+        },
+    };
+}
 
 function numeric(input) {
     const raw=String(input).trim();
@@ -31,12 +56,32 @@ export function extracted(raw,calendar) {
 export function mountEditor(root,options) {
     if(options.signal?.aborted)return ()=>{};
     const {value:v,newId,notice,readOnly}=options;
+    const jump = options.focusId;
+    if (jump) options.assertActive?.();
     const {page,add,clear,mark,field,button,ask,note,row,card,dispose,timeline,source,generateDraft}=controls(root,options);
     if(readOnly && options.hasOwnRecord===false){
         note(page,'这条候选没有单独保存的场景与时刻。请在历史中核对之前的记录。','missing');
         return dispose;
     }
     let tab='places', chosen=v.current || v.places[0]?.id, last=null;
+    const saved=options.saved??v;
+    const focusClock = jump === 'clock' && v.clock !== null && saved.clock !== null;
+    const focusPlace = jump && saved.places.some(p=>'place:'+p.id===jump) && v.places.find(p=>'place:'+p.id===jump);
+    // A plan link can only originate from an authorized person overview.
+    function linkedPlan() {
+        if (typeof jump!=='string'||!jump.startsWith('plan:')) return;
+        try {
+            const projected=state=>personOverview(state).find(r=>r.ref===jump);
+            const prior=projected(saved), now=projected(v);
+            if (prior && now && prior.subject===now.subject) return v.plans.find(p=>'plan:'+p.id===jump);
+        } catch { /* Incomplete drafts do not qualify for an external jump. */ }
+    }
+    const focusPlan = linkedPlan();
+    let missing=jump && !focusPlace && !focusPlan && !focusClock;
+    if (focusPlace) chosen=focusPlace.id;
+    if (focusPlan) tab='plans';
+    if (focusClock) tab='clock';
+    let focusBox;
     function apply(next,message='已更新草稿，请保存。'){
         validate(next);Object.assign(v,next);last=null;mark();draw();notice(message);
     }
@@ -47,7 +92,11 @@ export function mountEditor(root,options) {
         add(page,'strong',summary(v),'','summary');
         const nav=row(page);
         for(const [key,title] of [['places','场景'],['clock','时钟'],['plans','日程'],['events','离场事件'],['settings','历法与活动'],['history','记录']])
-            button(nav,title,'tab-'+key,()=>{tab=key;draw();},tab===key?'primary':'',true);
+            button(nav,title,'tab-'+key,()=>{missing=false;tab=key;draw();},tab===key?'primary':'',true);
+        if (missing) {
+            note(page,'当前候选中找不到可查看的原场景、时钟或日程，请重新选择分类。','missing-focus');
+            return;
+        }
         ({places,clock,plans,events,settings,history})[tab]();
     }
     function places(){
@@ -153,6 +202,10 @@ export function mountEditor(root,options) {
         };
         for(const [i,p] of v.plans.entries()){
             const box=card(page,'计划 '+(i+1));
+            if (p===focusPlan) {
+                focusBox=box;
+                add(box,'strong','已定位 · '+p.person+' · '+v.places.find(x=>x.id===p.place)?.name,'','focus-plan');
+            }
             const edit=fn=>change(x=>{fn(x);refresh();});
             field(box,'人物','person-'+i,p.person,edit(x=>p.person=x));
             field(box,'预计地点','plan-place-'+i,p.place,edit(x=>p.place=x),names());
@@ -204,5 +257,7 @@ export function mountEditor(root,options) {
         const preview=card(page,'可供正文使用的提醒');
         note(preview,reminders(v).map(r=>r.title+' · '+r.text).join('\n')||'未启用');
     }
-    draw();return dispose;
+    draw();
+    if (focusBox) focusBox.scrollIntoView?.({block:'nearest'});
+    return dispose;
 }

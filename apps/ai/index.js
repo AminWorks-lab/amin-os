@@ -13,7 +13,7 @@ function mount(root, ctx) {
     let saved = ctx.store.read();
     let config = admin.read(saved.value);
     let selected = config.defaultId, preset = config.profiles.find(p => p.id === selected).preset;
-    let changed = false, busy = false, page = 'profiles', secretInput;
+    let changed = false, busy = false, page = 'profiles', secretInput, passInput, testing;
     const optionList = options => options.map(row => [row.id, row.name]);
     const isAPI = p => ['direct','relay'].includes(p.mode);
     const current = () => config.profiles.find(p => p.id === selected);
@@ -100,7 +100,10 @@ function mount(root, ctx) {
             note(box, '请先保存连接，再为该地址设置密钥。');
             return;
         }
-        note(box, p.base + ' · ' + (admin.hasKey(p.id) ? '已设置' : '尚未设置') + '。仅保留在本机页面内存，不写入聊天。刷新后请重新输入。');
+        let local = false, usable = false, readable = true;
+        try { local = admin.hasLocal(p.id); } catch { readable = false; }
+        try { usable = admin.hasKey(p.id); } catch { note(box,'加密记录已变化，请清除或重新解锁。'); }
+        note(box, p.base + ' · ' + (usable ? '已设置' : '尚未设置') + '。默认仅在页面内存中使用，不写入聊天。');
         const input = secretInput = field(box, 'secret', '新密钥', '', null, 'password');
         input.autocomplete = 'off';
         input.spellcheck = false;
@@ -113,20 +116,77 @@ function mount(root, ctx) {
             render();
             report('本页密钥已更新。');
         });
-        button(actions, 'clear-key', '清除密钥', () => {
+        button(actions, 'clear-key', '清除本页及本机密钥', () => {
+            savedOnly();
+            input.value = '';
+            if (readable) admin.erase(p.id);
+            else admin.forget(p.id);
+            render();
+            report(readable ? '已清除此连接的密钥。' : '已清除本页密钥。本机存储不可用，无法确认加密记录是否已清除。',!readable);
+        });
+        if (local) button(actions, 'lock', '仅锁定本页', () => {
             admin.forget(p.id);
             input.value = '';
             render();
-            report('本页密钥已清除。');
+            report('已锁定。再次使用前需输入口令解锁。');
         });
-        button(actions, 'probe', '测试结构化输出', async () => {
+        if (readable) {
+            const localBox = add(box,'details');
+            add(localBox,'summary',local ? '本机已加密保存 · 按需解锁' : '可选 · 在本机加密记住');
+            note(localBox,'仅此聊天、安装与连接可解锁。请先应用新密钥，再用独立长口令加密。忘记口令无法找回。停用、卸载或改址将清除记录。');
+            const pass = passInput = field(localBox,'passphrase','独立口令（至少 12 字符）','',null,'password');
+            pass.autocomplete = 'off';
+            pass.spellcheck = false;
+            const controls = group(localBox);
+            async function use(unlock) {
+                savedOnly();
+                if (input.value) throw Error('请先应用或清空新密钥。');
+                const password = pass.value;
+                pass.value = '';
+                busy = true; body.inert = true; update();
+                try {
+                    if (unlock) await admin.unlock(p.id,password,life.signal);
+                    else await admin.remember(p.id,password,life.signal);
+                    assertCurrent();
+                    render();
+                    report(unlock ? '已解锁至本页。' : '已加密保存在本机。');
+                } finally { busy = false; body.inert = false; update(); }
+            }
+            if (local) button(controls,'unlock','解锁到本页',() => use(true));
+            if (usable) button(controls,'remember',local?'用当前密钥重新加密':'加密保存本页密钥',() => use(false));
+        } else note(box,'本机存储不可用，仍可只使用本页密钥。');
+        const tests = panel(target,'兼容性测试');
+        if (p.mode === 'relay') button(tests,'relay-info','检查 TT 通道（不发送）',() => {
             savedOnly();
-            if (input.value) throw Error('请先应用或清空刚填写的密钥。');
-            await admin.probe(p.id, life.signal);
-            assertCurrent();
-            if (box.isConnected && !changed) report('本次返回符合测试结构。未自动修改设置。');
+            const info = admin.relayInfo(p.id);
+            report('TT 后台'+(info.available?'已检测到':'不可用')+' · '+(info.hasKey?'已有本页密钥':'缺少本页密钥')+
+                ' · '+info.base+' · '+info.model+' · 等待 '+info.timeout+' 秒。未核验地址许可与后台保活。不会回退直连。');
         });
-        note(box, '格式测试仅向所选模型发送一条固定测试指令，可能计费。');
+        note(tests,'每次只发送一条固定指令，逐次确认，可能计费。仅“当前采样参数”携带自定义参数。单次成功不保证其他组合可用。');
+        const choices = group(tests);
+        for (const [kind,label] of Object.entries(admin.probeKinds)) {
+            button(choices,kind==='schema'?'probe':'probe-'+kind,label,async () => {
+                savedOnly();
+                if (testing) throw Error('请等待本次测试结束，或先取消。');
+                if (input.value) throw Error('请先应用或清空刚填写的密钥。');
+                const control = testing = new AbortController();
+                try {
+                    report(label+' · 等待确认或模型响应。'+(p.mode==='relay' ? '首次连接请留意酒馆的地址授权窗口。' : ''));
+                    await admin.probe(p.id, control.signal,kind);
+                    assertCurrent();
+                    if (box.isConnected && !changed) result.textContent += '通过 · '+label+' · '+p.model+'\n';
+                    report(label+' · 本次符合要求，未修改设置。');
+                } catch (error) {
+                    if (box.isConnected && !changed) result.textContent += label+' · '+(control.signal.aborted?'已取消':error.message)+'\n';
+                    if (!control.signal.aborted) throw error;
+                } finally { if (testing===control) testing = undefined; }
+            });
+        }
+        button(choices,'probe-stop','停止测试',() => {
+            if (testing) { testing.abort(); report('已停止等待。已发出的请求可能仍会计费。'); }
+        });
+        const result = add(tests,'pre','','muted','probe-result');
+        result.style.whiteSpace='pre-wrap';
         if (p.mode === 'direct') {
             button(actions, 'models', '拉取模型列表', async () => {
                 savedOnly();
@@ -214,6 +274,22 @@ function mount(root, ctx) {
                 params.value = JSON.stringify(p.params, null, 2);
                 dirty(); report('参数格式有效。');
             });
+            const row = group(limits);
+            const param = select(row,'param-name','删除覆盖项',
+                ['temperature','top_p','seed','frequency_penalty','presence_penalty','reasoning_effort','stop'].map(id=>[id,id]),
+                'temperature',()=>{},false);
+            button(row,'param-delete','移除此项',() => {
+                const values = admin.parameters(params.value);
+                delete values[param.value];
+                p.params = values;
+                params.value = JSON.stringify(values,null,2);
+                dirty(); report('保存后不再发送 '+param.value+'。');
+            });
+            button(row,'param-reset','清空采样覆盖',() => {
+                p.params = {};
+                params.value = '{}';
+                dirty();
+            });
         }
     }
     function routes() {
@@ -296,11 +372,39 @@ function mount(root, ctx) {
             if (item.running) button(row, 'cancel-' + item.id, '取消任务', () => { admin.cancel(item.id); render(); });
         }
     }
-    const pages = { profiles, presets, routes, tasks };
-    const tabs = Object.entries({profiles:'连接', presets:'预设', routes:'应用分配', tasks:'任务'}).map(([id,title]) =>
+    function defaults() {
+        const box = panel(body,'同账号的本机默认连接模板');
+        note(box,'只共享一条连接及其请求选项。不会包含密钥、预设正文或应用分配，不会自动应用。复制时会新增连接并设为本聊天默认，消息预设只包含本次要求。');
+        let previous;
+        try { previous = admin.template(); }
+        catch (error) { note(box,error.message); }
+        if (previous) {
+            const details = add(box,'pre',JSON.stringify({...previous,id:undefined,preset:undefined},null,2),'muted','template-preview');
+            details.style.whiteSpace = 'pre-wrap';
+            button(box,'template-copy','复制为本聊天默认（待保存）',() => {
+                config = admin.copyTemplate(previous,config);
+                selected = config.defaultId; preset = current().preset;
+                page = 'profiles'; dirty(); render();
+            });
+        } else note(box,'暂无可用模板。');
+        button(box,'template-save','将已保存的本聊天默认连接设为模板',async () => {
+            savedOnly();
+            if (await admin.publish(life.signal)) { render(); report('已保存模板。其他聊天保持原样。'); }
+        });
+        button(box,'template-clear','删除本机模板',() => { admin.clearTemplate(); render(); report('本机模板已删除。'); });
+        const keys = panel(body,'本聊天密钥');
+        button(keys,'erase-all','清除本聊天全部本页及本机密钥',() => {
+            admin.eraseAll(); render(); report('已清除本聊天密钥并取消等待中的请求。');
+        });
+    }
+    const pages = { profiles, presets, routes, tasks, defaults };
+    const tabs = Object.entries({profiles:'连接', presets:'预设', routes:'应用分配', defaults:'本机模板', tasks:'任务'}).map(([id,title]) =>
         [id,button(nav, id, title, () => { page = id; render(); })]);
     function render() {
         assertCurrent();
+        testing?.abort();
+        if (passInput) passInput.value = '';
+        passInput = null;
         if (secretInput) secretInput.value = '';
         secretInput = null;
         for (const [id,tab] of tabs) tab.setAttribute('aria-pressed', String(id === page));
@@ -336,6 +440,8 @@ function mount(root, ctx) {
     render();
     function close() {
         life.abort();
+        testing?.abort();
+        if (passInput) passInput.value = '';
         if (secretInput) secretInput.value = '';
         ctx.signal.removeEventListener('abort', close);
         shell.remove();

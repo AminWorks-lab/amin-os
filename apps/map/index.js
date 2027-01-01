@@ -483,7 +483,7 @@ export function mountEditor(root, options) {
         if (editable() && m) {
             const settings=row(body);
             toggle(settings,'将当前位置加入正文提醒','remind',value.remind,v=>mutate(()=>{value.remind=v;}));
-            toggle(settings,'锁定联动位置修改','lock',value.locked,v=>mutate(()=>{value.locked=v;}));
+            toggle(settings,'锁定联动位置与路网修改','lock',value.locked,v=>mutate(()=>{value.locked=v;}));
         }
         if (editable()) {
             const info=el(body,'details','');
@@ -508,5 +508,23 @@ export function mountEditor(root, options) {
         closed=true;pending?.abort();drawing?.close();signal?.removeEventListener('abort',dispose);
     }
     signal?.addEventListener('abort',dispose,{once:true});
+    if (options.focusId && options.focusId !== 'map:overview') {
+        let found = false;
+        for (const map of value.maps) {
+            if (!visible(value, map)) continue;
+            const id = options.focusId;
+            const road = map.edges.find(r => 'road:' + r.id === id && byId(map.nodes,r.to)?.found);
+            const target = map.nodes.find(n => n.found && (road ? n.id === road.from :
+                id === 'current' ? n.id === value.current : 'place:' + n.id === id));
+            if (!target) continue;
+            mapId = map.id;
+            selected = target.id;
+            edge = road?.id || '';
+            cameras.set(mapId, { ...project(target,map.mode), z: Math.max(cameras.get(mapId)?.z || 0,72) });
+            found = true;
+            break;
+        }
+        if (!found) notice?.('该条目在当前地图已不可见，已打开地图首页。');
+    }
     draw();return dispose;
 }

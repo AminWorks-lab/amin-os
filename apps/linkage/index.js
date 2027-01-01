@@ -1,5 +1,9 @@
-import { fieldsOf, requestFor, sourceOf, evaluate, selectedActions, literalStatus } from './analysis.js';
+import { fieldsOf, automaticPlan, defaultAutoLimit, sourceOf, evaluate, selectedActions, literalStatus } from './analysis.js';
 import { mountGeneration } from './generation.js';
+import { manualOptions, copyPreview } from './manual.js';
+import { planRequest } from './selection.js';
+import { verifyWorld } from './books.js';
+import { recoverEvents } from './recovery.js';
 
 function elements(root) {
     function add(parent, tag, text, css = '', test = '') {
@@ -115,9 +119,110 @@ function fieldSelector(root, fields, ui, options) {
         .map(([field, select]) => ({ ...field, mode: select.value }));
 }
 
+// This control is constructed only for manual review. Never put the selection
+// into the remembered field template, authorization, or automatic jobs.
+function statusRulePicker(root, tx, choices, ui, check, changed) {
+    if (typeof tx.statusRules !== 'function') return;
+    const { add, run, flag } = ui;
+    const section = add(root,'details','','panel stack','status-rules');
+    add(section,'summary','状态更新规则 · 仅本次核对');
+    add(section,'small','先将状态字段设为“每次核对”。预览会列出启用的通用更新规则及同名角色规则。勾选后才会附加。','muted');
+    function input(id,label) {
+        const node = add(add(section,'label',label,'field'),'input',undefined,'','status-'+id);
+        node.maxLength = 100;
+        node.oninput = () => { clear(); changed(); };
+        return node;
+    }
+    const role = input('role','角色名称（留空只看通用规则）');
+    const user = input('user','用户称呼（用于替换 {{user}}）');
+    const preview = add(section,'pre','','','status-preview');
+    preview.style.cssText = 'overflow-wrap:anywhere;white-space:pre-wrap;max-height:16rem;overflow:auto';
+    let ticket;
+    const allowed = () => choices().some(f => f.owner === 'amin.status' && f.mode === 'review' && !f.applied);
+    const load = run(section,'status-load','预览匹配的规则',async () => {
+        clear();
+        changed();
+        if (!allowed()) throw Error('请先选择允许核对的状态字段。');
+        check();
+        await tx.verify();
+        check();
+        if (!allowed()) throw Error('状态字段选择已变化。');
+        const args = { role:role.value.trim(), user:user.value.trim() };
+        const snapshot = structuredClone(tx.statusRules(args));
+        if (!snapshot.rows.length) {
+            preview.textContent = '没有匹配的更新规则，可在状态面板中编辑。';
+            return;
+        }
+        const identity = JSON.stringify([args,snapshot]);
+        ticket = { identity, rows:snapshot.rows, verify() {
+            check();
+            if (JSON.stringify([args,tx.statusRules(args)]) !== identity) throw Error('状态规则或权限已变化，请重新核对。');
+        } };
+        preview.textContent = snapshot.rows.map(row => '【' + row.范围 + '】' + row.标题 + '\n' + row.要求).join('\n\n');
+        include.disabled = false;
+    },'quiet');
+    const include = flag(section,'status-include','本次附加上方全部状态更新规则');
+    include.onchange = changed;
+    function clear() {
+        ticket = null;
+        include.checked = false;
+        include.disabled = true;
+        preview.textContent = '';
+    }
+    clear();
+    return { clear, read() {
+        load.disabled = !allowed();
+        if (load.disabled) clear();
+        if (!include.checked) return;
+        if (!ticket) throw Error('请重新预览状态更新规则。');
+        ticket.verify();
+        return ticket;
+    } };
+}
+
+function automaticBudget(pane, ui, host, saved, include, choices, picker) {
+    const { add } = ui;
+    const label = add(pane,'label','每次自动分析的提示字符上限','field');
+    const input = add(label,'input',undefined,'','auto-limit');
+    input.type = 'number';
+    input.min = '1000';
+    input.max = '78000';
+    input.step = '1';
+    input.value = String(saved?.limit === undefined ? defaultAutoLimit : saved.limit);
+    const estimate = add(pane,'small','','muted','auto-estimate');
+    estimate.setAttribute('role','status');
+    add(pane,'small','只计算应用组装的提示，包括规则、格式、所选字段、回复和勾选的相邻输入。回复和输入另限 48000 字符。' +
+        '不含模型预设及宿主附加内容，不等同于模型用量。超限整次跳过，不截断或删字段。调整须重新授权。','muted');
+    function options() {
+        const fields = choices(), limit = Number(input.value);
+        const base = automaticPlan({ floor:1, reply:'' },fields,limit);
+        if (base.overflow) throw Error('仅按当前字段和格式就需要约 ' + base.total +
+            ' 字符，超出上限 ' + base.overflow + ' 字符。请减少字段或调高上限。');
+        return { fields, includeUser:include.checked, limit };
+    }
+    function display() {
+        try {
+            const { fields, includeUser, limit } = options();
+            const source = sourceOf(host.timeline(),includeUser);
+            const plan = automaticPlan(source,fields,limit);
+            estimate.className = plan.overflow ? 'notice error' : 'muted';
+            estimate.textContent = '以当前回复试算 ' + plan.total + ' / ' + limit + ' 字符。' +
+                (plan.overflow ? '超出 ' + plan.overflow + ' 字符，同等长度将跳过。' : '还可容纳 ' + (limit-plan.total) + ' 字符。') +
+                '新回复会重新计算。';
+        } catch (error) {
+            estimate.className = 'muted';
+            estimate.textContent = '暂不能试算。' + error.message;
+        }
+    }
+    picker.changed = include.onchange = input.oninput = display;
+    display();
+    return options;
+}
+
 function review(root, job, ui, commit, discard) {
     const { add, flag, run, notice } = ui;
-    const { tx, events, source } = job;
+    const { tx, events, source, recovery } = job;
+    const selectedBatch = () => recovery ? recovery.selected() : selectedActions(events);
     const box = add(root, 'section', '', 'panel stack', 'review');
     add(box, 'h3', tx.label + ' · 依据版本 ' + tx.version);
     if (!events.length) {
@@ -126,30 +231,43 @@ function review(root, job, ui, commit, discard) {
         return;
     }
     add(box, 'p', '同一事件的动作一起选择。取消勾选可以略过独立事件。', 'muted');
+    if (recovery) {
+        const summary = add(box, 'div', '', 'panel stack', 'recovery');
+        add(summary, 'strong', '取回 ' + events.length + ' 个完整事件，尚未保存。');
+        add(summary, 'p', '请逐项核对原文和前后关系，再勾选可以独立成立的事件。缺少前置条件的事件请留空。', 'muted');
+        for (const reason of recovery.notes) add(summary,'div', reason, 'muted');
+    }
     for (const [i, event] of events.entries()) {
         const part = add(box, 'section', '', 'panel stack');
-        const selected = flag(part, 'event-' + i, event.reason, event.selected);
+        const heading = event.originalIndex ? '原第 ' + event.originalIndex + ' 项 · ' + event.reason : event.reason;
+        const selected = flag(part, 'event-' + i, heading, event.selected);
         selected.onchange = () => { event.selected = selected.checked; refresh(); };
         add(part, 'div', '第 ' + source.floor + ' 楼 · ' + event.quote, 'muted');
-        for (const row of event.descriptions) add(part, 'div', row);
+        for (const row of event.descriptions) add(part, 'div', row).style.whiteSpace = 'pre-wrap';
     }
     const total = add(box, 'p', '', 'muted', 'totals');
     const actions = add(box, 'div', '', 'row');
     const apply = run(actions, 'save', '核对并保存', async () => {
+        if (job.verify) await job.verify();
+        if (!root.contains(box)) return;
         tx.assertActive();
-        const { commands } = selectedActions(events);
+        const { commands } = selectedBatch();
         tx.validate(commands);
-        if (await tx.commit(commands, '采纳第 ' + source.floor + ' 楼的剧情变化')) {
+        if (await tx.commit(commands, '采纳第 ' + source.floor + ' 楼的剧情变化', { verify:job.verify })) {
             commit();
             notice('所选事件已一起保存。可在任一进度应用中撤销。');
         }
     }, 'primary');
     run(actions, 'ignore', '忽略本批', discard, 'quiet');
+    if (recovery && job.back) run(actions, 'recovery-back', '返回修正原文', () => { box.remove(); job.back(); }, 'quiet');
     function refresh() {
         try {
-            const { commands, balances } = selectedActions(events);
+            const { commands, balances } = selectedBatch();
+            tx.validate(commands);
             total.textContent = '已选 ' + commands.length + ' 项变化' +
-                (balances.length ? ' · 购入后余额 ' + balances.join('、') : '');
+                (balances.length ? ' · 购入后余额 ' + balances.join('、') : '') +
+                (commands.some(c=>c.owner === 'amin.scene' && c.arg.id === 'scene:enter') ?
+                    '。先处理原场景字段，再切换场景，最后推进时间。' : '');
             apply.disabled = false;
         } catch (error) { total.textContent = error.message; apply.disabled = true; }
     }
@@ -159,32 +277,83 @@ function review(root, job, ui, commit, discard) {
 // Only the lifetime of this chat and this candidate can retain a suggestion.
 // A dismounted editor never writes an analysis result to another chat.
 export function activate(ctx) {
-    let pending, status = '', refresh, running = false;
-    async function afterReply({ tx, fields, includeUser, request }) {
-        if (running) return;
+    let pending, status = '', refresh, running = false, closeView, disposed = false;
+    function announce(){
+        if (!disposed && !ctx.signal.aborted) ctx.analysis?.refresh?.();
+    }
+    function requireCandidate({source,tx,includeUser,authorization,limit}) {
+        tx.assertActive();
+        const latest = sourceOf(ctx.host.timeline(),includeUser);
+        const grant = ctx.analysis?.current?.();
+        if (disposed || ctx.signal.aborted || !Number.isSafeInteger(source.floor) || source.floor < 1 ||
+            !source.candidate || !source.revision || latest.floor !== source.floor || latest.candidate !== source.candidate ||
+            latest.revision !== source.revision || latest.reply !== source.reply || latest.user !== source.user ||
+            (ctx.analysis?.current && (!grant || grant.paused || grant.id !== authorization ||
+                (grant.limit === undefined ? defaultAutoLimit : grant.limit) !== limit)))
+            throw Error('授权、资料或候选已变化，请重新核对。');
+    }
+    function currentJob(){
+        if (!pending) return null;
+        try { requireCandidate(pending); return pending; }
+        catch { pending=null; status='资料已变化，之前的建议已失效。'; return null; }
+    }
+    function suggestions(){
+        if (!pending) return null;
+        const job = currentJob();
+        if (!job) {
+            try { refresh?.(); } catch { closeView?.(); }
+            return null;
+        }
+        // Floor controls can only navigate here. Keep the commands, selection
+        // state and transaction inside the single editor.
+        return {floor:job.source.floor,events:job.events.map(({reason,quote,descriptions})=>
+            ({reason,quote,descriptions:[...descriptions]}))};
+    }
+    async function afterReply({ tx, fields, includeUser, request, limit = defaultAutoLimit }) {
+        if (running || disposed || ctx.signal.aborted) return;
         running = true;
         try {
+            if (pending) { pending=null; announce(); }
             status = '正在单独分析已完成的回复…';
             refresh?.();
             const source = sourceOf(ctx.host.timeline(), includeUser);
-            const prompt = requestFor(source, fields);
+            const job = {source,tx,includeUser,limit,authorization:ctx.analysis?.current?.()?.id};
+            requireCandidate(job);
+            const { prompt, total, overflow } = automaticPlan(source,fields,limit);
+            if (overflow) throw Error('自动分析提示 ' + total + ' / ' + limit + ' 字符，超出 ' + overflow +
+                ' 字符。已跳过，未向模型发送。可减少字段或调整上限后重新授权。');
             const output = await request(prompt);
             await tx.verify();
-            const events = evaluate(output, source, fields, tx);
-            if (literalStatus(source, fields, events) && tx.applyAutomatic) {
+            requireCandidate(job);
+            let events, recovery;
+            try { events = evaluate(output, source, fields, tx); }
+            catch (error) {
+                // A salvaged proposal always needs explicit review, even
+                // when it would otherwise match a literal auto-save rule.
+                tx.assertActive();
+                try { recovery = recoverEvents(output, source, fields, tx); }
+                catch { throw error; }
+                events = recovery.events;
+            }
+            if (!recovery && literalStatus(source, fields, events) && tx.applyAutomatic) {
                 await tx.applyAutomatic(selectedActions(events).commands);
                 status = '已按授权更新本楼明确指定的数值，可在进度历史撤销。';
             } else {
-                pending = events.length ? { source, tx, events } : null;
-                status = pending ? '本楼有 ' + events.length + ' 个变化待核对，打开剧情联动查看。' : '本楼没有待核对的变化。';
+                pending = events.length ? { ...job, events, recovery } : null;
+                status = recovery ? '分析结果有缺漏，取回 ' + events.length + ' 个完整事件待手动核对，未自动保存。'
+                    : pending ? '本楼有 ' + events.length + ' 个变化待核对，打开剧情联动查看。' : '本楼没有待核对的变化。';
+                if (pending) announce();
             }
             ctx.notify(status);
         } catch (error) {
             status = '本楼分析未完成，正文已保留。' + error.message;
-            if (!ctx.signal.aborted) ctx.notify(status);
+            if (!disposed && !ctx.signal.aborted) ctx.notify(status);
         } finally { running = false; refresh?.(); }
     }
     function mount(root, { viewSignal } = {}) {
+        if (disposed || ctx.signal.aborted || viewSignal?.aborted) return ()=>{};
+        closeView?.();
+        closeView=close;
         const page = root.ownerDocument.createElement('div');
         root.append(page);
         page.className = 'stack';
@@ -227,6 +396,8 @@ export function activate(ctx) {
                 if (saved?.paused) add(area, 'p', saved.paused, 'notice error');
                 add(area, 'p', '只在酒馆完成新回复后发起一次独立请求，可能产生费用。切换候选、读档和普通编辑不会发起请求。');
                 if (saved) {
+                    add(area,'p',saved.limit === undefined ? '旧授权没有设置上限，当前按每次 ' + defaultAutoLimit +
+                        ' 字符执行。调整请重新授权。' : '已授权上限 · 每次 ' + saved.limit + ' 字符。','muted','auto-current');
                     add(area, 'p', saved.route + ' · ' + saved.fields.length + ' 个字段' +
                         (saved.includeUser ? ' · 带入相邻用户输入' : ' · 仅正文'));
                     for (const field of saved.fields) add(area, 'small', field.title + ' · ' + title(field.mode), 'muted');
@@ -234,20 +405,33 @@ export function activate(ctx) {
                         await ctx.analysis.disable();
                         pending = null;
                         status = '';
+                        announce();
                         draw();
                         notice('已撤销，不会再发起自动分析。');
                     });
                 }
                 add(area, 'p', '默认由你确认所有变化。只有单条完整回复恰好为“组名 · 字段名=数值”，且这个状态数值已逐项授权，才允许自动保存。', 'muted');
             } else {
-                if (status) notice(status);
-                if (pending) {
-                    try { pending.tx.assertActive(); }
-                    catch { pending = null; status = ''; notice('资料已变化，之前的建议已失效。', true); }
-                }
-                if (pending) {
-                    const clear = () => { pending = null; status = ''; draw(); };
-                    review(area, pending, ui, clear, clear);
+                const existed = !!pending;
+                const job = currentJob();
+                if (status) notice(status,existed && !job);
+                if (job) {
+                    const clear = () => {
+                        if (pending !== job) return;
+                        pending = null;
+                        status = '';
+                        announce();
+                        refresh?.();
+                    };
+                    const verify = () => {
+                        check();
+                        if (currentJob() !== job) {
+                            refresh?.();
+                            announce();
+                            throw Error('本批建议已失效。');
+                        }
+                    };
+                    review(area, { ...job, verify }, ui, clear, clear);
                     return;
                 }
                 add(area, 'h3', '从完成的回复中核对事实');
@@ -258,7 +442,7 @@ export function activate(ctx) {
                 const tx = await ctx.batch.open({ signal });
                 check();
                 if (!tx) return;
-                const fields = fieldsOf(tx);
+                const fields = fieldsOf(tx).filter(f=>!automatic || !f.manualOnly);
                 if (!fields.length) throw Error('没有可建议修改的字段。请先保存资料，或在人物与世界面板中开启建议权限。');
                 start.hidden = true;
                 const pane = add(area, 'div', '', 'panel stack');
@@ -269,31 +453,42 @@ export function activate(ctx) {
                     add(detail, 'summary', '查看这条回复');
                     add(detail, 'p', source.reply);
                 }
-                const template = ctx.preferences?.read();
+                const template = automatic ? null : ctx.preferences?.read();
                 const initial = !automatic && template?.value?.manual ? template.value.manual : saved;
                 const include = flag(pane, 'input', '包含紧邻本楼的用户输入', !!initial?.includeUser);
                 const picker = { automatic, initial };
                 const choices = fieldSelector(pane, fields, ui, picker);
+                const readBudget = automatic && automaticBudget(pane,ui,ctx.host,saved,include,choices,picker);
                 const actions = add(pane, 'div', '', 'row');
                 run(actions, 'reset', '重新选择', () => draw(), 'quiet');
                 if (automatic) {
                     run(actions, 'authorize', '核对授权范围', async () => {
-                        await ctx.analysis.enable({ fields: choices(), includeUser: include.checked }, tx, signal);
+                        const enabled = await ctx.analysis.enable(readBudget(), tx, signal);
                         check();
+                        if (enabled === false) return notice('已取消，原授权范围和上限未改变。');
                         draw();
                     }, 'primary');
                     return;
                 }
+                const ensureActive = () => { check(); tx.assertActive(); };
+                const controls = manualOptions(pane,ui,{
+                    fields, host:ctx.host, initial, check:ensureActive, changed:()=>refreshManual(),
+                });
+                const statusRules = fields.some(f => f.owner === 'amin.status' && !f.applied) ?
+                    statusRulePicker(pane,tx,choices,ui,ensureActive,()=>refreshManual()) : undefined;
                 if (template) {
                     run(actions, 'template', '记住本聊天选项', async () => {
                         tx.assertActive();
                         const items = choices().map(({ key, mode }) => ({ key, mode }));
                         if (items.length > 120) throw Error('请减少选中的字段。');
+                        const options = controls.options();
+                        if (!Number.isInteger(options.limit) || options.limit < 1000 || options.limit > 78000)
+                            throw Error('资料上限须为 1000 到 78000 之间的整数。');
                         await ctx.preferences.write({ ...template.value,
-                            manual: { includeUser: include.checked, fields: items } }, template.version);
+                            manual: { includeUser: include.checked, fields: items, options } }, template.version);
                         check();
                         draw();
-                        notice('已记住手动核对选项。只记字段标识，不会发送内容或授权自动分析。');
+                        notice('已记住手动核对选项和字段标识，不保存参考正文或授权自动分析。');
                     }, 'quiet');
                 }
                 let reference = null, refMessage;
@@ -306,12 +501,12 @@ export function activate(ctx) {
                         tx.assertActive();
                         if (!chosen) return;
                         reference = chosen;
-                        promptView.textContent = '';
+                        refreshManual();
                         refMessage.textContent = '仅下次核对使用 · ' + chosen.items.map(r => r.title).join('、');
                     });
                     run(row, 'forget', '移除参考', () => {
                         reference = null;
-                        promptView.textContent = '';
+                        refreshManual();
                         refMessage.textContent = '已移除本次参考。';
                     }, 'quiet');
                 }
@@ -333,56 +528,98 @@ export function activate(ctx) {
                 add(more, 'small', '粘贴或修改下方 JSON，仅在本页核对。更换字段后需重新检查编号。', 'muted');
                 const pasted = add(more, 'textarea', '', '', 'json');
                 pasted.placeholder = '{"events":[]}';
-                const binding = () => JSON.stringify(choices().map(field => [field.key, field.mode]));
+                function calculate() {
+                    ensureActive();
+                    reference?.assertActive();
+                    const source = sourceOf(ctx.host.timeline(),include.checked);
+                    const options = controls.read();
+                    const rules = statusRules?.read();
+                    const plan = planRequest(source,fields,choices(),{ ...options, extra:extra.value, references:reference?.items,
+                        statusRules:rules?.rows });
+                    return { ...plan, source, world:options.world, rulesTicket:rules };
+                }
+                function prepare() {
+                    const plan = calculate();
+                    if (plan.issues.length) throw Error(plan.issues.join(' '));
+                    return plan;
+                }
+                const binding = (plan=calculate()) => JSON.stringify([plan.fields.map(field => [field.key, field.mode]),plan.rulesTicket?.identity]);
+                const stamp = plan => JSON.stringify([binding(plan),plan.source,plan.prompt,plan.materials,plan.world,plan.preset]);
                 const mismatch = add(more, 'small', '', 'notice error', 'mismatch');
                 mismatch.hidden = true;
-                let inputBinding, previous = binding();
-                const checkBinding = () => {
-                    const current = binding();
-                    if (current !== previous) promptView.textContent = '';
-                    previous = current;
+                const fallback = add(more,'textarea','','','copy-text');
+                fallback.readOnly = fallback.hidden = true;
+                let inputBinding, previous, originalCheck;
+                function refreshManual() {
+                    let current, identity;
+                    try {
+                        const plan = calculate();
+                        controls.display(plan);
+                        current = binding(plan);
+                        identity = stamp(plan);
+                    } catch (error) { controls.display(error); }
+                    if (identity !== previous || !identity) {
+                        promptView.textContent = fallback.value = '';
+                        fallback.hidden = true;
+                    }
+                    previous = identity;
                     mismatch.hidden = !pasted.value.trim() || inputBinding === current;
                     mismatch.textContent = mismatch.hidden ? '' : '选择已更改。请还原原选项，或清空后按新的字段编号重新粘贴。';
-                };
-                picker.changed = checkBinding;
-                pasted.oninput = () => {
-                    if (!pasted.value.trim()) inputBinding = undefined;
-                    else inputBinding ??= binding();
-                    checkBinding();
-                };
-                include.onchange = extra.oninput = () => { promptView.textContent = ''; };
-                function prepare() {
-                    tx.assertActive();
-                    const source = sourceOf(ctx.host.timeline(), include.checked);
-                    reference?.assertActive();
-                    const fields = choices(), prompt = requestFor(source, fields,
-                        { extra: extra.value, references: reference?.items });
-                    return { fields, source, prompt };
                 }
-                run(more, 'preview', '查看本次提示', () => {
-                    const { prompt } = prepare();
-                    promptView.textContent = prompt.length + ' 字符（不含模型预设）\n' + prompt;
+                picker.changed = include.onchange = extra.oninput = refreshManual;
+                refreshManual();
+                pasted.oninput = () => {
+                    if (!pasted.value.trim()) inputBinding = originalCheck = undefined;
+                    else { try { inputBinding ??= binding(); } catch { inputBinding = 'invalid'; } }
+                    refreshManual();
+                };
+                async function verifySources(current,world,guard) {
+                    guard();
+                    await tx.verify();
+                    await current?.verify();
+                    await verifyWorld(ctx.host,world,guard);
+                    guard();
+                }
+                async function checkedPlan() {
+                    const plan = prepare(), current = reference, identity = stamp(plan);
+                    if (!current && !plan.world.length && !plan.rulesTicket) return plan;
+                    await verifySources(current,plan.world,()=>{
+                        if (reference !== current || stamp(prepare()) !== identity) throw Error('资料范围已变化，请重新核对。');
+                    });
+                    return plan;
+                }
+                const copyBar = add(more,'div','','row');
+                const booksText = plan => plan.materials?.books ? '预设世界书块\n' + plan.materials.books + '\n本次要求\n' : '';
+                run(copyBar, 'preview', '查看本次提示', async () => {
+                    const plan = await checkedPlan();
+                    promptView.textContent = plan.total + ' 字符（不含模型预设自带文字）\n' + booksText(plan) + plan.prompt;
                 });
+                for (const [key,label] of [['prompt','本次提示'],['rules','规则'],['data','资料']]) {
+                    run(copyBar,'copy-'+key,'复制'+label,async()=>{
+                        const plan = await checkedPlan();
+                        await copyPreview(fallback,(key === 'rules' ? '' : booksText(plan)) + plan[key],notice);
+                    },'quiet');
+                }
                 let analyzing = false;
-                async function analyze(manual) {
+                async function analyze(manual, partial = false) {
                     if (analyzing) return;
                     if (manual && inputBinding && inputBinding !== binding()) {
                         throw Error('选中的字段和粘贴时不同，无法沿用原编号。请重新核对。');
                     }
-                    const { source, fields, prompt } = prepare();
+                    const plan = prepare(), identity = stamp(plan);
+                    const { source, fields, prompt, world, materials } = plan;
                     const job = new AbortController(), stop = () => job.abort();
                     signal.addEventListener('abort', stop, { once: true });
                     const current = reference;
                     const checkJob = () => {
                         check();
-                        if (job.signal.aborted || reference !== current || prepare().prompt !== prompt)
+                        if (job.signal.aborted || reference !== current || stamp(prepare()) !== identity)
                             throw Error('资料范围已变化或操作已取消，请重新核对。');
                     };
+                    const prior = manual ? originalCheck : null;
                     const verify = async () => {
-                        checkJob();
-                        await tx.verify();
-                        await current?.verify();
-                        checkJob();
+                        await prior?.();
+                        await verifySources(current,world,checkJob);
                     };
                     analyzing = true;
                     abort.hidden = manual;
@@ -391,16 +628,25 @@ export function activate(ctx) {
                         await verify();
                         notice(manual ? '正在核对粘贴的结果…' : '正在单独核对本楼，正文保持不变。');
                         const text = manual ? pasted.value : await ctx.host.generate(prompt,
-                            { signal: job.signal, assertActive: tx.assertActive, verify });
+                            { signal: job.signal, assertActive: checkJob, verify, materials });
                         check();
                         await verify();
-                        let events;
-                        try { events = evaluate(text, source, fields, tx); }
+                        let events, recovery;
+                        try {
+                            if (partial) {
+                                recovery = recoverEvents(text, source, fields, tx);
+                                events = recovery.events;
+                            } else events = evaluate(text, source, fields, tx);
+                        }
                         catch (error) {
                             if (!manual && typeof text === 'string' && text.length <= 120000) {
                                 pasted.value = text;
                                 inputBinding = binding();
-                                checkBinding();
+                                originalCheck = () => verifySources(current,world,()=>{
+                                    ensureActive();
+                                    plan.rulesTicket?.verify();
+                                });
+                                refreshManual();
                                 raw.hidden = false;
                                 rawView.textContent = text;
                                 more.open = true;
@@ -409,23 +655,37 @@ export function activate(ctx) {
                         }
                         pane.hidden = true;
                         const finish = () => { status = ''; draw(); };
-                        review(area, { source, tx, events }, ui, finish, finish);
+                        review(area, { source, tx, events, recovery,
+                            back() { pane.hidden=false; more.open=true; notice('已返回，未保存。'); },
+                            async verify() {
+                                await prior?.();
+                                await verifySources(current,world,()=>{
+                                    ensureActive();
+                                    plan.rulesTicket?.verify();
+                                });
+                            },
+                        }, ui, finish, finish);
                         notice('');
                     } catch (error) {
                         go.textContent = '重试分析';
                         throw error;
                     } finally {
                         signal.removeEventListener('abort', stop);
+                        if (plan.rulesTicket) statusRules.clear();
                         if (current && reference === current) {
                             reference = null;
                             refMessage.textContent = '本次参考已结束，再次分析需要重新选择。';
-                            promptView.textContent = '';
                         }
+                        if (world.length && JSON.stringify(controls.books.read()) === JSON.stringify(world))
+                            controls.books.clear();
+                        refreshManual();
                         analyzing = false;
                         abort.hidden = true;
                     }
                 }
                 run(more, 'paste', '核对粘贴结果', () => analyze(true));
+                run(more, 'recover', '只核对完整事件', () => analyze(true,true), 'quiet');
+                add(more,'small','结果被截断或部分事件有误时可单独取回完整事件。不会补写残缺内容或自动勾选。','muted');
                 const go = run(actions, 'analyze', '分析本楼', () => analyze(false), 'primary');
                 const abort = add(actions, 'button', '停止等待', '', 'cancel');
                 abort.type = 'button';
@@ -434,15 +694,19 @@ export function activate(ctx) {
         }
         refresh = () => { if (tab === 'manual') draw(); };
         function close() {
+            if (closeView !== close) return;
+            closeView=null;
             control?.abort();
             release?.();
             refresh = null;
             viewSignal?.removeEventListener('abort', close);
+            ctx.signal.removeEventListener('abort',close);
             page.remove();
         }
         viewSignal?.addEventListener('abort', close, { once: true });
+        ctx.signal.addEventListener('abort',close,{once:true});
         draw();
         return close;
     }
-    return { mount, afterReply, dispose() { pending = null; refresh = null; } };
+    return { mount, afterReply, suggestions, dispose() { disposed=true; pending = null; closeView?.(); } };
 }

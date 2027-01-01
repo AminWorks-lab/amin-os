@@ -66,6 +66,14 @@ test('分段保留标点、换行边界和补充平面字符', () => {
     assert.throws(() => segments('a', 1));
 });
 
+test('服务的增益设置不会把本机联动音量推过 100%', () => {
+    const { synth, env } = browser();
+    const player = createPlayer(env, () => {});
+    player.play('“保留语音服务设置”', { dialogueVolume: 1.5 }, undefined, () => {});
+    assert.equal(synth.queue[0].volume, 1);
+    player.stop();
+});
+
 test('只接受已确认的本地声音，逐段复核，未占用时不触碰其他队列', () => {
     const { synth, env } = browser();
     const player = createPlayer(env, () => {});

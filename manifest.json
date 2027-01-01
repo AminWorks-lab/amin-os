@@ -7,6 +7,6 @@
   "css": "host.css",
   "hooks": { "chatSurface": "registerChatSurface" },
   "author": "AminWorks-lab",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "auto_update": false
 }

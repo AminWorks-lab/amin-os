@@ -4,7 +4,7 @@ import { applySuggestions, buildPrompt, explain, parseSuggestion, selectedFields
 
 export function mountAssistant({ section, add, button, control, check, bind, show, selectText,
     host = {}, references, floor, data, value, saved, active, confirm, newId, apply, signal, notice }) {
-    let selected, recent, characters, task, round = 0;
+    let selected, recent, characters, personas, task, round = 0;
     const choices = new Map();
     const context = section('场景、关系与其他资料', 'context');
     add(context, 'p', 'muted', '', '按需查看位置、行政归属、时间、天气或关系。只显示本次选取的资料，不写入状态。');
@@ -43,7 +43,7 @@ export function mountAssistant({ section, add, button, control, check, bind, sho
     if (!saved.groups.length) mode.value = 'fill';
     const role = control(root, '角色名称 · 匹配专属规则', 'role');
     const user = control(root, '用户称呼', 'user');
-    const persona = control(root, '本次人设（选填）', 'persona', 'textarea');
+    const persona = control(root, '手填人设补充（选填）', 'persona', 'textarea');
     const instructions = control(root, '本次要求（选填）', 'instructions', 'textarea');
     const include = check(root, '加入上方选取的资料', 'include');
     include.disabled = !references?.pick;
@@ -64,6 +64,10 @@ export function mountAssistant({ section, add, button, control, check, bind, sho
             const boxes = items.map((item, i) => {
                 const label = render(item, i, items.length);
                 const node = check(rows, label, id + '-' + i);
+                if (kind === 'character') button(rows, '用此名称匹配角色规则', id + '-name-' + i, () => {
+                    invalidate();
+                    role.value = item.title;
+                }, 'quiet');
                 const detail = add(rows, 'details');
                 add(detail, 'summary', '', '', '查看原文');
                 show(detail, item.text);
@@ -72,12 +76,15 @@ export function mountAssistant({ section, add, button, control, check, bind, sho
             });
             const source = { items, boxes, load, kind };
             if (kind === 'recent') recent = source;
+            else if (kind === 'persona') personas = source;
             else characters = source;
         });
     }
     if (host.recent) pickRows('recent', 'recent', '选择近 20 条发言', () => host.recent(20, floor?.index),
         (item, i, n) => '倒数第 ' + (n - i) + ' 条 · ' + (item.name || (item.isUser ? '本人' : '角色')));
     if (host.listSources) pickRows('character', 'character', '选择角色卡原文', () => host.listSources('character'),
+        item => item.title + ' · ' + item.source);
+    if (host.listSources) pickRows('persona', 'identity', '选取酒馆用户人设 · 仅本次请求', () => host.listSources('persona'),
         item => item.title + ' · ' + item.source);
 
     const fields = section('已存字段 · 选取作为参考或更新目标', 'source', root);
@@ -139,7 +146,7 @@ export function mountAssistant({ section, add, button, control, check, bind, sho
         const sources = reference?.items.map(({ title, text }) => ({ title, text })) ?? [];
         if (persona.value.trim()) sources.push({ title: '本次人设', text: persona.value.trim() });
         const used = [];
-        for (const source of [characters, recent]) {
+        for (const source of [personas, characters, recent]) {
             const checked = source?.boxes.filter(row => row.node.checked);
             if (!checked?.length) continue;
             used.push(source);
@@ -162,7 +169,7 @@ export function mountAssistant({ section, add, button, control, check, bind, sho
             for (const source of used) {
                 assertActive();
                 if (JSON.stringify(await source.load()) !== JSON.stringify(source.items)) {
-                    throw Error('参考发言或角色原文已变更，请重新载入。');
+                    throw Error('参考发言、用户人设或角色原文已变更，请重新载入。');
                 }
             }
             assertActive();
@@ -197,6 +204,7 @@ export function mountAssistant({ section, add, button, control, check, bind, sho
                 return;
             }
             if (!host.generate || host.canGenerate?.() === false) throw Error('当前连接不支持生成。');
+            if (personas) for (const { node } of personas.boxes) node.checked = false;
             // The request retains its verification ticket. A second request must
             // ask again before sending any other application's material.
             if (include.checked) {

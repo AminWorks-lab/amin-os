@@ -5,6 +5,12 @@ export const awareness = { story: '随剧情', yes: '当事人察觉', no: '当�
 export const contrasts = { none: '不附变化', inline: '行内标出变化', end: '末尾列出变化' };
 export const roles = { character: '人物面板', world: '世界面板' };
 
+export function privateCopies(prefs) {
+    if (prefs == null || !Object.hasOwn(prefs, 'privateCopies')) return new Set();
+    const blocked = prefs.privateCopies;
+    return Array.isArray(blocked) && blocked.every(isId) ? new Set(blocked) : null;
+}
+
 export function defaults(item) {
     return {
         id: item.id, sheet: item.sheet?.id ?? null, role: item.asPerson ? 'character' : item.kind,

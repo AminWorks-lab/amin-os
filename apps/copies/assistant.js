@@ -1,5 +1,6 @@
 import { createSheet, entries, fieldValid, isId } from './tree.js';
 import { how, narrative, roles, ruleFor, unlocked } from './rules.js';
+import { keepButton } from './pending.js';
 
 function readJSON(text) {
     if (typeof text !== 'string' || text.length > 80000) throw Error('AI 没有返回文本或回复过长。');
@@ -123,6 +124,7 @@ export function assistant(parent, ui) {
                 const sheet = createSheet(draft.text, newId);
                 if (!entries(sheet.tree).some(r => r.node.type === 'field')) throw Error('没有识别到有效字段。');
                 block(result, draft.title + '\n' + draft.text);
+                keepButton(result, ui, {title:draft.title, text:draft.text}, '', !!(reference || material.聊天), verifyUse);
                 button(result, '采用新面板', 'use-new', async () => {
                     await verifyUse();
                     if (!await approve({ title: '使用新面板？', description: '替换当前副本草稿，保留导入时的原文。联动需另行授权。',
@@ -135,6 +137,9 @@ export function assistant(parent, ui) {
                 return;
             }
             const edits = parseEdits(response, rows);
+            keepButton(result, ui, edits.map(({row,before,after,reason}) => ({
+                id:row.node.id, title:row.title, before, after, reason,
+            })), sign, !!(reference || material.聊天), verifyUse);
             const choices = edits.map(({row, before, after, reason}, i) =>
                 check(result, narrative(item, row, before, after, sign, rule) + (reason ? ' · ' + reason : ''), 'suggest-' + i, false));
             async function use(append) {

@@ -33,7 +33,7 @@ export function describeChat(ctx, expected) {
     return { key, chat: String(chat), label: who + ' · ' + String(chat), user, messages: ctx.chat };
 }
 
-export function watchTavern(getContext, onScope, { interval = 350 } = {}) {
+export function watchTavern(getContext, onScope, { interval = 350, beforeRegenerate } = {}) {
     let current, disposed = false, generating = false, attempt;
     const ctx = getContext();
     const events = ctx?.eventTypes ?? ctx?.event_types ?? {}, bus = ctx?.eventSource;
@@ -64,7 +64,11 @@ export function watchTavern(getContext, onScope, { interval = 350 } = {}) {
             if (!matches(current)) clear();
             return;
         }
-        if (current?.key !== selected.key || reason === 'chat') { generating = false; attempt = null; }
+        // TT reuses the chat array when it replaces every row on a native
+        // reload. Row object identity only has meaning within one load.
+        const fresh = current?.key !== selected.key || reason === 'chat';
+        selected.chatLoad = fresh ? Object.freeze({}) : current.chatLoad;
+        if (fresh) { generating = false; attempt = null; }
         const ticket = current = selected;
         ticket.probes = new Set();
         const assertActive = () => {
@@ -85,7 +89,7 @@ export function watchTavern(getContext, onScope, { interval = 350 } = {}) {
             }
             assertActive();
         };
-        onScope({ key: ticket.key, label: ticket.label, assertActive, ensureProfile, reason, generating, completed,
+        onScope({ key: ticket.key, chatLoad: ticket.chatLoad, accountKey: JSON.stringify(ticket.user), label: ticket.label, assertActive, ensureProfile, reason, generating, completed,
             ...(completed ? { assertCompleted: bindCompletion(() => { assertActive(); return ticket.messages; }) } : {}),
             observeSelection(verify) {
                 assertActive();
@@ -147,6 +151,13 @@ export function watchTavern(getContext, onScope, { interval = 350 } = {}) {
     on('GENERATION_STARTED', (type, options, dryRun) => {
         if (!current || dryRun || type === 'quiet') return;
         const last = current.messages.at(-1);
+        if (!generating && dryRun === false && ['regenerate', 'swipe'].includes(type) &&
+            !options?.signal?.aborted && !options?.quiet_prompt && !options?.quietToLoud && !options?.quietImage &&
+            last && !last.is_user && !last.is_system && matches(current)) {
+            // Advisory only. Never block a native generation, silently undo
+            // saved values, or interfere with a quiet extension request.
+            try { beforeRegenerate?.(); } catch { /* skip stale or ambiguous advice */ }
+        }
         attempt = !generating && dryRun === false && ['normal', 'regenerate', 'swipe'].includes(type) &&
             !options?.quiet_prompt && !options?.quietToLoud && !options?.quietImage
             ? { chat: current.messages, key: current.key, last, previous: last?.mes, options,
@@ -228,7 +239,7 @@ export function recentMessages(chat, limit, end = chat.length - 1) {
 // Host and legacy settings remain behind this boundary. Only the allowed methods
 // are exposed to an application. The caller never gets getContext or API keys.
 export async function bindServices(manifest, scope, { assertActive, signal, confirm, settings, apps, session, blocks,
-    voiceEpoch, verifyVoice, aiIdentity, verifyAI }) {
+    voiceEpoch, verifyVoice, aiIdentity, verifyAI, scanStore }) {
     const host = {};
     let background;
     const context = () => { assertActive(); return scope.context(); };
@@ -251,9 +262,14 @@ export async function bindServices(manifest, scope, { assertActive, signal, conf
     if (allows('worldbooks')) {
         const { createWorldbooks } = await import('./worldbooks.js');
         assertActive();
-        host.worldbooks = createWorldbooks({ scope, context, assertActive, signal, confirm });
+        host.worldbooks = createWorldbooks({ scope, context, assertActive, signal, confirm, scanStore });
     }
     if (allows('recent')) host.recent = (limit, end) => recentMessages(context().chat, limit, end);
+    if (allows('research')) {
+        const { bindResearch } = await import('./research.js');
+        assertActive();
+        host.research = bindResearch({ assertActive, signal, confirm });
+    }
     if (allows('sources')) {
         const { listSources } = await import('./sources.js');
         assertActive();
@@ -268,7 +284,10 @@ export async function bindServices(manifest, scope, { assertActive, signal, conf
             host.canGenerate = ai.canGenerate;
         }
         if (allows('modelSettings')) host.ai = ai.admin;
-        if (allows('analysis')) background = ai.background;
+        if (allows('analysis')) {
+            background = ai.background;
+            host.analysisPreset = ai.analysisPreset;
+        }
     }
     let voice;
     if (allows('voice')) {

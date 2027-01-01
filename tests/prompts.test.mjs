@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { checkBudget, composePrompt, watchPrompts } from '../host/prompts.js';
+import { selection } from '../host/selection.js';
 
 const reminder = { id: 'clock', title: '时间', text: '午后三点' };
 const person = { id: 'c', title: '旅客', kind: 'character', original: '描述\n旅客的经历\n\n性格\n内向',
@@ -33,6 +34,106 @@ test('仅重建可证实的系统段，保留其他消息与原始对象，替�
     assert.equal(result.appended, 1);
     assert.deepEqual(result.prompt.map(m => m.content), [person.text, '告示\n新通知 $&\n请绕行', '【时间】\n午后三点', '还有车吗', '有']);
     assert.equal(result.prompt.at(-1), f.prompt.at(-1));
+});
+
+function groupFixture(f) {
+    f.ctx.groupId = 0;
+    f.ctx.groups = [{id:'0',members:['a.png','b.png'],disabled_members:[]}];
+    f.ctx.characters[0].name = '同名';
+    f.ctx.characters.push({name:'同名',avatar:'b.png',data:{description:'其他经历',personality:'安静'}});
+    f.reminders = [];
+    f.replacements = [person, {...person,id:'b',sourceId:'["character","b.png"]',original:'描述\n其他经历\n\n性格\n安静',text:'其他改写'}];
+    return f;
+}
+
+test('群聊以当前角色的唯一头像和成员身份定位，仅替换本轮独立字段，拒绝同名猜测、来源变化和合并段', () => {
+    const f = groupFixture(fixture());
+    const original = structuredClone(f);
+    const result = composePrompt(f);
+    assert.equal(result.prompt[0].content,person.text);
+    assert.equal(result.replaced,1);
+    assert.match(result.details.find(d => d.id === 'b').reason,/其他群成员/);
+    assert.deepEqual(f,original);
+    for (const modify of [
+        f => { delete f.ctx.characterId; },
+        f => { f.ctx.groups = []; },
+        f => { f.ctx.groups[0].members = ['b.png']; },
+        f => { f.ctx.groups[0].members.push('a.png'); },
+        f => { f.ctx.groups[0].disabled_members.push('a.png'); },
+        f => { f.ctx.characters.push({...f.ctx.characters[0]}); },
+        f => { f.ctx.characters[1].data = {...f.ctx.characters[0].data}; },
+        f => { f.ctx.characters[0].data.description = '已变更'; },
+        f => { f.ctx.characterId = 1; },
+        f => { f.prompt[0].content += '和其他成员的资料'; },
+    ]) {
+        const sample = groupFixture(fixture());
+        modify(sample);
+        const outcome = composePrompt(sample);
+        assert.equal(outcome.prompt,sample.prompt);
+        assert.equal(outcome.skipped,2);
+        assert.ok(outcome.details.every(d => d.status === 'skipped' && d.reason));
+    }
+});
+
+test('逐条诊断区分未触发、来源改变、同文、重复、补发及历史冲突，回执不带原文或副本内容', () => {
+    const f = fixture();
+    f.reminders.push({...reminder,id:'again'});
+    f.activated = [];
+    f.replacements = [{...world,fallback:false}];
+    const first = composePrompt(f);
+    assert.match(first.details[0].reason,/未触发/);
+    assert.equal(first.details[1].status,'appended');
+    assert.match(first.details[2].reason,/重复/);
+    assert.doesNotMatch(JSON.stringify(first.details),/午后三点|车站已封闭|新通知/);
+    f.activated = [{world:'行程',uid:7,content:'新正文',position:0}];
+    assert.match(composePrompt(f).details[0].reason,/来源已变化/);
+    f.activated[0].content = world.original;
+    f.ctx.chat.push({mes:'其他',swipes:[world.original]});
+    assert.match(composePrompt(f).details[0].reason,/历史/);
+    f.activated[0].uid = 99;
+    assert.match(composePrompt(f).details[0].reason,/同文/);
+    const fallback = composePrompt({...f,ctx:{chat:[]},prompt:'开场',activated:[],replacements:[world]});
+    assert.equal(fallback.details[0].status,'fallback');
+});
+
+test('异步等待期间群聊目标、成员、原卡或系统段变化都不注入，超出预算逐条标明跳过原因', async () => {
+    for (const change of [
+        f => { f.ctx.characterId = 1; },
+        f => { f.ctx.groups[0].members.shift(); },
+        f => { f.ctx.characters[0].data.description = '另一个原文'; },
+        f => { f.manager.messages.collection.reverse(); },
+    ]) {
+        const r = groupFixture(room('openai'));
+        r.provide = () => ({replacements:r.replacements});
+        r.ctx.getTokenCountAsync = async () => { change(r); return 12; };
+        r.start();
+        const data = {prompt:r.prompt};
+        await r.emit('GENERATE_AFTER_DATA',data,false);
+        assert.equal(data.prompt,r.prompt);
+        assert.ok(r.messages.at(-1).details.every(d => d.status === 'skipped'));
+    }
+    const r = groupFixture(room('openai'));
+    r.provide = () => ({replacements:r.replacements,reminders:[reminder]});
+    r.ctx.getTokenCountAsync = async () => 5000;
+    r.start();
+    const data = {prompt:r.prompt};
+    await r.emit('GENERATE_AFTER_DATA',data,false);
+    assert.equal(data.prompt,r.prompt);
+    const details = r.messages.at(-1).details;
+    assert.equal(details.length,3);
+    assert.ok(details.every(d => d.status === 'skipped'));
+    assert.match(details.find(d => d.id === 'clock').reason,/超出上下文/);
+    assert.match(details.find(d => d.id === 'b').reason,/其他群成员/);
+});
+
+test('即使全部跳过，授权失效也不显示过期来源标题', async () => {
+    const r = room();
+    r.provide = () => ({replacements:[person],assertActive() { throw Error('撤销'); }});
+    r.start();
+    const data = {prompt:'开场'};
+    await r.emit('GENERATE_AFTER_DATA',data,false);
+    assert.equal(data.prompt,'开场');
+    assert.doesNotMatch(JSON.stringify(r.messages),/旅客/);
 });
 
 test('来源缺失、同文历史、错误分区、群聊、激活身份变化和签名均不被替换', () => {
@@ -183,6 +284,88 @@ test('生成时的候选边界按尾楼对象核对，正常追加或重生成�
     r.ctx.chat.pop();
     await r.emit('GENERATE_AFTER_DATA', { prompt: '原文' }, false);
     assert.equal(r.requests.length, 0);
+});
+
+test('重生成保留或移除旧回复，实际选取的进度都停在原回复之前，前一条也是助手回复时不再多退一楼', async () => {
+    for (const removed of [false, true]) {
+        const r = room();
+        r.scope.context = () => r.ctx;
+        r.ctx.chat.splice(1,0,{name:'同伴',mes:'前一条助手回复'});
+        const old = r.ctx.chat.at(-1);
+        Object.assign(old,{name:'车长',swipe_id:1,swipes:['别的候选',old.mes]});
+        const expected = selection(r.scope).tokens.slice(0,-1);
+        r.provide = ({scope,excludeLast}) => {
+            const ticket = selection(scope,undefined,{preparing:true,excludeLast});
+            assert.deepEqual(ticket.tokens,expected);
+            return {reminders:[reminder],assertActive:ticket.assertActive};
+        };
+        r.start('regenerate');
+        if (removed) r.ctx.chat.pop();
+        const data = {type:'regenerate',prompt:'本轮提示'};
+        await r.emit('GENERATE_AFTER_DATA',data,false);
+        assert.equal(r.requests.length,1);
+        assert.equal(r.requests[0].excludeLast,!removed);
+        assert.match(data.prompt,/午后三点/);
+        assert.equal(r.ctx.chat.length,removed ? 2 : 3);
+    }
+});
+
+test('重生成遇到换人、原地改候选、同文替换、空消息、删除范围不明或没有可核实的前一楼，不读取资料', async () => {
+    for (const mutate of [
+        r => { r.ctx.chat[1] = {...r.ctx.chat[1]}; },
+        r => { r.ctx.chat[1].name = '另一人'; },
+        r => { r.ctx.chat[1].original_avatar = 'b.png'; },
+        r => { r.ctx.chat[1].mes = '改过的回复'; },
+        r => { r.ctx.chat[1].mes = ' '; },
+        r => { r.ctx.chat[1].swipe_id = 1; },
+        r => { r.ctx.chat[1].swipe_info = [{send_date:'换了另一条同文回复'}]; },
+        r => { r.ctx.chat[1].is_user = true; },
+        r => { r.ctx.chat[1].is_system = true; },
+        r => { r.ctx.chat.push({mes:'临时占位'}); },
+        r => { r.ctx.chat.shift(); },
+        r => { r.ctx.chat.pop(); r.ctx.chat[0] = {...r.ctx.chat[0]}; },
+        r => { r.ctx.chat.pop(); r.ctx.chat[0].mes = '新问题'; },
+        r => { r.ctx.chat.length = 0; },
+        r => { r.ctx.characterId = 1; },
+    ]) {
+        const r = room(), data = {prompt:'原提示'};
+        r.start('regenerate');
+        mutate(r);
+        await r.emit('GENERATE_AFTER_DATA',data,false);
+        assert.equal(r.requests.length,0);
+        assert.equal(data.prompt,'原提示');
+    }
+    for (const rows of [[],[{mes:'仅有的一楼'}],[{mes:'问题',is_user:true}],[{mes:'问题'},{mes:''}],
+        [{mes:'用户'}, {mes:'未完成',swipes:['旧正文'],swipe_id:0}]]) {
+        const r = room();
+        r.ctx.chat = rows;
+        r.start('regenerate');
+        if (rows.length === 1 && !rows[0].is_user) rows.pop();
+        await r.emit('GENERATE_AFTER_DATA',{prompt:'原提示'},false);
+        assert.equal(r.requests.length,0);
+    }
+});
+
+test('取材或预算核对期间再次换回复、改变旧楼去留或替换前一楼，舍弃旧提示和回执', async () => {
+    for (const stage of ['provide','budget','verify']) for (const removed of [false,true]) {
+        const r = room(), data = {prompt:'原提示'};
+        function change(when) {
+            if (stage !== when) return;
+            if (removed) r.ctx.chat[0] = {...r.ctx.chat[0]};
+            else r.ctx.chat.pop();
+        }
+        r.provide = () => {
+            change('provide');
+            return {reminders:[reminder],assertActive() { change('verify'); }};
+        };
+        r.ctx.getTokenCountAsync = async () => { change('budget'); return 12; };
+        r.start('regenerate');
+        if (removed) r.ctx.chat.pop();
+        await r.emit('GENERATE_AFTER_DATA',data,false);
+        assert.equal(r.requests.length,1);
+        assert.equal(data.prompt,'原提示');
+        assert.deepEqual(r.messages,[]);
+    }
 });
 
 test('宿主完整事件提供触发条目和来源，授权复核失败不改原文', async () => {

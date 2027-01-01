@@ -2,13 +2,17 @@ import { dimensionKey, edge, label, recordCrossings, ruleFor, score, validate } 
 import { drawGraph } from './graph.js';
 import { analysis } from './advice.js';
 
+const selection = new WeakMap();
+
 export function mountEditor(root, options) {
     const { value, readOnly, change, signal, host, newId, confirm, notice, preferences } = options;
     if (signal.aborted) return () => {};
     const doc = root.ownerDocument;
     const view = { mode: 'ring', zoom: 1, positions: new Map() };
     const expanded = new Set(['diagram']);
-    let active = value.edges[0]?.id, focus = '', disposed = false, epoch = 0, frame, invalidate = () => {};
+    const selected = value.edges.find(e => e.id === (options.focusId ?? selection.get(root)));
+    if (options.focusId && !selected) notice('原关系已不在此进度，已返回关系列表。', true);
+    let active = selected?.id ?? value.edges[0]?.id, focus = '', disposed = false, epoch = 0, frame, invalidate = () => {};
     let creating = {};
     function add(parent, tag, text, id, css) {
         const node = doc.createElement(tag);
@@ -366,6 +370,7 @@ export function mountEditor(root, options) {
         const item = rows.find(e => e.id === active) ?? rows[0];
         if (item) {
             active = item.id;
+            selection.set(root, active);
             const numbering = new Map(value.edges.map((e, i) => [e.id, i + 1]));
             const title = e => numbering.get(e.id) + ' · ' + label(value, e);
             const list = select(page, '查看方向', 'select', rows.map(e => [e.id, title(e)]), active, id => {

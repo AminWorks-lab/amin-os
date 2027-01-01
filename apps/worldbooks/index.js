@@ -1,4 +1,4 @@
-import { manager, editBook, filterRows, parseShare, share, rules } from './model.js';
+import { manager, editBook, filterRows, parseShare, share, rules, shelfProfiles, updateShelf, readingList } from './model.js';
 
 const flag = value => value === null ? '保持' : value ? '开' : '关';
 const modes = [['keep', '保持原状'], ['on', '开启'], ['off', '关闭']];
@@ -9,16 +9,16 @@ export function activate(ctx) {
     const model = manager(ctx);
     let cleanup;
     return {
-        mount(root) {
+        mount(root, { floor } = {}) {
             cleanup?.();
-            cleanup = mount(root, ctx, model);
+            cleanup = mount(root, ctx, model, floor);
             return cleanup;
         },
         dispose() { cleanup?.(); },
     };
 }
 
-function mount(root, ctx, model) {
+function mount(root, ctx, model, floor) {
     const doc = root.ownerDocument;
     const host = ctx.host.worldbooks;
     const view = new AbortController();
@@ -53,6 +53,7 @@ function mount(root, ctx, model) {
         return node;
     }
     const page = box(root);
+    if (floor) add(page, 'p', '管理的是当前聊天的世界书组合，不随历史楼层回退。', 'muted');
     const notice = add(page, 'div', '', 'notice', 'notice');
     notice.setAttribute('role', 'status');
     const body = box(page);
@@ -117,7 +118,40 @@ function mount(root, ctx, model) {
         queueMicrotask(() => { if (!view.signal.aborted) transfer.select(); });
     }, 'share');
     button(shareRow, '导入为草稿', () => load(parseShare(transfer.value), true), 'import');
+    const shelf=add(body,'details');
+    const shelfTitle=add(shelf,'summary');
+    add(shelf,'p','仅本机同账号、同角色文件的单聊可手动取用。只保存组合名、书名、条目编号和开关，不带正文、勾选、接管记录或授权。删除本聊天资料不会清除这些组合。','muted');
+    const shelfButtons=box(shelf,'row');
+    const shelfRows=box(shelf);
+    function showShelf(raw){
+        shelfRows.replaceChildren();
+        const profiles=shelfProfiles(raw);
+        if(!profiles.length)add(shelfRows,'p','这个角色还没有组合。','muted');
+        for(const [i,item] of profiles.entries()){
+            const row=box(shelfRows,'row');
+            add(row,'span',item.name+' · '+item.books.length+' 本');
+            button(row,'取用为草稿',()=>{
+                if(raw!==host.readShelf())throw Error('角色组合已变化，请重新读取。');
+                load(item,true);
+            },'take-'+i);
+            button(row,'删除角色组合',()=>{
+                if(!ask('从这个角色的所有聊天中移除共享组合“'+item.name+'”？已取用的草稿和聊天组合不变。'))return;
+                const next=updateShelf(raw,item,true);
+                active();host.writeShelf(raw,next);showShelf(next);
+            },'drop-'+i);
+        }
+    }
+    button(shelfButtons,'读取角色组合',()=>showShelf(host.readShelf()),'read-shelf');
+    button(shelfButtons,'将当前组合存给这个角色',()=>{
+        const raw=host.readShelf(),replace=shelfProfiles(raw).some(p=>p.name===draft.name);
+        const next=updateShelf(raw,draft);
+        if(!ask((replace?'覆盖':'保存')+'角色「'+catalog.character+'」的组合“'+draft.name+'”？其他单聊可以手动取用。'))return;
+        active();host.writeShelf(raw,next);showShelf(next);
+        return '已核对本机角色组合。本聊天的草稿仍需单独保存。';
+    },'save-shelf');
     const summary = box(body, 'panel stack');
+    const generation = box(body, 'panel stack');
+    const local=box(body,'panel stack');
     const comparison = add(body, 'div', '', 'muted', 'comparison');
     comparison.style.whiteSpace = 'pre-wrap';
     const journal = add(body, 'details');
@@ -151,6 +185,7 @@ function mount(root, ctx, model) {
     const filter = select(editor, '显示条目', [['all', '全部条目'], ['on', '原件开启'], ['off', '原件关闭'], ['picked', '仅勾选']], 'filter');
     filter.onchange = query.oninput = () => { limit = 40; drawEntries(); };
     const count = add(editor, 'span', '', 'muted', 'count');
+    const reading=box(editor);
     const bulk = box(editor, 'row');
     const list = box(editor);
     function drawChoices() {
@@ -173,10 +208,13 @@ function mount(root, ctx, model) {
         const next = await host.list();
         active();
         catalog = next;
+        shelf.hidden=!next.character;
+        shelfTitle.textContent='同角色组合 · '+(next.character??'仅单聊可用');
+        shelfRows.replaceChildren();
         book = undefined;
         selected.clear();
         info.textContent = [
-            catalog.group ? '群聊仅查看与编辑组合，不代选角色。' : catalog.writable ? '每次修改原件都需要确认。' :
+            catalog.group ? '群聊原件只读，不代选角色。' : catalog.writable ? '每次修改原件都需要确认。' :
                 '宿主缺少可核验的条件写入，原件只读。可保存、分享本聊天组合。',
             !catalog.complete && '未提供完整书目。', !catalog.globalsKnown && '全局状态未知。',
         ].filter(Boolean).join(' ');
@@ -198,6 +236,7 @@ function mount(root, ctx, model) {
     function drawEntries() {
         editor.hidden = !book;
         if (!book) return;
+        drawReading();
         const cfg = draft.books.find(b => b.key === book.key);
         const desired = new Map(cfg?.entries.map(e => [e.uid, e.enabled]));
         heading.textContent = book.name + (book.embedded ? ' · 卡内只读' : ' · 全局' + (book.global === null ? '未知' : flag(book.global)));
@@ -252,8 +291,109 @@ function mount(root, ctx, model) {
         await refresh();
         return message;
     }
+    function drawReading(){
+        reading.replaceChildren();
+        if(!book)return;
+        const result=readingList(model.snapshot(),book);
+        if(!result)return;
+        if(result.stale){add(reading,'p','同名书身份已改变，未套用阅读清单。','notice error');return;}
+        const enabled=result.rows.filter(r=>r.enabled);
+        const detail=add(reading,'details');
+        add(detail,'summary','本地阅读清单 · 全局'+(result.global==null?'未知':flag(result.global))+' · 条目开启 '+enabled.length+' / '+result.rows.length);
+        add(detail,'p','显示整书按条目开关筛出的内容，独立于全局开关、关键词触发和下方搜索。缺少 '+result.missing+' 项。请刷新目录并重新打开以读取最新原件。','muted');
+        if(!enabled.length)return;
+        const excerpt=add(detail,'textarea','','','excerpt');
+        excerpt.rows=7;excerpt.readOnly=true;excerpt.setAttribute('aria-label','阅读清单正文');
+        let start=0;
+        const actions=box(detail,'row');
+        function part(){
+            const rows=enabled.slice(start,start+20);
+            excerpt.value=rows.map(r=>'#'+r.uid+' '+r.title+'\n'+r.text).join('\n\n');
+            actions.replaceChildren();
+            add(actions,'span',(start+1)+'–'+(start+rows.length)+' / '+enabled.length);
+            if(start)button(actions,'上一页',()=>{start-=20;part();},'previous');
+            if(start+20<enabled.length)button(actions,'下一页',()=>{start+=20;part();},'next');
+            button(actions,'复制本页',async()=>{
+                try{await doc.defaultView.navigator.clipboard.writeText(excerpt.value);return '已复制本页。';}
+                catch{active();excerpt.focus?.();excerpt.select?.();return '请手动复制已选文字。';}
+            },'copy-list');
+        }
+        part();
+    }
+    function drawLocal(data){
+        local.replaceChildren();
+        const current=data.temporary??data.local;
+        add(local,'strong','本聊天阅读清单'+(current?' · '+(data.suspended?'已暂停':data.temporary?'临时':'固定')+' · '+current.name:''));
+        add(local,'p','仅在这里筛选可阅读和复制的条目。不会更改原件、酒馆触发规则或正文提示。临时清单保留至撤销。','muted');
+        const row=box(local,'row');
+        const update=async action=>{await action();active();drawReading();};
+        button(row,'临时使用当前组合',()=>{
+            if(data.temporary&&!ask('替换现有临时清单？原先固定的清单仍保留。'))return;
+            return update(()=>model.trial(draft));
+        },'trial').disabled=!draft.books.length;
+        if(!current)return;
+        button(row,'取回组合',()=>load(current,true),'reuse');
+        button(row,data.suspended?'继续使用':'暂停清单',()=>update(model.suspend),'suspend');
+        if(data.temporary)button(row,'转为固定清单',()=>{
+            if(ask('固定“'+current.name+'”为本聊天的阅读清单？将替换此前固定的清单，世界书原件不变。'))return update(model.promote);
+        },'promote');
+        button(row,data.temporary?'撤销临时清单':'解除固定',()=>{
+            if(ask('移除“'+current.name+'”？'+(data.local&&data.temporary?'将恢复“'+data.local.name+'”。':'')+'已保存的组合不变。'))return update(model.withdraw);
+        },'withdraw-list');
+        add(local,'p','从下方打开清单中的书查看正文 · '+current.books.map(b=>b.name).join('、'),'muted');
+    }
+    function drawGeneration() {
+        generation.replaceChildren();
+        add(generation, 'strong', '本聊天生成 · 条目开关');
+        const scan = host.scan;
+        if (!scan?.supported) {
+            add(generation, 'p', '当前宿主或聊天不支持生成快照。保存组合、使用阅读清单都不会改变生成。', 'muted');
+            return;
+        }
+        let current;
+        try { current = scan.current(); }
+        catch (error) {
+            add(generation, 'p', '无法核对生成授权，请刷新后重试。' + error.message, 'notice error');
+            return;
+        }
+        add(generation, 'p', current ?
+            '已授权快照「' + current.name + '」 · ' + current.books + ' 本 · ' + current.count + ' 项（开 ' +
+            current.enabled + '，关 ' + current.disabled + '） · ' + new Date(current.at).toLocaleString() :
+            '未授权，沿用酒馆原有设置。', '', 'scan-current');
+        if (current?.switches?.length) {
+            const details = add(generation, 'details', '', '', 'scan-details');
+            add(details, 'summary', '查看已授权的条目');
+            const groups = new Map();
+            for (const { world, uid, enabled } of current.switches) {
+                if (!groups.has(world)) groups.set(world, { name: world, key: JSON.stringify(['file', world]),
+                    global: null, entries: [] });
+                groups.get(world).entries.push({ uid, enabled });
+            }
+            for (const item of groups.values()) {
+                add(details, 'p', item.name + ' · ' + item.entries.map(e => '#' + e.uid + ' ' + flag(e.enabled)).join('、'), 'muted');
+            }
+            button(details, '取回开关为草稿', () => load({ name: current.name, books: [...groups.values()] }, true),
+                'scan-to-draft');
+        }
+        add(generation, 'p', '仅在酒馆正常生成时，对正在扫描且身份、原文仍匹配的条目使用快照。「开」仍需满足关键词等触发条件。不接管整书全局开关，不额外加载书，不修改原件。', 'muted');
+        const count = draft.books.reduce((n, item) => n + item.entries.length, 0);
+        add(generation, 'p', count ? '将预览编辑中的 ' + count + ' 个条目开关，包括未保存的改动。' :
+            '请先在书中将至少一个条目设为开启或关闭。仅勾选或设置全局开关无效。', 'muted');
+        const row = box(generation, 'row');
+        button(row, current ? '预览并替换生成快照' : '预览并用于本聊天生成', async () => {
+            const applied = await scan.set(draft.name, rules(draft), view.signal);
+            return applied ? '已授权生成快照，未改写原件。' : '已取消，生成授权未变。';
+        }, 'scan-set', 'primary').disabled = !count;
+        if (current) button(row, '撤销生成授权', async () => {
+            await scan.revoke();
+            return '已撤销生成授权，组合和阅读清单保留。';
+        }, 'scan-revoke');
+        add(generation, 'p', '修改或删除组合、暂停阅读清单都不会更新快照。请在这里替换或撤销。停用或卸载应用也会撤销授权。', 'muted');
+    }
     function drawSummary() {
         const data = model.snapshot();
+        drawGeneration();
+        drawLocal(data);
         dirty.textContent = ctx.scratch.draft ? '未保存' : '';
         profiles.replaceChildren();
         for (const p of data.profiles) {
@@ -281,11 +421,12 @@ function mount(root, ctx, model) {
             comparison.textContent = lines.length ? ['核对时的差异 · 未修改原件', ...lines].join('\n') : '核对时没有开关差异。';
         }, 'compare');
         if (catalog?.writable) {
+            add(summary, 'strong', '原件写入 · 需要版本核对，可能影响其他聊天');
             const row = box(summary, 'row');
             button(row, '预览并临时接管', () => execute(draft), 'apply', 'primary').disabled =
                 data.paused || !!data.held.length || !draft.books.length;
             button(row, data.paused ? '恢复手动应用' : '暂停应用', model.pause, 'pause');
-            add(summary, 'p', '暂停只阻止新接管。切换聊天或卸载前请手动撤回。', 'muted');
+            add(summary, 'p', '暂停只阻止新接管，不暂停生成快照。切换聊天或卸载前请手动撤回原件修改。', 'muted');
         }
         journalTitle.textContent = '接管记录 ' + data.held.length + ' · 操作日志';
         history.replaceChildren();
@@ -298,9 +439,12 @@ function mount(root, ctx, model) {
             add(row, 'span', record.label + ' · ' + flag(record.before) + ' → ' + flag(record.after) +
                 (record.receipt ? ' · 已读回' : ' · 待核对'), 'muted');
             if (catalog?.writable) button(row, '撤回', () => execute(null, i), 'withdraw-' + i);
-            button(row, '保留现状', () => {
-                if (ask('解除此项接管并永久保留原件当前状态？此操作只删除撤回记录，无法再从这里恢复。')) return model.keep(i);
+            if(catalog?.writable && record.receipt)button(row, '核对并转为永久', () => {
+                if (ask('确认保留“'+record.label+'”的原件修改？可能影响其他聊天。核对后删除本项撤回记录，不再从这里恢复。')) return model.keep(i,view.signal);
             }, 'keep-' + i);
+            button(row,'仅清除记录',()=>{
+                if(ask('仅清除“'+record.label+'”的撤回记录？不会核对或修改原件，也无法再从这里撤回。'))return model.forget(i);
+            },'forget-'+i);
         });
         for (const event of data.log) add(history, 'div', new Date(event.at).toLocaleString() + ' · ' + event.detail, 'muted');
         drawChoices();

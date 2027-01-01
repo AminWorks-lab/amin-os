@@ -3,6 +3,8 @@ import { assemble, independent, kinds, modes, parameters, profile, readConfig } 
 import { independentRequest, listModels, requestBody } from './transport.js';
 import { sha256HexSync } from '../progress/digest.js';
 import { hostBinding, profileBinding } from './route.js';
+import { clearLocalKeys, keepLocalKeys, localEntry, replaceLocal, seal, unseal,
+    publishTemplate, readTemplate, copyTemplate } from './local.js';
 
 // Page-only, outside all chat records, history, previews and exports.
 const credentials = new Map(), histories = new Map(), queues = new Map(), pending = new Map();
@@ -23,6 +25,7 @@ function revoke(key, id) {
     }
 }
 export function clearAI(key) {
+    try { clearLocalKeys(key); } catch { /* browser storage may be blocked */ }
     credentials.delete(key);
     for (const control of pending.get(key)?.keys() ?? []) control.abort();
     histories.delete(key);
@@ -33,10 +36,11 @@ export function clearAI(key) {
 // address in a different tab. A failed reconciliation must never fail a save.
 export function syncAI(key, identity, value) {
     try {
-        const entries = credentials.get(key);
-        if (!entries?.size) return;
         const { instance, version } = identity;
         const profiles = readConfig(value).profiles;
+        try { keepLocalKeys(key,instance,profiles); } catch { /* optional storage */ }
+        const entries = credentials.get(key);
+        if (!entries?.size) return;
         for (const [id, entry] of entries) {
             const p = profiles.find(profile => profile.id === id);
             if (instance && entry.install === instance && entry.version + 1 === version &&
@@ -123,7 +127,21 @@ export function createAI({ scope, manifest, assertActive, signal, confirm, setti
         if (!item) return;
         const { instance, version } = aiIdentity();
         if (instance && instance === item.install && version === item.version &&
-            item.address === p.base && item.mode === p.mode) return item;
+            item.address === p.base && item.mode === p.mode) {
+            if (item.seal && item.seal !== localEntry(key,instance,p)?.data)
+                throw failure('EXPIRED_KEY','本机加密记录已变更，请重新解锁或清除。');
+            return item;
+        }
+    }
+    function forRequest(p) {
+        const secret = credential(p);
+        if (!secret) {
+            let locked;
+            try { locked = localEntry(key,aiIdentity().instance,p); }
+            catch { /* page-only use remains possible when storage is inaccessible */ }
+            ensure(!locked,'EXPIRED_KEY','请先在 AI 设置解锁或清除此连接的本机密钥。');
+        }
+        return secret;
     }
     const saved = id => {
         const p = config().profiles.find(item => item.id === id);
@@ -132,8 +150,9 @@ export function createAI({ scope, manifest, assertActive, signal, confirm, setti
     };
     const current = probe => {
         const selected = probe ? {
-            p: { ...saved(probe), structured: true },
-            preset: { name: '仅测试格式', blocks: [{ type: 'request', role: 'user', enabled: true }] },
+            p: { ...saved(probe.id), structured: ['schema','object'].includes(probe.kind),
+                stream: probe.kind === 'stream', params: probe.kind === 'params' ? saved(probe.id).params : {} },
+            preset: { name: '兼容性测试 · '+probe.label, blocks: [{ type: 'request', role: 'user', enabled: true }] },
         } : plan(config(), app);
         return { ...selected, target: route(context(), selected.p, hasRelay) };
     };
@@ -141,7 +160,7 @@ export function createAI({ scope, manifest, assertActive, signal, confirm, setti
         active();
         try {
             const { p } = current();
-            return p.mode !== 'relay' || !!credential(p);
+            return !independent(p) || !!forRequest(p) || p.mode !== 'relay';
         }
         catch { return false; }
     }
@@ -150,7 +169,7 @@ export function createAI({ scope, manifest, assertActive, signal, confirm, setti
         ensure(p.mode !== 'quiet', 'UNAVAILABLE', '静默预设可能另带历史和世界书。自动分析请改用明确的模型连接。');
         ensure(independent(p) || target.known, 'UNAVAILABLE',
             '无法核实自动分析的模型、目的地或代理，请手动逐次确认，或改用明确的独立连接。');
-        const secret = independent(p) && credential(p);
+        const secret = independent(p) && forRequest(p);
         if (p.mode === 'relay') ensure(secret, 'EXPIRED_KEY', '请先提供本页后台凭据。');
         const stamp = sha256HexSync(JSON.stringify([chosen, secret?.instance ?? '', identity()]));
         return { stamp, label: target.label + ' · ' + preset.name + ' · 最多 ' + p.maxTokens + ' 输出' +
@@ -159,8 +178,12 @@ export function createAI({ scope, manifest, assertActive, signal, confirm, setti
     async function run(prompt, { signal: caller, assertActive: verifySource, verify, materials, schema } = {}, probe, automatic) {
         const control = new AbortController(), stopped = control.signal;
         const detach = [connect(signal, control), connect(caller, control)];
-        let timer, timedOut = false, task;
-        const check = () => { checkLive(stopped); active(); verifySource?.(); };
+        let timer, deadline, timedOut = false, task;
+        const expire = () => { timedOut = true; control.abort(); };
+        const check = () => {
+            if (!stopped.aborted && deadline && Date.now() >= deadline) expire();
+            checkLive(stopped); active(); verifySource?.();
+        };
         try {
             check();
             ensure(typeof prompt === 'string' && prompt.trim() && prompt.length <= 80000,
@@ -168,7 +191,7 @@ export function createAI({ scope, manifest, assertActive, signal, confirm, setti
             const initial = current(probe), { p, preset, target } = initial;
             const stamp = JSON.stringify(initial);
             const install = identity();
-            const secret = independent(p) ? credential(p) : undefined;
+            const secret = independent(p) ? forRequest(p) : undefined;
             detach.push(track(key, independent(p) ? p.id : null, control));
             if (p.mode === 'relay') ensure(secret, 'EXPIRED_KEY', 'TT 后台需要本页独立密钥，请到 AI 设置填写。');
             const { messages, missing } = assemble(preset, prompt, materials);
@@ -183,7 +206,7 @@ export function createAI({ scope, manifest, assertActive, signal, confirm, setti
                 let now;
                 try { now = current(probe); } catch { /* unavailable configuration is also a change */ }
                 ensure(now && identity() === install && JSON.stringify(now) === stamp &&
-                    (!independent(p) || credential(p) === secret), 'MODEL_CHANGED', '连接、密钥或预设已变化，请重新确认。');
+                    (!independent(p) || forRequest(p) === secret), 'MODEL_CHANGED', '连接、密钥或预设已变化，请重新确认。');
             };
             const verifyLive = async () => {
                 guard();
@@ -196,6 +219,7 @@ export function createAI({ scope, manifest, assertActive, signal, confirm, setti
             const ok = automatic ? automatic === routeSnapshot().stamp : await untilAborted(confirm({
                 title: independent(p) ? '交给独立模型' : '交给酒馆模型',
                 description: [manifest.name || app || '写作', '本次使用' + target.label + '，可能产生费用。', details,
+                    p.mode === 'relay' ? '首次连接时 TT 可能另弹地址授权框。请核对地址，确认是你配置的服务后再决定是否信任。' : '',
                     '预设「' + preset.name + '」 · 输出上限 ' + p.maxTokens + ' · ' + p.timeout + ' 秒',
                     missing.length ? '未提供，已略过 ' + missing.join('、') : ''].filter(Boolean).join('\n'),
                 preview, accept: probe ? '测试一次' : '生成候选', signal: stopped,
@@ -207,14 +231,15 @@ export function createAI({ scope, manifest, assertActive, signal, confirm, setti
             histories.set(key, list);
             task = { id: uniqueId(), app: manifest.name || app, name: p.name, state: '排队中', controller: control };
             list.unshift(task);
-            timer = setTimeout(() => { timedOut = true; control.abort(); }, p.timeout * 1000);
+            deadline = Date.now()+p.timeout*1000;
+            timer = setTimeout(expire, p.timeout * 1000);
             const queue = p.mode === 'quiet' ? 'quiet' : p.parallel ? null : JSON.stringify([key, aiIdentity().instance, p.id]);
             const result = await untilAborted(schedule(queue, async () => {
                 await verifyLive();
                 guard();
                 task.state = '生成中';
                 const ctx = context();
-                if (body) return untilAborted(independentRequest(fetchImpl, p, body, secret?.value, stopped), stopped);
+                if (body) return untilAborted(independentRequest(fetchImpl, p, body, secret?.value, stopped, probe?.kind === 'stream'), stopped);
                 if (p.mode === 'quiet') ensure(!scope.generating, 'UNAVAILABLE', '酒馆正在生成正文，请完成后再发起静默生成。');
                 return hostRequest(ctx, p, messages, stopped, text);
             }), stopped);
@@ -228,6 +253,7 @@ export function createAI({ scope, manifest, assertActive, signal, confirm, setti
                     (parsed && typeof parsed === 'object' && !Array.isArray(parsed))), 'FORMAT', '模型没有返回要求的 JSON 格式。');
                 if (probe) ensure(parsed?.answer === 'ok' && Object.keys(parsed).length === 1, 'FORMAT', '模型没有按照测试结构返回，设置保持不变。');
             }
+            if (probe && !body?.response_format) ensure(result.trim() === 'ok','FORMAT','测试未收到约定的 ok，无法确认兼容性。');
             task.state = '完成';
             return result;
         } catch (error) {
@@ -260,6 +286,38 @@ export function createAI({ scope, manifest, assertActive, signal, confirm, setti
         } catch { throw failure('GENERATION', '酒馆生成失败。'); }
     }
 
+    const probeKinds = { plain:'普通文本',params:'当前采样参数',object:'JSON 对象',schema:'JSON Schema',stream:'流式收齐' };
+    async function encryptedKey(id, pass, caller, unlock) {
+        const p = saved(id), before = identity(), instance = aiIdentity().instance;
+        const old = localEntry(key,instance,p), secret = credentials.get(key)?.get(id);
+        const control = new AbortController();
+        const untrack = track(key,id,control);
+        const release = [connect(signal,control),connect(caller,control),untrack];
+        const check = () => {
+            checkLive(control.signal);
+            ensure(instance && before === identity() && JSON.stringify(saved(id)) === JSON.stringify(p) &&
+                credentials.get(key)?.get(id) === secret &&
+                JSON.stringify(localEntry(key,instance,p)) === JSON.stringify(old),
+                'MODEL_CHANGED','连接或加密记录已变化，请重新操作。');
+        };
+        try {
+            check();
+            if (!unlock) ensure(credential(p),'EXPIRED_KEY','请先应用本页密钥。');
+            const result = unlock ? await unseal(key,instance,p,old,pass)
+                : await seal(key,instance,p,secret.value,pass);
+            check();
+            await verifyAI?.(control.signal);
+            check();
+            if (unlock) {
+                untrack();
+                admin.setKey(id,result);
+                credentials.get(key).get(id).seal = old.data;
+            } else {
+                replaceLocal(key,instance,p,result);
+                secret.seal = result.data;
+            }
+        } finally { release.forEach(fn => fn()); }
+    }
     const admin = app === 'amin.ai' ? Object.freeze({
         read: readConfig, modes: { ...modes }, kinds: { ...kinds }, parameters, newProfile: () => profile(), newId: uniqueId,
         apps: () => { active(); return apps().map(({id,name}) => ({id,name})); },
@@ -275,16 +333,57 @@ export function createAI({ scope, manifest, assertActive, signal, confirm, setti
             credentials.get(key).set(id, { address: p.base, mode: p.mode, value, instance: uniqueId(), install, version });
         },
         forget(id) { active(); revoke(key,id); },
-        async probe(id, caller) {
-            await run('只返回一个 JSON 对象，唯一字段 answer 的值为字符串 ok。', { signal: caller,
-                schema: { name: 'format_check', schema: { type: 'object', additionalProperties: false,
-                    properties: { answer: { type: 'string', enum: ['ok'] } }, required: ['answer'] } },
-            }, id);
+        hasLocal(id) { return !!localEntry(key,aiIdentity().instance,saved(id)); },
+        remember(id, pass, caller) { return encryptedKey(id,pass,caller,false); },
+        unlock(id, pass, caller) { return encryptedKey(id,pass,caller,true); },
+        erase(id) {
+            const p = saved(id);
+            revoke(key,id);
+            replaceLocal(key,aiIdentity().instance,p,null);
+        },
+        eraseAll() {
+            active();
+            credentials.delete(key);
+            for (const [control, id] of pending.get(key) ?? []) if (id != null) control.abort(changed());
+            clearLocalKeys(key);
+        },
+        relayInfo(id) {
+            const p = saved(id);
+            ensure(p.mode === 'relay','AI_CONFIG','请先保存 TT 后台连接。');
+            return {available:!!hasRelay(),hasKey:!!credential(p),base:p.base,model:p.model,timeout:p.timeout};
+        },
+        template() { active(); return readTemplate(scope.accountKey); },
+        async publish(caller) {
+            checkLive(caller);
+            ensure(scope.accountKey,'LOCAL','当前账号无法辨认，未启用跨聊天模板。');
+            const p = plan(config(),'').p, before = identity();
+            const ok = await confirm({title:'保存本机默认连接模板？',signal:caller ?? signal,
+                description:'覆盖此账号的本机模板。明文保存连接和参数，不含专用密钥、消息预设或应用分配。其他聊天需手动复制。',
+                preview:JSON.stringify({...p,id:undefined,preset:undefined},null,2),accept:'保存模板'});
+            checkLive(caller);
+            if (ok !== true) return false;
+            await verifyAI?.(caller ?? signal);
+            checkLive(caller);
+            ensure(identity() === before && JSON.stringify(plan(config(),'').p) === JSON.stringify(p),
+                'MODEL_CHANGED','默认连接已变化。');
+            publishTemplate(scope.accountKey,p);
+            return true;
+        },
+        copyTemplate(previous,value) { active(); return copyTemplate(scope.accountKey,previous,value); },
+        clearTemplate() { active(); publishTemplate(scope.accountKey,null); },
+        probeKinds:{...probeKinds},
+        async probe(id, caller, kind='schema') {
+            ensure(Object.hasOwn(probeKinds,kind),'AI_CONFIG','请选择兼容性测试项目。');
+            const json = ['object','schema'].includes(kind);
+            await run(json ? '只返回一个 JSON 对象，唯一字段 answer 的值为字符串 ok。' : '只回复两个小写英文字母 ok。', {
+                signal: caller, schema: kind === 'schema' ? { name: 'format_check', schema: { type: 'object', additionalProperties: false,
+                    properties: { answer: { type: 'string', enum: ['ok'] } }, required: ['answer'] } } : undefined,
+            }, {id,kind,label:probeKinds[kind]});
         },
         tasks() { active(); return (histories.get(key) ?? []).map(({ controller, ...item }) => ({ ...item, running: !!controller })); },
         cancel(id) { active(); histories.get(key)?.find(item => item.id === id)?.controller?.abort(); },
         async models(id, caller) {
-            const p = saved(id), secret = credential(p), install = identity();
+            const p = saved(id), secret = forRequest(p), install = identity();
             ensure(p.mode === 'direct', 'UNAVAILABLE', '仅支持从已保存的直连接口获取模型列表。');
             const control = new AbortController(), stopped = control.signal;
             const detach = [connect(signal, control), connect(caller, control), track(key, id, control)];
@@ -292,7 +391,7 @@ export function createAI({ scope, manifest, assertActive, signal, confirm, setti
             try {
                 const guard = () => {
                     checkLive(stopped);
-                    ensure(identity() === install && JSON.stringify(saved(id)) === JSON.stringify(p) && credential(p) === secret,
+                    ensure(identity() === install && JSON.stringify(saved(id)) === JSON.stringify(p) && forRequest(p) === secret,
                         'MODEL_CHANGED', '连接或密钥已变化。');
                 };
                 guard();
@@ -317,12 +416,19 @@ export function createAI({ scope, manifest, assertActive, signal, confirm, setti
         },
     }) : undefined;
     return { canGenerate, generate: (prompt, options) => run(prompt, options), ...(admin ? { admin } : {}),
-        ...(manifest.permissions?.includes('analysis') ? { background: Object.freeze({
-            route: routeSnapshot,
-            generate(prompt, options, stamp) {
-                ensure(stamp && stamp === routeSnapshot().stamp, 'MODEL_CHANGED', '自动分析所用连接已经变化，请重新授权。');
-                return run(prompt, options, undefined, stamp);
+        ...(manifest.permissions?.includes('analysis') ? {
+            analysisPreset() {
+                const {preset} = plan(config(),app);
+                return {name:preset.name,blocks:preset.blocks.filter(b => b.type !== 'text' || b.text.trim())
+                    .map(({type,enabled,role}) => ({type,enabled,role}))};
             },
-        }) } : {}),
+            background: Object.freeze({
+                route: routeSnapshot,
+                generate(prompt, options, stamp) {
+                    ensure(stamp && stamp === routeSnapshot().stamp, 'MODEL_CHANGED', '自动分析所用连接已经变化，请重新授权。');
+                    return run(prompt, options, undefined, stamp);
+                },
+            }),
+        } : {}),
     };
 }

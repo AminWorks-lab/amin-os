@@ -1,5 +1,7 @@
 import { branchFile, filterHistory } from '../services/progress/history.js';
 import { backupPanel, checkpointPanel } from './checkpoints.js';
+import { branchAction } from './branch.js';
+import { sha256HexSync } from '../services/progress/digest.js';
 
 function elements(root) {
     const doc = root.ownerDocument;
@@ -51,8 +53,36 @@ const date = value => new Date(value).toLocaleString('zh-CN', {
     month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit',
 });
 
+const amount = n => n < 1024 ? n + ' B' : n < 1024 * 1024
+    ? (n / 1024).toFixed(1) + ' KiB' : (n / (1024 * 1024)).toFixed(2) + ' MiB';
+
+// The data page has no application mount, which also makes recovery possible
+// after uninstalling the last application that could open a save.
+export function mountRecovery(root, { view, report, alive, current }) {
+    const { add, button } = elements(root);
+    let busy = false;
+    async function run(task) {
+        if (busy || !alive()) return;
+        busy = true;
+        root.inert = true;
+        try {
+            const text = await task();
+            if (text && current()) report({ text });
+        } catch (error) {
+            if (current()) report({ error: true, text: error.message });
+        } finally {
+            busy = false;
+            root.inert = false;
+        }
+    }
+    return backupPanel(root, { add, button, amount, view, alive,
+        restore: file => run(() => view.restoreProgress(file)),
+        protect: (action, options) => run(() => view.protect(action, options)),
+    });
+}
+
 export function mountWorkspace(root, { view, mountEditor, signal, confirm, host, newId, name,
-    preferences, references, batch, floor, prompt }) {
+    preferences, references, batch, floor, prompt, focusId, historyVersion, historyOnly = false }) {
     const { add, button } = elements(root);
     const page = add(root, 'div', 'stack');
     const top = add(page, 'div', 'progress-header');
@@ -63,13 +93,15 @@ export function mountWorkspace(root, { view, mountEditor, signal, confirm, host,
     const message = add(top, 'div', 'notice', '', 'notice');
     message.setAttribute('role', 'status');
     const history = add(page, 'details', 'progress-records', '', 'history');
+    if (historyOnly) history.open = true;
     let clearBackups;
     history.ontoggle = () => { if (!history.open) clearBackups?.(); };
     const heading = add(history, 'summary', '', '存档与历史');
     const list = add(history, 'div', 'stack');
     const editor = add(page, 'div', '');
     let state, value, dirty, working = false, release, input, pageSize = 12, generation = 0, closed = false;
-    const filter = {};
+    const filter = Number.isSafeInteger(historyVersion) && historyVersion >= 0 ?
+        { version: String(historyVersion + 1) } : {};
     const save = button(tools, 'save', '保存修改', () => submit('edit'), 'primary');
     save.setAttribute('aria-label', '保存' + name + '修改');
     const undo = button(tools, 'undo', '撤销上次修改', () => submit('undo'));
@@ -104,6 +136,7 @@ export function mountWorkspace(root, { view, mountEditor, signal, confirm, host,
             own ? '已保存 · ' + version : head >= 0 ? '继承 · ' + version : '尚无记录';
         tools.hidden = history.hidden = readOnly;
         save.disabled = working || !dirty;
+        save.hidden = historyOnly;
         discard.hidden = !dirty;
         undo.hidden = dirty || !state.canUndo;
         editor.inert = list.inert = tools.inert = working;
@@ -157,6 +190,8 @@ export function mountWorkspace(root, { view, mountEditor, signal, confirm, host,
     }
     function records() {
         clearBackups?.();
+        const branch = branchAction({ view, notice, blocked: () => working || dirty || closed || signal.aborted });
+        const protect = view.protect && ((action, options) => submit('protect', { action, options }));
         list.replaceChildren();
         heading.textContent = '存档与历史' + (state.pins.length ? ' · ' + state.pins.length + ' 份存档' : '');
         const line = add(list, 'div', 'row');
@@ -181,18 +216,16 @@ export function mountWorkspace(root, { view, mountEditor, signal, confirm, host,
             '。备注按纯文本保存，随存档导出，不生成链接或自动摘录聊天原文。读取前可以核对差异，聊天正文和应用授权保持原样。');
         if (state.history) {
             const usage = add(list, 'details', '');
-            const amount = n => n < 1024 ? n + ' B' : n < 1024 * 1024
-                ? (n / 1024).toFixed(1) + ' KiB' : (n / (1024 * 1024)).toFixed(2) + ' MiB';
             add(usage, 'summary', '', '备份与容量 · ' + amount(state.bytes) + ' / 12 MiB', 'usage');
             for (const item of state.history.usage) add(usage, 'p', 'muted', item.name + ' · ' + amount(item.bytes));
             add(usage, 'p', 'muted', '总量含索引与历史。删除名称不会删除版本。导出仅含已保存进度，不含聊天原文、授权或普通应用资料。');
             if (state.bytes && view.exportAll) button(usage, 'export', '备份全部候选与历史', () => download());
             if (state.bytes > 0.85 * 12 * 1024 * 1024) add(list, 'p', 'notice error', '进度空间接近上限，请先导出备份。');
             const epoch = generation;
-            if (view.restoreFile) clearBackups = backupPanel(list, { add, button, amount,
+            if (view.restoreFile) clearBackups = backupPanel(list, { add, button, amount, view, protect,
                 alive: () => generation === epoch && !signal.aborted && !closed,
                 restore: file => submit('restoreFile', { file }) });
-            checkpointPanel(list, { add, button, state, view, date, download,
+            checkpointPanel(list, { add, button, state, view, date, download, protect, branch,
                 save: config => submit('checkpoints', { config }),
                 recover: version => submit('recover', { version }) });
         }
@@ -200,7 +233,7 @@ export function mountWorkspace(root, { view, mountEditor, signal, confirm, host,
             const card = add(list, 'section', 'panel stack');
             add(card, 'strong', '', pin.title, 'title-' + i);
             add(card, 'span', 'muted', date(pin.when) + ' · ' + (pin.version < 0 ? '初始空白' : '版本 ' + (pin.version + 1)));
-            add(card, 'div', 'sub', pin.summary);
+            add(card, 'div', 'sub pin-summary', pin.summary);
             if (pin.note) add(card, 'p', 'sub', pin.note, 'saved-note-' + i);
             const edit = add(card, 'details', '');
             add(edit, 'summary', '', pin.note ? '修改备注' : '添加备注');
@@ -213,10 +246,12 @@ export function mountWorkspace(root, { view, mountEditor, signal, confirm, host,
             if (view.exportPoint) button(controls, 'export-' + i, '导出此存档', () => download(pin));
             if (view.exportPoint) button(controls, 'copy-' + i, '复制存档文本', () => download(pin, false, true), 'quiet');
             if (view.exportPoint) button(controls, 'branch-' + i, '导出分支副本', () => download(pin, true), 'quiet');
+            if (branch) button(controls, 'fork-' + i, '从此处新开分支', () => branch(pin), 'quiet');
             button(controls, 'delete-' + i, '删除名称', () => submit('unpin', { pin: pin.id }), 'quiet');
         }
         if (!state.versions.length) return;
         const versions = add(list, 'details', '');
+        if (filter.version) history.open = versions.open = true;
         add(versions, 'summary', '', '查看所有候选的保存记录 · ' + state.versions.length, 'versions');
         const fields = add(versions, 'details', '');
         add(fields, 'summary', '', '按候选、消息、发言人、应用或日期定位', 'filters');
@@ -279,7 +314,7 @@ export function mountWorkspace(root, { view, mountEditor, signal, confirm, host,
             move('previous', '上一条（较早）', offset + 1);
             move('next', '下一条（较新）', offset - 1);
             move('latest', '最新', 0);
-            button(navigation, 'back-editor', '返回当前编辑', () => {
+            if (!historyOnly) button(navigation, 'back-editor', '返回当前编辑', () => {
                 history.open = false;
                 heading.focus?.();
             }, 'quiet');
@@ -313,6 +348,22 @@ export function mountWorkspace(root, { view, mountEditor, signal, confirm, host,
         if (!state.readOnly) records();
         editor.replaceChildren();
         release = mountEditor(editor, { value, saved: structuredClone(state.saved), signal, host, newId,
+            focusId: epoch === 1 ? focusId : undefined,
+            previousSaved: structuredClone(state.previousSaved ?? null),
+            draftScope: state.draftScope && { ...state.draftScope, digest: sha256HexSync },
+            refreshSaved: view.reload && (async () => {
+                if (!live() || working) return false;
+                if (dirty || view.read().draft) throw Error('请先保存或放弃编辑，再刷新已保存的资料。');
+                working = true;
+                refresh();
+                try {
+                    await view.reload();
+                    if (!live() || dirty) return false;
+                    draw();
+                    notice('已重新读取并核验本候选的保存版本。');
+                    return true;
+                } finally { working = false; refresh(); }
+            }),
             readOnly: state.readOnly, assertActive: view.check, hasOwnRecord: state.own, confirm, preferences, references, batch, floor,
             notice: (...args) => { if (live()) notice(...args); },
             change: next => { if (live()) change(next); },
@@ -331,6 +382,14 @@ export function mountWorkspace(root, { view, mountEditor, signal, confirm, host,
         notice();
         try {
             view.check();
+            if (type === 'protect') {
+                if (dirty) throw Error('请先保存或放弃本次编辑，再操作备份。');
+                const result = await view.protect(options.action, options.options);
+                if (!result || signal.aborted || closed) return false;
+                draw();
+                notice(result);
+                return true;
+            }
             if (type === 'checkpoints') {
                 await view.setCheckpoints(options.config);
                 notice('已记住本聊天的检查点范围。');
@@ -356,7 +415,7 @@ export function mountWorkspace(root, { view, mountEditor, signal, confirm, host,
             }
             if (signal.aborted || closed) return false;
             draw();
-            if (['load', 'undo', 'recover'].includes(type)) history.open = false;
+            if (['load', 'undo', 'recover'].includes(type)) history.open = historyOnly;
             notice({
                 edit: '已保存到当前进度。', discard: '已重读保存版本。', pin: '已创建存档。',
                 annotate: '已更新存档备注。', unpin: '已删除存档名称与备注，历史版本仍在。', undo: '已撤销上次修改，聊天正文未变。',

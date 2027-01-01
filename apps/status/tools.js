@@ -1,5 +1,5 @@
 import { describe, summary } from './model.js';
-import { applyTemplate, exportTemplate, importTemplate, namedTemplate } from './templates.js';
+import { applyTemplate, exportRule, exportTemplate, importRule, importTemplate, namedTemplate } from './templates.js';
 import { mountAssistant } from './assistant.js';
 
 export function mountTools(ctx) {
@@ -102,20 +102,24 @@ export function mountTools(ctx) {
     return assistant;
 }
 
-function mountRules({ root, add, button, control, check, show, confirm, data, save, active, invalidate }) {
-    add(root, 'p', 'muted', '', '仅本聊天使用。角色名留空为通用规则，专属规则优先。支持 {{user}} 和 {{char}}。');
+function mountRules({ root, add, button, control, check, show, confirm, data, save, active, invalidate, selectText, bind, notice }) {
+    const phases = { both: '初建和更新', create: '初建（含补缺和重建）', update: '更新已存字段' };
+    add(root, 'p', 'muted', '', '仅本聊天使用。角色名留空为通用规则，专属规则按名称精确匹配、优先适用。支持 {{user}} 和 {{char}}。');
     const list = add(root, 'div', 'stack');
     const title = control(root, '标题', 'rule-title');
-    const role = control(root, '限定角色名（选填）', 'rule-role');
-    const mode = control(root, '适用范围', 'rule-mode', 'select', [
-        ['both', '建档和更新'], ['create', '只在建档'], ['update', '只在更新'],
-    ]);
+    const role = control(root, '限定角色名（通用规则留空）', 'rule-role');
+    const scope = add(root, 'span', 'muted', 'rule-scope');
+    function displayScope() { scope.textContent = role.value.trim() ? '仅角色 · ' + role.value.trim() : '通用 · 本聊天所有角色'; }
+    bind(role, 'oninput', displayScope);
+    displayScope();
+    const mode = control(root, '应用阶段', 'rule-mode', 'select', Object.entries(phases));
     const body = control(root, '规则内容', 'rule-body', 'textarea');
     const enabled = check(root, '生效', 'rule-enabled', true);
     let editing;
     function reset() {
         title.value = role.value = body.value = '';
         mode.value = 'both';
+        displayScope();
         enabled.checked = true;
         editing = undefined;
         submit.textContent = '新增规则';
@@ -135,12 +139,28 @@ function mountRules({ root, add, button, control, check, show, confirm, data, sa
         return write(editing ? data.rules.map(row => row === editing ? item : row) : [...data.rules, item]);
     });
     button(root, '清空表单', 'rule-reset', reset, 'quiet');
+    const transfer = control(root, '共享规则模板 JSON · 含标题、角色名、阶段及正文', 'rule-json', 'textarea');
+    button(root, '预览并导入规则', 'rule-import', async () => {
+        const source = transfer.value;
+        const item = importRule(source);
+        const before = data.rules;
+        if (before.some(row => row.title === item.title && row.mode === item.mode && row.role === item.role)) {
+            throw Error('同一范围和阶段已有同名规则，请更改标题。');
+        }
+        const ok = await confirm({ title: '导入规则“' + item.title + '”？',
+            description: '仅添加到本聊天，默认停用。请审阅后编辑并勾选生效。',
+            preview: [item.role ? '仅角色 · ' + item.role : '通用', phases[item.mode], item.body].join('\n'),
+            accept: '导入为停用规则' });
+        if (!ok || !active()) return;
+        if (data.rules !== before || transfer.value !== source) throw Error('规则已变化，请重新预览。');
+        await write([...before, item]);
+        if (active()) notice('规则已导入，当前停用。');
+    });
     function render() {
         list.replaceChildren();
         data.rules.forEach((row, i) => {
             const card = add(list, 'details');
-            const scope = { both: '建档和更新', create: '建档', update: '更新' }[row.mode];
-            add(card, 'summary', '', '', [row.enabled ? '生效' : '停用', row.role || '通用', scope, row.title].join(' · '));
+            add(card, 'summary', '', '', [row.enabled ? '生效' : '停用', row.role ? '仅角色 ' + row.role : '通用', phases[row.mode], row.title].join(' · '));
             show(card, row.body);
             const actions = add(card, 'div', 'row');
             button(actions, '编辑', 'rule-edit-' + i, () => {
@@ -149,8 +169,13 @@ function mountRules({ root, add, button, control, check, show, confirm, data, sa
                     node.value = value;
                 }
                 enabled.checked = row.enabled;
+                displayScope();
                 submit.textContent = '保存修改';
                 title.focus();
+            });
+            button(actions, '导出规则模板', 'rule-export-' + i, () => {
+                transfer.value = exportRule(row);
+                selectText(transfer);
             });
             button(actions, '删除', 'rule-remove-' + i, async () => {
                 const ok = await confirm({ title: '删除规则“' + row.title + '”？', description: '仅删除本条规则。',

@@ -1,6 +1,8 @@
 import { validateSheet } from './tree.js';
-import { applyTarget as applyEdit } from './rules.js';
-export { targets, reminders, replacements } from './rules.js';
+import { validatePending } from './pending.js';
+import { applyTarget as applyEdit, privateCopies, targets } from './rules.js';
+export { targets };
+export { reminders, replacements } from './rules.js';
 
 export const kinds = Object.freeze({ character: '角色', world: '世界资料' });
 
@@ -29,6 +31,7 @@ export function validate(value) {
         if (item && Object.hasOwn(item, 'sheet')) keys.push('sheet');
         if (item && Object.hasOwn(item, 'matching')) keys.push('matching');
         if (item && Object.hasOwn(item, 'asPerson')) keys.push('asPerson');
+        if (item && Object.hasOwn(item, 'pending')) keys.push('pending');
         if (!shape(item, keys) ||
             typeof item.kind !== 'string' || !Object.hasOwn(kinds, item.kind)) throw Error(name + '格式无效。');
         if (!label(item.id) || ids.has(item.id)) throw Error(name + '编号无效或重复。');
@@ -36,6 +39,7 @@ export function validate(value) {
         if (!label(item.title)) throw Error('请为' + name + '填写单行名称。');
         if (typeof item.text !== 'string') throw Error(name + '正文无效。');
         if (keys.includes('sheet')) validateSheet(item);
+        if (keys.includes('pending')) validatePending(item.pending);
         if (keys.includes('asPerson') && (item.asPerson !== true || item.kind !== 'world' || !item.origin))
             throw Error(name + '只有世界书摘录可标为人物资料。');
         if (keys.includes('matching') && (!item.origin || typeof item.matching !== 'string'))
@@ -67,12 +71,13 @@ export function summary({ items }) {
     if (!items.length) return '暂无资料副本';
     const count = items.filter(item => item.kind === 'character').length;
     const people = items.filter(item => item.asPerson).length;
+    const drafts = items.filter(item => item.pending).length;
     const peek = items.slice(0, 2).map(item => {
         const text = [item.title || '未命名', item.text].filter(Boolean).join(' · ').replace(/\s+/g, ' ');
         return text.length > 32 ? text.slice(0, 32) + '…' : text;
     });
     return '角色 ' + count + ' · 世界资料 ' + (items.length - count) +
-        (people ? '（含人物资料 ' + people + '）' : '') + '　' + peek.join(' / ') +
+        (people ? '（含人物资料 ' + people + '）' : '') + (drafts ? ' · 待核对结果 ' + drafts : '') + '　' + peek.join(' / ') +
         (items.length > 2 ? ' 等' : '');
 }
 
@@ -81,7 +86,7 @@ export function describe({ items }, includeOriginal = false) {
         const source = item.origin ? item.origin.source + (modified(item) ? ' · 副本已改动' : '') : '自建';
         const baseline = includeOriginal && item.baseline && modified(item)
             ? '\n导入时的原文 · ' + item.baseline.title + '\n' + item.baseline.text : '';
-        const sheet = item.sheet ? ' · 已分区' : '';
+        const sheet = (item.sheet ? ' · 已分区' : '') + (item.pending ? ' · 有待核对结果' : '');
         const matching = includeOriginal && item.matching !== undefined ? '\n匹配原文\n' + item.matching : '';
         return '【' + subject(item) + '】' + (item.title || '未命名') + '（' + source + sheet + '）\n' +
             item.text + baseline + matching;
@@ -90,8 +95,18 @@ export function describe({ items }, includeOriginal = false) {
 
 // Sharing a current excerpt must never also share the import baseline,
 // original file name, private source ID or an earlier version of the text.
-export function references({ items }) {
-    return items.map(item => ({ id: item.id, title: subject(item) + ' · ' + item.title, text: item.text }));
+export function references({ items }, prefs, purpose = 'tool') {
+    // Called without preferences for the owner's own save comparison.
+    // The per-copy veto survives sheet removal, rebuilding and story rollback.
+    const privateIds = privateCopies(prefs);
+    if (!privateIds) return [];
+    const visible = items.filter(item => !privateIds.has(item.id));
+    // A linkage reference must not be a route around the proposal controls.
+    // Reuse the exact candidate projection, without instructions or actor names.
+    if (purpose === 'analysis') return targets({ items:visible }, prefs)
+        .map(({ id, title, value }) => ({ id, title, text:value }));
+    if (purpose !== 'tool') return [];
+    return visible.map(item => ({ id: item.id, title: subject(item) + ' · ' + item.title, text: item.text }));
 }
 
 // The editor always receives strings. The progress service can share long
@@ -99,8 +114,12 @@ export function references({ items }) {
 export function mapText(value, map) {
     const tree = rows => rows.map(row => row.children ? { ...row, children: tree(row.children) } :
         { ...row, value: map(row.value) });
+    const pending = result => Array.isArray(result) ? result.map(row => ({
+        ...row, before: map(row.before), after: map(row.after), reason: map(row.reason),
+    })) : { ...result, text: map(result.text) };
     return { ...value, items: value.items.map(item => ({
         ...item, text: map(item.text),
+        ...(item.pending ? {pending:{...item.pending, result: pending(item.pending.result)}} : {}),
         ...(item.sheet ? { sheet: { ...item.sheet, tree: tree(item.sheet.tree), initial: tree(item.sheet.initial),
             log: item.sheet.log.map(line => map(line)) } } : {}),
         ...(Object.hasOwn(item, 'matching') ? { matching: map(item.matching) } : {}),

@@ -1,10 +1,33 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { activate } from '../apps/writing/index.js';
+import { bindServices } from '../host/tavern.js';
+import { createFloors } from '../host/floors.js';
 import { readDraft, settingsOf } from '../apps/writing/draft.js';
 import { sampleDirections } from '../apps/writing/directions.js';
 import { buildPrompt, parseChoices } from '../apps/writing/candidates.js';
-import { readLibrary, changePreset } from '../apps/writing/library.js';
+import { readLibrary, changePreset, exportPresets, mergePresets } from '../apps/writing/library.js';
+
+test('写作两个预设库分别迁移，拒绝掺入授权、密钥或错误分类，保留同名本地条目', () => {
+    const source = changePreset(null, 'writing', 'save', { name:'短句', text:'少用长句' }).value;
+    source.authorizations = ['秘密'];
+    source.writing[0].privateData = '不可分享';
+    const json = exportPresets(source, 'writing');
+    assert.deepEqual(JSON.parse(json).items, [{ name:'短句', text:'少用长句' }]);
+    assert.doesNotMatch(json, /秘密|不可分享|正常模式|preset-/u);
+    assert.throws(() => mergePresets(null, 'content', json));
+    assert.throws(() => mergePresets(null, 'writing', JSON.stringify({ ...JSON.parse(json), grants:true })));
+    assert.throws(() => mergePresets(null, 'writing', json.replace('少用长句', 'sk-' + '1'.repeat(30))), /密钥/u);
+    const local = changePreset(null, 'writing', 'save', { name:'短句', text:'限制字数' }).value;
+    const result = mergePresets(local, 'writing', json);
+    assert.equal(result.added[0].name, '短句 导入 1');
+    assert.equal(result.value.writing[0].text, '限制字数');
+    assert.equal(local.writing.length, 1);
+    assert.equal(mergePresets(result.value, 'writing', json).skipped, 1);
+    const content = mergePresets(result.value, 'content', exportPresets(source, 'content'));
+    assert.equal(content.skipped, source.content.length);
+    assert.equal(content.added.length, 0);
+});
 
 test('启用方向每轮无重复，禁用和空行排除，方向与返回位置对应', () => {
     const settings = settingsOf({directions:'[ ] 错误\n去\n去\n回\n', count:6});
@@ -102,8 +125,257 @@ function fixture() {
         await new Promise(resolve => setImmediate(resolve));
     }
     open();
-    return {by,edit,click,open,input,ctx,requests,speech,app,close:()=>{task.abort();window.close();}};
+    return {by,edit,click,open,input,ctx,requests,speech,app,window,close:()=>{task.abort();window.close();}};
 }
+
+ui('并开的楼层、不同消息、候选和主窗口临时草稿独立，关闭重开和保存不清理其他窗口', async t => {
+    const f = fixture();
+    t.after(f.close);
+    function inline(index, candidateId, messageId) {
+        const root = f.window.document.createElement('section');
+        f.window.document.body.append(root);
+        const floor = { index, candidateId, messageId, text:'旧消息', assertActive() {} };
+        const close = f.app.mount(root, { floor, inline:true, action:'reply' });
+        const input = root.querySelector('[data-testid="writing-draft"]');
+        return { input, close, edit(text) {
+            input.value = text;
+            input.dispatchEvent(new f.window.Event('input'));
+        }, button(id) { return root.querySelector('[data-testid="writing-' + id + '"]'); } };
+    }
+    f.edit('draft', '主稿');
+    const keys = [[0,1,'A'],[1,1,'A'],[0,2,'A'],[0,1,'B']];
+    const windows = keys.map(key => inline(...key));
+    windows.forEach((item,i) => {
+        assert.equal(item.input.value, '');
+        item.edit('楼层稿' + i);
+    });
+    windows.reverse().forEach(item => item.close());
+    windows[0].edit('迟到');
+    const reopened = keys.map(key => inline(...key));
+    reopened.forEach((item,i) => assert.equal(item.input.value,'楼层稿' + i));
+    assert.equal(f.ctx.scratch.draft.text,'主稿');
+    assert.equal(f.ctx.scratch.floorDrafts.size,4);
+    reopened[0].button('save').click();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.ctx.scratch.floorDrafts.size,3);
+    assert.equal(f.ctx.store.read().value.text,'楼层稿0');
+    reopened[1].button('save').click();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.ctx.store.read().value.text,'楼层稿0');
+    assert.equal(f.ctx.scratch.floorDrafts.size,3);
+    f.open();
+    assert.equal(f.by('draft').value,'主稿');
+});
+
+function surface(f,t,key='chat'){
+    const doc=f.window.document, element=doc.createElement('div');
+    element.setAttribute('mesid','1');
+    const area=doc.createElement('div');
+    area.className='mes_text';
+    area.style.opacity='1';
+    element.append(area);
+    doc.body.append(element);
+    let update,participant,source;
+    f.window.requestAnimationFrame=fn=>{ update=fn;return 1; };
+    f.window.cancelAnimationFrame=()=>{};
+    const floors=createFloors(doc,{
+        protocolVersion:1,isManagedOwnershipRequired:()=>true,registerParticipant(p){participant=p;return ()=>{};},
+    },(_,opts)=>{source=opts.floor;},error=>{throw error;});
+    t.after(()=>floors.dispose());
+    const row={name:'李',mes:'甲',swipe_id:0,swipes:['甲','乙'],send_date:123};
+    const parents=[{mes:'起点'},row];
+    let visits=0;
+    const chat=new Proxy(parents,{get(items,key){if(key==='0') visits++;return items[key];}});
+    const scope={key,assertActive(){},context:()=>({chat})};
+    const apps=[{id:'test',name:'编辑器',enabled:true,floorVisible:true,compatible:true,surfaces:['floor'],floor:{label:'打开'}}];
+    floors.reset(scope,apps,{});
+    participant.didMount({element});
+    function read(){
+        source=null;
+        area.textContent=parents[1].mes;
+        floors.reset(scope,apps,{});
+        update();
+        element.querySelector('.amin-platform-actions button').click();
+        return source;
+    }
+    async function open(){
+        const root=doc.createElement('section');
+        doc.body.append(root);
+        const close=await f.app.mount(root,{floor:read(),inline:true});
+        const input=root.querySelector('[data-testid="writing-draft"]');
+        return {close,input,root,edit(value){
+            input.value=value;
+            input.dispatchEvent(new f.window.Event('input'));
+        }};
+    }
+    return {row,parents,read,open,visits:()=>visits,reload(){scope.chatLoad={};}};
+}
+
+ui('宿主楼层暂存 · 完整重载时酒馆复用数组并重建消息，按同一聊天的整段候选身份复原',async t=>{
+    const f=fixture();t.after(f.close);
+    const surfaceA=surface(f,t);
+    const {parents,open,reload}=surfaceA;
+    const first=await open();
+    first.edit('第 2 楼独立暂存');first.close();
+    parents.splice(0,parents.length,...structuredClone(parents));
+    const replacement=await open();
+    assert.equal(replacement.input.value,'');
+    replacement.close();
+    reload();
+    const reloaded=await open();
+    assert.equal(reloaded.input.value,'第 2 楼独立暂存');reloaded.close();
+    parents[0]={mes:'其他前文'};reload();
+    const other=await open();
+    assert.equal(other.input.value,'');other.close();
+});
+
+ui('宿主楼层暂存 · 同时间重写、候选重排与祖先变化逐项隔离，输入不扫描聊天',async t=>{
+    const f=fixture();t.after(f.close);
+    const {row,parents,open,visits}=surface(f,t);
+    const first=await open();
+    const count=visits();
+    for(let i=0;i<30;i++) first.edit('原稿'+i);
+    assert.equal(visits(),count);
+    first.close();
+    row.mes=row.swipes[0]='重写';
+    const revised=await open();
+    assert.equal(revised.input.value,'');
+    revised.edit('重写稿');
+    revised.close();
+    row.swipes=['乙','甲'];
+    row.mes='乙';
+    const other=await open();
+    assert.equal(other.input.value,'');
+    other.edit('另一稿');other.close();
+    row.swipe_id=1; row.mes='甲';
+    const reordered=await open();
+    assert.equal(reordered.input.value,'原稿29');
+    reordered.close();
+    parents[0].mes='新起点';
+    const branch=await open();
+    assert.equal(branch.input.value,'');
+    branch.edit('分支稿');branch.close();
+    parents[0].mes='起点';
+    const restored=await open();
+    assert.equal(restored.input.value,'原稿29');
+    assert.equal(f.ctx.scratch.floorDrafts.size,4);
+    assert.ok([...f.ctx.scratch.floorDrafts.keys()].every(key=>!key.includes('重写')));
+});
+
+ui('宿主楼层暂存 · 标识原位变化拒绝旧操作，同文冲突不默认恢复，可从主窗口手动找回',async t=>{
+    const f=fixture();t.after(f.close);
+    const {row,open,read}=surface(f,t);
+    row.extra={aminCandidateV1:'a'.repeat(32)};
+    const floor=read();
+    const before=await open();
+    before.edit('旧分支手稿');
+    row.extra.aminCandidateV1='b'.repeat(32);
+    assert.throws(floor.assertActive);
+    before.root.querySelector('[data-testid="writing-fill"]').click();
+    assert.equal(f.input.value,'开头');
+    before.close();
+    const changed=await open();
+    assert.equal(changed.input.value,'');
+    changed.close();
+    row.extra={};
+    row.swipes=['甲','甲'];
+    const uncertain=await open();
+    assert.match(uncertain.root.textContent,/无法区分候选/);
+    uncertain.edit('无法确认的手稿');
+    uncertain.close();
+    const second=await open();
+    assert.equal(second.input.value,'');
+    second.close();
+    assert.equal(f.ctx.scratch.floorDrafts.size,2);
+    await f.click('recover-refresh');
+    assert.doesNotMatch(f.by('floor-recovery').textContent,/旧分支手稿|无法确认的手稿/);
+    await f.click('recover-preview-2');
+    assert.match(f.by('floor-recovery').textContent,/无法确认的手稿/);
+    await f.click('recover-load-2');
+    assert.equal(f.by('draft').value,'无法确认的手稿');
+    assert.equal(f.ctx.scratch.floorDrafts.size,2);
+    await f.click('recover-discard-2');
+    assert.equal(f.ctx.scratch.floorDrafts.size,1);
+    assert.equal([...f.ctx.scratch.floorDrafts.values()][0].text,'旧分支手稿');
+});
+
+ui('宿主楼层暂存 · 关闭期间到达的身份不挂载，旧版暂存不按位置或时间自动套用',async t=>{
+    const f=fixture();t.after(f.close);
+    const {read,open}=surface(f,t);
+    f.ctx.scratch.floorDrafts=new Map([[JSON.stringify([1,1,'123']),{text:'旧版未存草稿',version:0}]]);
+    const late=read(),root=f.window.document.createElement('section');
+    const controller=new AbortController();
+    const mounted=f.app.mount(root,{floor:late,inline:true,viewSignal:controller.signal});
+    controller.abort();
+    await assert.rejects(mounted);
+    assert.equal(root.childElementCount,0);
+    const current=await open();
+    assert.equal(current.input.value,'');
+    current.edit('新稿');
+    await assert.rejects(open(),/已有打开/);
+    assert.equal(f.ctx.scratch.floorDrafts.size,2);
+    current.close();
+    await f.click('recover-refresh');
+    await f.click('recover-load-1');
+    assert.equal(f.by('draft').value,'旧版未存草稿');
+});
+
+ui('宿主楼层暂存 · 跨聊天同文不同身份，原聊天同文整行替换不继承，重新生成时间可区分',async t=>{
+    const a=fixture(),b=fixture();
+    t.after(a.close);t.after(b.close);
+    const first=surface(a,t,'A'),second=surface(b,t,'B');
+    const aId=await first.read().draftIdentity(),bId=await second.read().draftIdentity();
+    assert.notEqual(aId.key,bId.key);
+    const original=await first.open();
+    original.edit('甲的草稿');original.close();
+    const other=await second.open();
+    assert.equal(other.input.value,'');
+    await b.click('recover-refresh');
+    assert.equal(b.by('recover-load-1'),null);
+    first.parents[1]=structuredClone(first.row);
+    const clone=await first.open();
+    assert.equal(clone.input.value,'');
+    clone.edit('替换行的稿件');clone.close();
+    first.parents[1]=first.row;
+    first.row.gen_finished=999;
+    const regenerated=await first.open();
+    assert.equal(regenerated.input.value,'');
+    regenerated.edit('再次生成的稿件');regenerated.close();
+    delete first.row.gen_finished;
+    const restored=await first.open();
+    assert.equal(restored.input.value,'甲的草稿');
+    assert.equal(a.ctx.scratch.floorDrafts.size,3);
+});
+
+ui('预设交换要先预览，保留当前选择与未存编辑，其他窗口修改阻止覆盖', async t => {
+    const a = fixture(), b = fixture();
+    t.after(a.close);
+    t.after(b.close);
+    a.edit('writing-name','日常');
+    a.edit('writing-prompt','口语');
+    await a.click('writing-save');
+    a.edit('writing-prompt','未保存的修改');
+    await a.click('writing-export');
+    const json = a.by('writing-json').value;
+    assert.doesNotMatch(json, /未保存/u);
+    b.edit('writing-prompt','本地编辑中');
+    b.edit('writing-json', json);
+    await b.click('writing-preview-import');
+    assert.match(b.by('writing-preview').textContent, /日常.*口语/su);
+    assert.equal(b.ctx.preferences.read().version,0);
+    await b.click('writing-import');
+    assert.equal(b.by('writing-preset').value,'');
+    assert.equal(b.by('writing-prompt').value,'本地编辑中');
+    assert.equal(b.ctx.preferences.read().value.writing[0].text,'口语');
+    assert.equal(b.ctx.store.read().version,0);
+    assert.equal(b.speech.length,0);
+    b.edit('writing-json',json.replace('日常','新方案'));
+    await b.click('writing-preview-import');
+    await b.ctx.preferences.write(b.ctx.preferences.read().value,1);
+    await b.click('writing-import');
+    assert.equal(b.ctx.preferences.read().value.writing.length,1);
+    assert.equal(b.by('writing-import').hidden,true);
+});
 
 ui('创作设置与预设库界面保存重开，未保存编辑阻断生成，旧楼近文不越界', async t => {
     const f = fixture();
@@ -252,6 +524,54 @@ ui('预设保存冲突保留编辑，关闭后不泄漏到另一聊天', async t
 });
 
 const source = (id, text, title = '材料') => ({id,title,text,source:'不外送的文件名-' + id});
+
+ui('真实来源适配器下人设书按条去重，确认时换同名人设或解绑均阻止发送', async t => {
+    const f = fixture();
+    t.after(f.close);
+    const {ctx,by,click,edit,requests} = f;
+    const data = { aminPreview:true, name1:'甲', userAvatar:'private.png', chatMetadata:{},
+        worldInfoSettings:{ selected_world_info:[] },
+        powerUserSettings:{persona_description_lorebook:'原书名称',persona_description:'不附送人设'},
+        readPreviewWorld:()=>({ entries:{ 0:{uid:0,content:'车站验票'}, 1:{uid:1,content:'海运停航'} } }) };
+    const scope = {context:()=>data, signal:ctx.signal, assertActive:ctx.assertActive};
+    const {host} = await bindServices({permissions:['sources']},scope,scope);
+    ctx.host.listSources = host.listSources;
+    let mutate = () => {};
+    ctx.host.generate = async (prompt,options) => {
+        mutate();
+        await options.verify?.();
+        requests.push(prompt);
+        return '["甲","乙"]';
+    };
+    f.open();
+    await click('load-world-persona');
+    assert.match(by('originals').textContent,/车站验票/u);
+    await click('generate');
+    assert.doesNotMatch(requests[0],/车站验票/u);
+    async function select() {
+        await click('load-world-persona');
+        edit('original-world-persona-0',true);
+    }
+    await select();
+    data.chatMetadata.world_info = '原书名称';
+    data.worldInfoSettings.selected_world_info = ['原书名称'];
+    await click('load-world');
+    assert.ok(by('original-world-0').checked);
+    await click('load-world-global');
+    assert.ok(by('original-world-global-0').checked);
+    await click('generate');
+    assert.equal(requests[1].split('车站验票').length,2);
+    assert.doesNotMatch(requests[1],/海运停航|private.png|原书名称|不附送人设/u);
+    await select();
+    mutate = () => {data.userAvatar = 'other.png';};
+    await click('generate');
+    assert.match(by('notice').textContent,/变化/u);
+    await select();
+    mutate = () => {data.powerUserSettings.persona_description_lorebook = '';};
+    await click('generate');
+    assert.equal(requests.length,2);
+    assert.match(by('notice').textContent,/移除/u);
+});
 
 ui('主动选材不预读，选择、撤回、合并应用参考、按次核验与清空均生效', async t => {
     const f = fixture();

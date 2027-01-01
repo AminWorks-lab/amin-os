@@ -1,3 +1,5 @@
+import { changeMap, changeTargets } from './changes.js';
+
 export const modes = { graph: '连线', square: '方格', hex: '六边形' };
 export const terrains = { plain: '平原', forest: '林地', water: '水域', mountain: '山地', sand: '荒漠', city: '城镇', snow: '雪地' };
 export const units = { 'km/h': 1, 'm/s': 3.6, '里/时': 0.5 };
@@ -131,23 +133,56 @@ export function search(value,query = '') {
 export function summary(value) {
     return currentLocation(value)?.path ?? (value.maps.length ? '未标记当前位置' : '暂无地图');
 }
-export function describe(value) {
-    const lines=[summary(value), value.travel.mode+' · '+value.travel.speed+' '+value.travel.unit];
-    for (const p of search(value)) lines.push([p.path,p.region,p.area,p.terrain,p.description].filter(Boolean).join(' · '));
-    for (const m of value.maps.filter(s=>visible(value,s))) {
-        const names=new Map(m.nodes.filter(p=>p.found).map(p=>[p.id,p.name]));
+function visibleRows(value) {
+    const points = [], roads = [];
+    for (const m of value.maps.filter(s => visible(value,s))) {
+        const names = new Map();
+        for (const node of m.nodes) {
+            if (!node.found) continue;
+            const p = location(value,m,node);
+            names.set(node.id, node.name);
+            points.push({ id: 'place:' + node.id, title: p.path,
+                text: [node.type,p.region,p.area,p.terrain,p.description].filter(Boolean).join(' · ') });
+        }
         for (const e of m.edges) if (names.has(e.from) && names.has(e.to)) {
-            lines.push([m.name,names.get(e.from)+(e.oneWay?' → ':' ↔ ')+names.get(e.to),
-                e.name,e.type,e.km===null?'距离未知':e.km+' km',e.blocked?'封路':''].filter(Boolean).join(' · '));
+            roads.push({ id: 'road:' + e.id, title: m.name + ' / ' + names.get(e.from) + (e.oneWay?' → ':' ↔ ') + names.get(e.to),
+                text: [e.name,e.type,e.direction,e.km===null?'距离未知':e.km+' km',e.blocked?'封路':'通行'].filter(Boolean).join(' · ') });
         }
     }
-    return lines.join('\n');
+    return { points, roads };
+}
+export function searchEntries(value) {
+    const { points, roads } = visibleRows(value);
+    return [...references(value), ...points, ...roads];
+}
+export function tiles(value) {
+    const { points, roads } = visibleRows(value);
+    return [...references(value), { id:'map:overview', title:'已探索区域',
+        text: points.length + ' 个地点 · ' + roads.length + ' 条道路' }, ...points, ...roads];
+}
+export function describe(value) {
+    const { points, roads } = visibleRows(value);
+    return [summary(value), value.travel.mode+' · '+value.travel.speed+' '+value.travel.unit,
+        ...[...points,...roads].map(row => row.title + ' · ' + row.text)].join('\n');
 }
 export function restoreNote(before,after) {
-    const count=v=>v.maps.reduce((total,m)=>total+m.nodes.length,0);
-    return ['位置 '+summary(before)+' → '+summary(after),
-        '全部地点 '+count(before)+' → '+count(after)+'，包括未发现的地点',
-        '地图 '+before.maps.length+' → '+after.maps.length+' 张，路网、区域及地块随进度恢复'].join('\n');
+    const prior = visibleRows(before), next = visibleRows(after);
+    const lines = ['位置 '+summary(before)+' → '+summary(after)];
+    for (const [kind, label] of [['points','地点'],['roads','道路']]) {
+        const old = new Map(prior[kind].map(row => [row.id, row]));
+        for (const row of next[kind]) {
+            const previous = old.get(row.id);
+            if (!previous) lines.push('新增可见' + label + ' · ' + row.title);
+            else if (previous.title !== row.title || previous.text !== row.text) {
+                lines.push('调整' + label + ' · ' + previous.title + (row.title === previous.title ? '' : ' → ' + row.title));
+            }
+            old.delete(row.id);
+        }
+        for (const row of old.values()) lines.push('移出可见' + label + ' · ' + row.title);
+    }
+    if (lines.length > 31) lines.splice(31, lines.length, '另有 ' + (lines.length - 31) + ' 项，请展开核对。');
+    lines.push('整套地图随进度保存，未探索内容不在预览中显示。');
+    return lines.join('\n');
 }
 export function references(value) {
     const p = currentLocation(value);
@@ -249,13 +284,16 @@ function choices(value) {
 export function targets(value) {
     if (value.locked) return [];
     const items = choices(value), current = currentLocation(value);
-    if (!items.length || current && !byId(items,current.id)) return [];
-    return [{ id:'current',title:'当前位置',kind:'choice',value:current?.path ?? '',
-        choices:items.map(p => p.path),hint:'仅标记位置，不结算行程或时间。' }];
+    const edits = changeTargets(value);
+    if (items.length && (!current || byId(items,current.id))) edits.unshift({
+        id:'current',title:'当前位置',kind:'choice',value:current?.path ?? '',
+        choices:items.map(p => p.path),hint:'仅标记位置，不结算行程或时间。' });
+    return edits;
 }
 export function applyTarget(value,edit) {
     validate(value);
-    const t = targets(value)[0];
+    if (edit?.id !== 'current') return changeMap(value, edit);
+    const t = targets(value).find(t => t.id === 'current');
     check(t && t.id === edit.id && t.value === edit.before && t.value !== edit.after, '位置已变化、未变化或已锁定，请重新核对。');
     const hits = search(value).filter(p => p.path === edit.after);
     check(hits.length === 1,'地点未发现或路径不唯一。');

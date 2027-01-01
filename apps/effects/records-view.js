@@ -1,4 +1,4 @@
-import { activation, advance, describe, launch, maintain, pending, preview, state, summary, title } from './model.js';
+import { activation, advance, describe, hasCheck, launch, maintain, pending, preview, state, summary, title } from './model.js';
 import { modes } from './library-view.js';
 
 function fields(ui, box, data) {
@@ -70,37 +70,75 @@ export function launchForm(ui, skill) {
     const target = field(box, '目标', 'use-target');
     target.parentNode.hidden = skill.mode === 'direct';
     const form = fields(ui, box, activation(skill));
+    const selected = new Map();
+    async function verifyChecks() {
+        const verify = ui.guard();
+        for (const { block, tx } of selected.values()) {
+            await tx.verify?.();
+            verify();
+            tx.assertActive();
+            const current = tx.query('amin.dice','blocks').find(b => b.id === block.id);
+            if (!current || current.text !== block.text || hasCheck(value, block.id))
+                throw Error('固定结果已变更、移除或使用，请重新核对。');
+        }
+    }
     if (batch) {
         const checks = add(box, 'div', '', 'stack');
+        const linked = add(box, 'div', '', 'stack');
+        function showChecks() {
+            linked.replaceChildren();
+            for (const { block } of selected.values()) {
+                const row = ui.line(linked);
+                note(row, '已关联固定检定 · ' + block.id);
+                button(row, '取消关联', 'unlink-' + block.id, () => {
+                    selected.delete(block.id);
+                    form.command.value = form.command.value.replace(block.text, '').trim();
+                    form.command.oninput();
+                    showChecks();
+                });
+            }
+        }
         button(box, '选用已保存的固定检定', 'checks', async () => {
             const tx = await openBatch(ui);
             if (!tx) return;
             const blocks = tx.query('amin.dice','blocks');
             checks.replaceChildren();
             if (!blocks.length) return note(checks, '请先在骰子面板检定并保存。');
-            const choice = field(checks, '固定结果', 'fixed', '', [['','请选择'], ...blocks.map(b => [b.id,b.text])]);
+            const available = blocks.filter(b => !hasCheck(value, b.id));
+            if (!available.length) return note(checks, '这些固定结果已用于发动能力，不能重复发动。');
+            const choice = field(checks, '固定结果', 'fixed', '', [['','请选择'], ...available.map(b => [b.id,b.text])]);
             button(checks, '填入指令', 'fill', () => {
                 tx.assertActive();
-                const chosen = blocks.find(b => b.id === choice.value);
+                const chosen = available.find(b => b.id === choice.value);
                 if (!chosen) throw Error('请选择固定检定结果。');
+                if (selected.has(chosen.id)) throw Error('这个固定结果已关联，不能重复填入。');
+                selected.set(chosen.id, { tx, block: { id: chosen.id, text: chosen.text } });
                 form.command.value = [form.command.value, chosen.text].filter(Boolean).join('\n');
                 form.command.oninput();
+                showChecks();
             });
         });
     }
     const readCycle = batch ? cycleForm(ui, box) : () => null;
     note(box, '已核对剧情分钟 · ' + (value.clock ?? '未知，请先到生效记录核对再使用时限或周期。'));
     button(box, '预览发动', 'activate', async () => {
+        const verify = ui.guard();
+        await verifyChecks();
+        verify();
         const use = { ...form.read(), mode: mode.value, target: mode.value === 'direct' ? '' : target.value.trim() };
         const cycle = readCycle();
-        const next = launch(value, skill, use, newId(), cycle);
+        const blocks = [...selected.values()].map(item => item.block);
+        const next = launch(value, skill, use, newId(), cycle, blocks);
         const row = next.effects.find((r,i) => JSON.stringify(r) !== JSON.stringify(value.effects[i]));
         if (!row) throw Error('当前记录已是相同时限，无需再次刷新。');
         const lines = [describe({ clock: next.clock, effects: [row] }), row.history.at(-1),
+            blocks.length && '确认后本候选不能再用以下检定发动能力：' + blocks.map(b => b.id).join('、'),
             row.notify ? '本条允许正文提醒' : '本条不提供正文提醒',
             cycle && '每 ' + cycle.interval + ' 分钟 ' + cycle.delta + ' · ' + cycle.app + ' / ' + cycle.target +
                 (cycle.scale ? ' · 按层数放大' : '')];
         if (await ask('确认发动？', '请核对使用者、范围和解除条件。', lines.filter(Boolean).join('\n'), '确认发动')) {
+            await verifyChecks();
+            verify();
             readCycle();
             commit(next);
         }
@@ -159,10 +197,13 @@ export function renderEffects(ui) {
     const due = pending(value);
     for (const [i,r] of value.effects.entries()) {
         const card = panel(page), status = state(r, value.clock);
+        ui.locate(card, r.id);
         const body = describe({ ...value, effects: [r] }).split('\n');
         add(card, 'strong', r.skill.icon + ' ' + body.shift());
         note(card, body.join('\n')).style.whiteSpace = 'pre-wrap';
         note(card, [r.notify ? '已勾选正文提醒' : '未勾选正文提醒', r.locked ? '联动锁定' : '允许范围与解除条件联动'].join(' · '));
+        const rolls = value.checks?.filter(c => c.effectId === r.id);
+        if (rolls?.length) details(card, '已使用的固定检定 · ' + rolls.length + ' 批', rolls.map(c => c.rollId).join('\n'));
         if (r.cycle) {
             const c = r.cycle, item = due.find(d => d.id === r.id);
             note(card, '每 ' + c.interval + ' 分钟 ' + c.delta + (c.scale ? ' × 层数' : '') + ' · ' + c.app + ' / ' + c.target +

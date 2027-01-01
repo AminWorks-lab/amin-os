@@ -1,4 +1,9 @@
 // No imports from applications. Queries over the package list never read a chat or load a package.
+import { quickPreferences } from './quick-actions.js';
+import { readStyle, finishes, masks, tileOpacity, tones } from './home-window.js';
+import { columnChoices, readAnchor, maxCollections } from './home-layout.js';
+import { mediaPreference } from './home-media.js';
+import { tileLook, validScale } from './home-tile-style.js';
 export const themes = { auto: '自动', light: '松绿', dark: '夜色', indigo: '靛蓝', paper: '纸页' };
 export const layouts = { tiles: '磁贴', compact: '紧凑', list: '列表' };
 export const backdrops = { none: '纯色', paper: '方格', aurora: '晨雾', petals: '落樱' };
@@ -24,7 +29,7 @@ export function visibleTiles(selection, rows, items) {
         const app = items.find(m => m.id === tile.id && m.enabled && m.compatible);
         const row = rows.find(r => r?.id === tile.id && r.key === tile.key);
         if (app && typeof row?.title === 'string' && typeof row.text === 'string') {
-            output.push({ index, app, title: row.title.slice(0, 80), text: row.text.slice(0, 160) });
+            output.push({ index, app, key:tile.key, title: row.title.slice(0, 80), text: row.text.slice(0, 160) });
         }
     }
     return output;
@@ -38,27 +43,47 @@ export function readDesktop(source, items) {
     const keys = new Set(items.map(m => m.id));
     const unique = ids => [...new Set(Array.isArray(ids) ? ids.filter(id => keys.has(id)) : [])];
     const order = unique(value.order);
+    const collections = (Array.isArray(value.collections) ? value.collections : []).slice(0,maxCollections)
+        .map((item,i) => ({ name: (typeof item?.name === 'string' ? item.name.trim().slice(0,18) : '') || '分组 ' + (i + 1),
+            ids:unique(item?.ids) }));
     const known = new Set(order);
     for (const id of keys) if (!known.has(id)) order.push(id);
     const tiles = (Array.isArray(value.tiles) ? value.tiles : []).filter(tile => keys.has(tile?.id))
         .slice(0, tileLimit).map(tile => ({
             id: tile.id, label: typeof tile.label === 'string' ? tile.label.trim().slice(0, 32) : '',
             color: choice(colors, tile.color, ''), size: choice(tileSizes, tile.size, 'normal'),
+            tone: choice(tones, tile.tone, 'normal'), iconColor:choice(colors,tile.iconColor,''),
+            ...readAnchor(tile), look:tileLook(tile.look,items),
         }));
-    const overrides = {};
+    const overrides = {}, tileLooks = {};
     for (const id of keys) {
+        const look = tileLook(value.tileLooks?.[id],items);
+        if (Object.keys(look).length) tileLooks[id] = look;
         const override = value.overrides?.[id];
         if (!override) continue;
         const selected = choice(themes, override.theme, '');
         const scale = scales.includes(override.zoom) ? override.zoom : null;
-        if (selected || scale) overrides[id] = { theme: selected, zoom: scale };
+        const style = readStyle(override,true);
+        if (selected || scale || Object.keys(style).length) overrides[id] = { theme: selected, zoom: scale, ...style };
     }
     return {
         theme: choice(themes, value.theme, 'auto'), layout: choice(layouts, value.layout, 'tiles'),
+        tileLooks, tileScale:validScale(value.tileScale) ? value.tileScale : 100,
+        ...readStyle(value), finish:choice(finishes,value.finish,'gradient'),
+        mask:typeof value.mask==='number' && Object.hasOwn(masks,value.mask) ? value.mask : 65,
+        tileOpacity:typeof value.tileOpacity==='number' && Object.hasOwn(tileOpacity,value.tileOpacity) ? value.tileOpacity : 100,
+        columns:typeof value.columns==='number' && Object.hasOwn(columnChoices,value.columns) ? value.columns : 0,
+        collections, media:mediaPreference(value.media), motionPaused:value.motionPaused === true,
+        summaryMode:['count','sum'].includes(value.summaryMode) ? value.summaryMode : 'none',
+        summaryName: typeof value.summaryName === 'string' ? value.summaryName.trim().slice(0,18) : '',
         backdrop: choice(backdrops, value.backdrop, 'none'), zoom: zoom(value.zoom), wide: value.wide === true,
         floorAlign: ['start','center','end'].includes(value.floorAlign) ? value.floorAlign : 'start',
         floorCount: [2,3,4,6,99].includes(value.floorCount) ? value.floorCount : 4,
         latestOnly: value.latestOnly === true,
+        floorSaves: value.floorSaves !== false,
+        deferSetup: value.deferSetup === true,
+        floorWindows: value.floorWindows === true, floorOrder: unique(value.floorOrder),
+        quickActions: quickPreferences(value.quickActions),
         order, pins: unique(value.pins), tiles, overrides, live: liveSelection(value.live, items),
         latest: unique(value.latest).filter(id => items.some(item => item.id === id && item.floor)),
     };
@@ -110,7 +135,9 @@ export function groupResults(entries, apps) {
     for (const row of Array.isArray(entries) ? entries : []) {
         const bucket = grouped.get(row?.id);
         if (bucket && typeof row.title === 'string' && typeof row.text === 'string') {
-            bucket.rows.push({ title: row.title.slice(0, 160), text: row.text.slice(0, 400) });
+            const result = { title: row.title.slice(0,160), text: row.text.slice(0,400) };
+            if (typeof row.ref === 'string' && row.ref.trim() && row.ref.length <= 200) result.ref = row.ref;
+            bucket.rows.push(result);
         }
     }
     return [...grouped.values()].filter(group => group.rows.length);

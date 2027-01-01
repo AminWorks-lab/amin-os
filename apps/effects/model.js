@@ -6,7 +6,18 @@ const parts = raw => raw.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
 const labels = { active: '生效', paused: '暂停', ended: '解除', expired: '到期' };
 
 export function validate(value) {
-    shape(value, 'clock effects');
+    shape(value, Object.hasOwn(value ?? {}, 'checks') ? 'clock effects checks' : 'clock effects');
+    if (Object.hasOwn(value,'checks')) {
+        rows(value.checks, 10000);
+        const used = new Set();
+        for (const item of value.checks) {
+            shape(item, 'rollId effectId');
+            check(typeof item.rollId === 'string' && /^[a-zA-Z0-9_-]{1,160}$/u.test(item.rollId) &&
+                !used.has(item.rollId), '检定编号无效或重复。');
+            id(item.effectId);
+            used.add(item.rollId);
+        }
+    }
     check(value.clock === null || minute(value.clock), '剧情时钟无效。');
     rows(value.effects);
     unique(value.effects);
@@ -116,12 +127,26 @@ export function settle(value, selected, now) {
     return checked(next);
 }
 
-export function launch(value, skill, fields, key, cycle = null) {
+export function hasCheck(value, rollId) {
+    return !!value.checks?.some(row => row.rollId === rollId);
+}
+
+export function launch(value, skill, fields, key, cycle = null, checks = []) {
     validate(value);
     validateDefinition(skill);
     check(!skill.deleted && !skill.hidden, '请先恢复或显示能力。');
     shape(fields, 'mode command condition rule scope user target notify locked');
     id(key);
+    rows(checks);
+    let rest = fields.command;
+    for (const block of checks) {
+        shape(block, 'id text');
+        check(!hasCheck(value, block.id), '这个固定结果已经确认过效果，不能重复发动。');
+        check(typeof block.text === 'string' && block.text.trim() && typeof rest === 'string' && rest.includes(block.text),
+            '所选固定检定已被修改，请重新选取。');
+        rest = rest.replace(block.text, '');
+    }
+    check(typeof rest === 'string' && !rest.includes('【骰子 · '), '请通过选用已保存的固定检定填入骰点，不能手填或重复引用。');
     const next = structuredClone(value);
     const until = skill.duration ? value.clock + Number(skill.duration) : null;
     const row = structuredClone({ ...fields, skill, id: key, until, state: 'active', stop: null, layers: 1,
@@ -130,9 +155,11 @@ export function launch(value, skill, fields, key, cycle = null) {
     const match = next.effects.filter(r => r.skill.id === skill.id && r.user === fields.user &&
         r.mode === fields.mode && r.target === fields.target && r.scope === fields.scope &&
         state(r, value.clock) === 'active');
+    let effectId = key;
     if (skill.policy !== 'independent' && match.length) {
         check(match.length === 1, '同一范围存在多条记录，请先整理。');
         const old = match[0];
+        effectId = old.id;
         check(!pending(value).some(i => i.id === old.id), '请先核对待结算周期。');
         check(old.skill.policy === skill.policy && old.skill.cap === skill.cap &&
             old.skill.duration === skill.duration && old.rule === fields.rule && old.condition === fields.condition &&
@@ -143,6 +170,10 @@ export function launch(value, skill, fields, key, cycle = null) {
         if (skill.policy === 'stack') old.layers++;
         log(old, skill.policy === 'stack' ? '叠加至 ' + old.layers + ' 层' : '刷新时限');
     } else next.effects.push(row);
+    if (checks.length) {
+        next.checks ??= [];
+        for (const block of checks) next.checks.push({ rollId: block.id, effectId });
+    }
     return checked(next);
 }
 
@@ -217,9 +248,43 @@ export function summary(value) {
 export function describe(value) {
     return value.effects.map(r => '【' + labels[state(r, value.clock)] + '】' + title(r) + '\n' + details(r)).join('\n\n') || '暂无效果';
 }
-export function references(value) {
-    return value.effects.filter(r => state(r, value.clock) === 'active').map(r => ({ id: r.id, title: title(r), text: details(r) }));
+function effectiveClock(value, now) {
+    return minute(now) ? Math.max(value.clock ?? 0, now) : value.clock;
 }
+export function references(value, prefs, purpose, now) {
+    const clock = effectiveClock(value, now);
+    return value.effects.filter(r => state(r, clock) === 'active').map(r => ({ id: r.id, title: title(r), text: details(r) }));
+}
+// Index the saved library only for the user's desktop. Never extend the
+// cross-app reference picker or prompt reminders to include library originals.
+function desktop(value, prefs, tile, now) {
+    const clock = effectiveClock(value, now);
+    const library = prefs?.skills ?? [];
+    const hidden = new Set(library.filter(s => s.hidden || s.deleted).map(s => s.id));
+    const skills = library.filter(s => !hidden.has(s.id));
+    const records = value.effects.filter(r => !hidden.has(r.skill.id) && !r.skill.hidden && !r.skill.deleted &&
+        state(r, clock) === 'active');
+    const rows = [];
+    if (tile) {
+        rows.push({ id: 'effects:active', title: '生效中的效果', text: records.length + ' 条可见生效记录' });
+        rows.push({ id: 'effects:library', title: '能力库', text: skills.length + ' 项可用能力' });
+    }
+    for (const s of skills) {
+        const group = prefs?.groups?.find(g => g.id === s.group)?.name || '未分组';
+        const mode = s.mode === 'direct' ? '直接发动' : '指定对象';
+        const text = [group, mode, s.scope, s.duration && s.duration + ' 剧情分钟'];
+        if (!tile) text.push(s.original, s.rule);
+        rows.push({ id: 'skill:' + s.id, title: s.name, text: text.filter(Boolean).join('\n') });
+    }
+    for (const r of records) {
+        const text = tile ? ['使用者 ' + r.user, r.scope, r.layers + ' 层',
+            r.until !== null && '到期分钟 ' + r.until].filter(Boolean).join(' · ') : details(r);
+        rows.push({ id: r.id, title: title(r), text });
+    }
+    return rows;
+}
+export function searchEntries(value, prefs, now) { return desktop(value, prefs, false, now); }
+export function tiles(value, prefs, now) { return desktop(value, prefs, true, now); }
 export function preview(value, prefs) {
     const active = new Set(value.effects.filter(r => r.notify === true && r.rule.trim()).map(r => r.id));
     const rows = references(value).filter(r => active.has(r.id));
@@ -229,7 +294,7 @@ export function preview(value, prefs) {
 }
 export function reminders(value, prefs, nowMinutes) {
     if (prefs?.enabled !== true) return [];
-    const clock = minute(nowMinutes) ? Math.max(value.clock ?? 0, nowMinutes) : value.clock;
+    const clock = effectiveClock(value, nowMinutes);
     const result = preview({ ...value, clock }, prefs);
     return result.overflow ? [] : result.rows;
 }

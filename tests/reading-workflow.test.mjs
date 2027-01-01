@@ -59,7 +59,7 @@ function store(value = null) {
         },
     };
 }
-function setup(t, { floor, request, preferences = store() } = {}) {
+function setup(t, { floor, request, preferences = store(), AudioContext } = {}) {
     const lifetime = new AbortController();
     const ctx = {
         scratch: {}, preferences, store: store(), signal: lifetime.signal,
@@ -67,7 +67,7 @@ function setup(t, { floor, request, preferences = store() } = {}) {
     };
     const approvals = [], calls = [], tracks = [];
     ctx.voice = createVoiceService({
-        getSettings: () => null, signal: lifetime.signal, assertActive: ctx.assertActive,
+        getSettings: () => null, signal: lifetime.signal, assertActive: ctx.assertActive, AudioContext,
         confirm: async data => { approvals.push(data); return true; },
         request: async (url, opts) => {
             const body = JSON.parse(opts.body);
@@ -245,4 +245,71 @@ test('四条服务路径分别配置，切换清空凭据，错误地址拒绝�
     assert.equal((await ctx.voice.settings()).profiles.narration.volcEmotion, 'calm');
     assert.equal(calls.length, 0);
     assert.doesNotMatch(JSON.stringify(ui.all().map(el => [el.textContent, el.value])), /test-secret|test-app/);
+});
+
+test('本机配置页只指向已确认的默认回环地址，切到远端或自定义地址时隐藏', async t => {
+    const { ui } = setup(t);
+    await ui.open('service');
+    const opened = [], doc = ui.root.ownerDocument, create = doc.createElement;
+    doc.createElement = tag => {
+        const el = create(tag);
+        if (tag === 'a') el.click = () => opened.push([el.href, el.rel, el.target]);
+        return el;
+    };
+    doc.defaultView.confirm = () => false;
+    await ui.click('open-config');
+    assert.deepEqual(opened, []);
+    doc.defaultView.confirm = () => true;
+    await ui.click('open-config');
+    assert.deepEqual(opened, [['http://127.0.0.1:9883/', 'noopener noreferrer', '_blank']]);
+    ui.change('url', 'http://127.0.0.1:8888');
+    assert.equal(ui.get('open-config').hidden, true);
+    ui.change('provider', 'mimo');
+    await ui.click('open-config');
+    assert.equal(opened[1][0], 'http://127.0.0.1:9884/');
+    ui.change('remote', true);
+    assert.equal(ui.get('open-config').hidden, true);
+    await ui.get('open-config').onclick();
+    assert.equal(opened.length, 2);
+});
+
+test('云端测试只用示例句，点击停止检测后不回放或保存', async t => {
+    const sent = Promise.withResolvers(), late = Promise.withResolvers();
+    const { ui, ctx, calls, approvals, tracks } = setup(t, { request: () => { sent.resolve(); return late.promise; } });
+    await configure(ui);
+    ui.change('text', '当前聊天草稿不可用于检测');
+    const check = ui.click('check-service');
+    await sent.promise;
+    assert.equal(calls[0].messages[1].content, '你好，语音测试。');
+    assert.doesNotMatch(approvals[0].preview, /当前聊天草稿/);
+    await ui.click('cancel-check');
+    await check;
+    late.resolve(success());
+    assert.match(ui.get('service-status').textContent, /取消/);
+    assert.deepEqual(await ctx.voice.history(), []);
+    assert.equal(tracks.length, 0);
+});
+
+test('服务增益和长停顿分开保存，切换浏览器语音时限制音量但保留原设置', async t => {
+    const { ui, ctx, mount } = setup(t, { AudioContext: class {} });
+    await configure(ui);
+    assert.equal(ui.get('dialogueVolume').max, 2);
+    assert.equal(ui.get('dialoguePauseMs').max, 5000);
+    ui.change('dialogueVolume', '1.5');
+    ui.change('volume', '0.8');
+    ui.change('dialoguePauseMs', '3000');
+    await ui.click('save');
+    const saved = ctx.store.read().value;
+    assert.equal(saved.dialogueVolume, 1.5);
+    assert.equal(saved.volume, .8);
+    assert.equal(saved.dialoguePauseMs, 3000);
+    ui.close();
+    const reopened = mount();
+    assert.equal(Number(reopened.get('dialogueVolume').value), 1.5);
+    reopened.change('engine', 'local');
+    assert.equal(Number(reopened.get('dialogueVolume').value), 1);
+    assert.match(reopened.get('gain-notice').textContent, /100%/);
+    reopened.change('engine', 'legacy');
+    assert.equal(Number(reopened.get('dialogueVolume').value), 1.5);
+    assert.equal(Number(reopened.get('dialoguePauseMs').value), 3000);
 });

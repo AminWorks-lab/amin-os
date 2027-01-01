@@ -10,6 +10,7 @@ import { createShell } from './ui/shell.js';
 export function startPlatform({ document, getContext, surface, preview = false,
     storage = createStorage(), directory = createDirectory(catalog, contracts), channel } = {}) {
     let disposed = false, session, active, life, pending;
+    let turns, stopWatching, serial = 0;
     const drafts = new Map();
     const sessions = new Map();
     const shell = createShell({ document, directory, preview,
@@ -20,18 +21,40 @@ export function startPlatform({ document, getContext, surface, preview = false,
     const floors = createFloors(document, surface, shell.openApp, error => {
         shell.show();
         shell.report({ text: error.message, error: true });
-    });
+    }, { session: () => session, styleURL: shell.styleURL,
+        summary: ({ index, scope }) => scope === active && turns?.labels.get(index),
+        openSummary: shell.openSummary, openHistory: shell.openHistory });
+    function clearTurns() {
+        serial++;
+        stopWatching?.();
+        stopWatching = turns = null;
+    }
+    function syncTurns() {
+        const target = session, number = ++serial;
+        const apply = result => {
+            if (disposed || session !== target || number !== serial) return;
+            stopWatching?.();
+            turns = result;
+            stopWatching = result?.labels.size ? active.observeSelection?.(result.verifySelection) : null;
+            floors.reset(active, target.snapshot().apps, target.appearance());
+        };
+        // Expired/ambiguous candidates do not display badges from another
+        // path. Opening a progress app still offers the normal recovery UI.
+        void target.turnSummaries().then(apply, () => apply(null)).catch(() => {});
+    }
     function changed() {
         if (!session || disposed) return;
         try {
             const { apps } = session.snapshot();
             floors.reset(active, apps, session.appearance?.());
             shell.changed();
+            syncTurns();
         } catch (error) {
             if (error.code !== 'EXPIRED') shell.report({ text: '更新界面失败，请重新打开。', error: true });
         }
     }
     function transition(next) {
+        clearTurns();
         if (!next || next.key !== active?.key || next.reason === 'chat') sessions.clear();
         session = null;
         life?.abort();
@@ -63,9 +86,19 @@ export function startPlatform({ document, getContext, surface, preview = false,
             if (!task.signal.aborted) shell.setScope(next, null, task.signal, error);
         });
     }
-    const watcher = watchTavern(getContext, transition);
+    const watcher = watchTavern(getContext, transition, {
+        beforeRegenerate() {
+            const message = turns?.reminder();
+            if (message) shell.remind(message);
+        },
+    });
     const prompts = watchPrompts({
         getContext, current: () => active,
+        async provideWorld(request) {
+            const ready = session ?? await pending;
+            if (!ready || request.scope !== active) return null;
+            return ready.worldScan(request.signal);
+        },
         async provide(request) {
             const ready = session ?? await pending;
             if (!ready || request.scope !== active || !ready.hasPrompts()) return null;
@@ -82,6 +115,7 @@ export function startPlatform({ document, getContext, surface, preview = false,
         dispose() {
             if (disposed) return;
             disposed = true;
+            clearTurns();
             prompts.dispose();
             watcher.dispose();
             shell.dispose();

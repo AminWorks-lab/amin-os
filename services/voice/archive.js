@@ -2,10 +2,12 @@ import { createVoiceLibrary } from '../../host/voice-library.js';
 import { uuid } from './cloud.js';
 import { route } from './engine.js';
 import { normalize, settingsView, safeSource } from './config.js';
+import { otherLibraries } from './other.js';
 
 const sessions = new WeakMap();
 
-export function createArchive({ session, scopeKey, voiceEpoch, verifyVoice, library, getSettings, check, stop, lifetime }) {
+export function createArchive({ session, scopeKey, voiceEpoch, verifyVoice, library, getSettings, check, stop, lifetime,
+    confirm, libraryFor }) {
     let state = sessions.get(session);
     if (!state || state.scopeKey !== scopeKey || state.voiceEpoch !== voiceEpoch) {
         state = { scopeKey, voiceEpoch, memory: new Map() };
@@ -136,8 +138,11 @@ export function createArchive({ session, scopeKey, voiceEpoch, verifyVoice, libr
         };
         return { failed: failed.length, total, temporary, retryId: failed.length ? state.retry.id : undefined };
     }
+    const other = otherLibraries({ scopeKey, store, lifetime, verifyVoice, confirm, verify, libraryFor });
     return {
+        other,
         read, lookup, save, retry, result, begin, verify,
-        api: { settings, configure, history, remove, download: async id => (await lookup(id)).blob },
+        consume(id) { retry(id); state.retry = undefined; },
+        api: { settings, configure, history, remove, download: async id => (await lookup(id)).blob, ...other.api },
     };
 }

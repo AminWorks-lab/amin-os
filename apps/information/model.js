@@ -65,9 +65,12 @@ export function validate(value) {
     if (!Array.isArray(value.panels) || value.panels.length > 100) fail('最多保存 100 个面板。');
     const seen = new Set();
     for (const p of value.panels) {
-        record(p, ['id','current','draft','history']);
+        const reset=p!=null&&Object.hasOwn(p,'since');
+        record(p, ['id','current','draft','history',...(reset?['since']:[])]);
         unique(p.id, seen);
         if (!Array.isArray(p.history) || p.history.length > 30) fail('单面板超过 30 个历史版本，请先整理。');
+        if(reset && (!p.current||!Number.isSafeInteger(p.since)||p.since<0||p.since>p.history.length))
+            fail('重置位置超出面板历史。');
         if (p.current !== null) validateDoc(p.current);
         if (p.draft !== null) validateDoc(p.draft, true);
         if (!p.current && !p.draft) fail('空面板需要草稿。');
@@ -129,7 +132,7 @@ export function differences(from, to, sources = false) {
 }
 export function reminders(value, prefs) {
     return value.panels.filter(p=>p.current && Array.isArray(prefs?.remind) && prefs.remind.includes(p.id)).map(p=>{
-        const versions = [...p.history,p.current];
+        const versions = [...p.history.slice(p.since??0),p.current];
         const changes = versions.slice(1).flatMap((v,i)=>{
             const diff = differences(versions[i],v);
             return diff.length ? [modes[v.mode] + (v.mode === 'retcon' ? '（仅使用者记得旧版）' : '（保留过去）'),...diff] : [];
@@ -151,6 +154,20 @@ export function publish(p) {
     replace(out,out.draft);
     out.draft = null;
     return out;
+}
+export function resetBranch(panel) {
+    const base=panel.since??0;
+    if(!panel.current || !panel.history[base]) fail('没有可恢复的早期版本。');
+    if(panel.draft)fail('请先处理草稿，再重置本分支。');
+    const out=copy(panel);
+    replace(out,out.history[base]);
+    out.since=out.history.length;
+    return out;
+}
+export function forgetVersion(panel,index) {
+    if(!Number.isSafeInteger(index)||index<0||index>=panel.history.length)fail('历史版本不存在。');
+    panel.history.splice(index,1);
+    if(index<panel.since)panel.since--;
 }
 export function targets(value,prefs) {
     validate(value);

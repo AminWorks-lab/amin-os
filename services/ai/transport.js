@@ -72,7 +72,8 @@ export function requestBody(p, messages, schema) {
     return body;
 }
 
-export async function independentRequest(send, profile, body, key, signal) {
+export async function independentRequest(send, profile, body, key, signal, requireStream = false) {
+    checkLive(signal);
     const relay = profile.mode === 'relay';
     const auth = headers(key);
     const { model, messages, stream, ...rest } = body;
@@ -86,14 +87,20 @@ export async function independentRequest(send, profile, body, key, signal) {
         ...direct, method: 'POST', headers: { 'Content-Type': 'application/json', ...(relay ? {} : auth) },
         body: JSON.stringify(data), signal,
     });
+    checkLive(signal);
+    if (relay && !response.ok) throw failure('HTTP','TT 后台返回 HTTP '+response.status+
+        '。请核对宿主地址许可、独立密钥及模型权限。未改道直连或重试。');
     checkResponse(response);
     const sse = response.headers?.get('content-type')?.includes('text/event-stream');
     if (sse) {
         ensure(stream, 'FORMAT', '接口意外返回事件流，未应用结果。');
         return streamText(response, signal);
     }
+    ensure(!requireStream,'FORMAT','未收到事件流，不能确认流式支持。');
     const payload = await json(response);
-    ensure(!payload?.error, 'FORMAT', '接口返回错误，未应用结果。');
+    checkLive(signal);
+    ensure(!payload?.error && !String(payload?.id).startsWith('tauritavern-error'), 'FORMAT',
+        relay ? 'TT 后台报告失败，请核对地址许可和模型设置。没有回退直连。' : '接口返回错误，未应用结果。');
     const choice = payload?.choices?.[0];
     finished(choice);
     const content = choice.message?.content;

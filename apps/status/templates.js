@@ -1,5 +1,21 @@
 import { validate } from './model.js';
 
+export function exportRule({ title, role, mode, body }) {
+    return JSON.stringify({ format: 'amin.status.rule/1', title, role, mode, body }, null, 2);
+}
+
+export function importRule(text) {
+    if (typeof text !== 'string' || text.length > 200000) throw Error('规则模板过大。');
+    let row;
+    try { row = JSON.parse(text); } catch { throw Error('请粘贴完整的规则模板 JSON。'); }
+    if (row?.format !== 'amin.status.rule/1' || Object.keys(row).length !== 5 ||
+        !['create', 'update', 'both'].includes(row.mode) ||
+        !['title', 'role', 'body'].every(key => typeof row[key] === 'string') ||
+        /[\r\n\0]/u.test(row.title + row.role) || !row.title.trim() || !row.body.trim() ||
+        row.title.length + row.role.length + row.body.length > 30000) throw Error('规则模板格式、阶段或长度不正确。');
+    return { title: row.title.trim(), role: row.role.trim(), mode: row.mode, body: row.body.trim(), enabled: false };
+}
+
 export function namedTemplate(name, value) {
     name = typeof name === 'string' ? name.trim() : '';
     if (!name || name.length > 60 || /[\n\r\0]/u.test(name)) throw Error('请填写 1 至 60 个字的模板名。');

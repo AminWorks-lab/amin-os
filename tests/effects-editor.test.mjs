@@ -240,3 +240,96 @@ test('只读楼层不检查偏好、不暴露动作，版本冲突不丢编辑',
     assert.equal(x.notifications.at(-1).msg,'版本冲突');
     assert.equal(x.calls.length,0);
 });
+
+test('真实固定 d20 的确认前后复查，取消、重复填入、重复发动和移除后的再次使用', async () => {
+    const dice = await import('../apps/dice/model.js');
+    const { transaction } = await import('../services/progress/batch.js');
+    const rolls = dice.empty();
+    rolls.rolls.push(dice.makeRoll(rolls,{mode:'dnd',dc:12},'roll-2027-A',()=>16,1));
+    const [result] = dice.blocks(rolls);
+    const frame = { entries:new Map([['amin.dice',{ model:dice,value:rolls }]]), check(){}, verify(){} };
+    let accepted = false, prompts = 0;
+    const x = mount({
+        batch: { async open() { return transaction({ source:'amin.effects', frame, prefs:()=>({}),
+            list:[{ id:'amin.dice',name:'骰子' }], assertActive(){} }); } },
+        confirm: async details => {
+            if (details.title === '确认发动？') {
+                prompts++;
+                assert.ok(details.preview.includes(result.id));
+                return accepted;
+            }
+            return true;
+        },
+    });
+    const { click, input, get } = x;
+    async function open() {
+        await click('library');
+        await click('launch-0');
+        input('use-user','乙');
+        input('use-target','甲');
+        await click('checks');
+    }
+    await open();
+    input('fixed', result.id);
+    await click('fill');
+    await click('fill');
+    assert.equal(get('use-command').value,result.text);
+    assert.match(x.notifications.at(-1).msg,/重复/);
+    await click('activate');
+    assert.equal(x.value.effects.length,0);
+    assert.equal(x.value.checks,undefined);
+    accepted=true;
+    await click('activate');
+    assert.equal(prompts,2);
+    assert.equal(x.value.effects.length,1);
+    assert.deepEqual(x.value.checks,[{rollId:result.id,effectId:x.value.effects[0].id}]);
+    await open();
+    assert.equal(x.root.find('fixed'),undefined);
+    input('use-command',result.text);
+    await click('activate');
+    assert.equal(x.value.effects.length,1);
+    assert.equal(prompts,2);
+    await click('records');
+    await click('remove-0');
+    assert.equal(x.value.effects.length,0);
+    await open();
+    assert.equal(x.root.find('fixed'),undefined);
+    assert.equal(x.value.checks[0].rollId,result.id);
+    x.clean();
+});
+
+test('发动前修改固定结果或确认过程中骰点失效，不写入回执', async () => {
+    const block={id:'fixed-one',text:'【骰子 · 判断 · #fixedone】\n15'};
+    let valid=true;
+    const x=mount({ batch:{open:async()=>({
+        query:()=>[block],assertActive(){},verify(){if (!valid) throw Error('候选过期');},
+    })},confirm:async()=>{valid=false;return true;} });
+    await x.click('library');
+    await x.click('launch-0');
+    x.input('use-user','甲');
+    x.input('use-target','乙');
+    await x.click('checks');
+    x.input('fixed',block.id);
+    await x.click('fill');
+    x.input('use-command',block.text.replace('15','20'));
+    await x.click('activate');
+    assert.match(x.notifications.at(-1).msg,/修改/);
+    x.input('use-command',block.text);
+    await x.click('activate');
+    assert.match(x.notifications.at(-1).msg,/过期/);
+    assert.deepEqual(x.value,empty());
+    x.clean();
+});
+
+test('能力库和生效记录定位按稳定 ID，隐藏能力不自动打开', () => {
+    const library=mount({focusId:'skill:'+s.id});
+    assert.ok(library.get('focused'));
+    assert.ok(library.get('launch-0'));
+    const value=launch(empty(),s,{...activation(s),user:'甲',target:'乙'},'rec');
+    const effect=mount({value,focusId:'rec'});
+    assert.ok(effect.get('focused'));
+    const hidden=mount({prefs:{ ...defaults(),skills:[{...s,hidden:true}] },focusId:'skill:'+s.id});
+    assert.equal(hidden.root.find('focused'),undefined);
+    assert.match(hidden.notifications.at(-1).msg,/不可见/);
+    [library,effect,hidden].forEach(view=>view.clean());
+});

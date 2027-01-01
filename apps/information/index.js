@@ -1,32 +1,35 @@
-import { blank, field, kinds, states, modes, line, render, differences, validateDoc, publish, reminders } from './model.js';
+import { blank, field, kinds, states, modes, line, render, differences, validateDoc, publish, reminders,
+    resetBranch, forgetVersion } from './model.js';
 import { controls } from './controls.js';
 import { linkDirectory } from './directory.js';
+import { researchBox, selectQuotes } from './research.js';
+export { selectQuotes };
 
 const clone = v => structuredClone(v);
 const title = p => p.draft?.name || p.current?.name || '未命名面板';
 function checkRoom(panels) {
     if (panels.length >= 100) throw Error('已有 100 个面板，请先整理。');
 }
-export function selectQuotes(items, budget = 4000) {
-    let text = '';
-    const skipped = [];
-    for(const source of items) {
-        const next = (text ? '\n' : '') + '《' + source.title + '》' + source.text;
-        if (next.length + text.length > budget) skipped.push(source.title);
-        else text += next;
-    }
-    return { text, skipped };
-}
 
 export function mountEditor(root, options) {
     if (options.signal?.aborted) return () => {};
     const { value, newId, signal, host, notice, preferences, readOnly } = options;
+    const jump = options.focusId;
+    if (jump) options.assertActive?.();
+    const hit = jump && (options.saved ?? value).panels.some(p => p.id === jump && p.current) &&
+        value.panels.find(p => p.id === jump && p.current);
     const ui=controls(root,options,renderPage);
     const { el,page,section,row,note,body,button,input,ask,prefs,writePrefs,changed,draw,stop,fresh } = ui;
     const directory=linkDirectory(options,ui);
-    let selected = value.panels[0]?.id, cards = !!readOnly, query = '', delta = false, request = '', excerpt = '', suggested = '';
+    let selected = jump ? hit?.id : value.panels[0]?.id, cards = !!readOnly, query = '', delta = false, request = '', excerpt = '', suggested = '';
+    let locating = !!jump, focusBox;
     let removed = [], selection = null, suggestedBase = '', libraryQuery='';
+    const search=researchBox(options,ui,(text,guard)=>{
+        excerpt=text;selection=guard;suggested='';draw();
+    });
     function focus(id) {
+        search.reset();
+        locating=false;
         selected=id; removed=[]; cards=!!readOnly; selection=null;
         query=''; request=''; excerpt=''; suggested=''; delta=false;
     }
@@ -158,8 +161,8 @@ export function mountEditor(root, options) {
     }
     function simulation(doc) {
         const box=el(page,'details','','panel'); box.open=!!(excerpt||suggested||request);
-        el(box,'summary','选取本地资料与推演');
-        note(box,'可粘贴自己查到的资料或网页摘录。此处不联网搜索。');
+        el(box,'summary','本次依据与推演');
+        note(box,'可手填摘录，或从资料检索中选取。加入草稿前请核对内容。');
         input(box,'excerpt','本次依据',excerpt,v=>{excerpt=v;selection=null;suggested='';},true);
         if(options.references?.pick) button(box,'pick','选择本地引用',async()=>{
             const check=fresh(), got=await options.references.pick({floor:options.floor,signal});
@@ -205,8 +208,13 @@ export function mountEditor(root, options) {
         }
     }
     function renderPage() {
-        const p=value.panels.find(v=>v.id===selected)??value.panels[0];
-        if(p) input(page,'select','当前面板',p.id,id=>{focus(id);draw();},Object.fromEntries(value.panels.map((v,i)=>[v.id,(i+1)+' · '+title(v)+(v.draft?'（草稿）':'')])),true);
+        const p=value.panels.find(v=>v.id===selected);
+        if(locating&&!p) el(page,'p','当前候选中找不到这份已生效的面板，请重新选择。','notice','missing-focus');
+        if(value.panels.length) {
+            const choices=Object.fromEntries(value.panels.map((v,i)=>[v.id,(i+1)+' · '+title(v)+(v.draft?'（草稿）':'')]));
+            if(!p) choices['']='请选择面板';
+            input(page,'select','当前面板',p?.id??'',id=>{focus(id);draw();},choices,true);
+        }
         button(page,'new','新建面板',()=>{
             checkRoom(value.panels);
             const panel=blank(newId());value.panels.push(panel);focus(panel.id);changed();
@@ -215,6 +223,10 @@ export function mountEditor(root, options) {
         directory();
         if(!p) { note(page,'可手动整理人物、事物或世界资料。');return; }
         const doc=p.draft??p.current;
+        if(locating&&p.current) {
+            focusBox=el(page,'span','已定位 · '+p.current.name,'badge','focus');
+            if(p.draft) inspect(page,'当前生效内容',p.current).open=true;
+        }
         if(p.draft && !readOnly) {
             note(page,'保存只保留草稿。确认生效并保存后，才可供其他应用引用。');
             input(page,'name','名称',doc.name,v=>{doc.name=v;changed(false);});
@@ -222,9 +234,10 @@ export function mountEditor(root, options) {
             input(page,'mode','改写方式',doc.mode,v=>{doc.mode=v;changed();},modes);
             note(page,doc.mode==='retcon'?'仅使用者记得旧版。':'保留过去，从现在开始变化。');
         } else el(page,'h3',doc.name+' · '+kinds[doc.kind]+' · '+modes[doc.mode]+(p.draft?' · 草稿':' · 生效'));
-        if(p.current&&p.draft) inspect(page,'仍在生效的内容',p.current);
+        if(p.current&&p.draft&&!locating) inspect(page,'仍在生效的内容',p.current);
         fields(p,doc);
         if(p.draft && !readOnly) {
+            search.renderBox(page);
             simulation(doc);
             button(page,'publish','预览并确认生效',async()=>{
                 validateDoc(doc);
@@ -246,11 +259,23 @@ export function mountEditor(root, options) {
                 await writePrefs(d=>{d.remind=(d.remind??[]).filter(id=>id!==p.id);if(!enabled)d.remind.push(p.id);});
             });
         }
+        if(p.current && !p.draft && p.history.length && p.since!==p.history.length) {
+            button(page,'reset-branch','重置当前分支的面板修改',async()=>{
+                const next=resetBranch(p);
+                const preview=['恢复至本轮修改前的最早保留版本',render(next.current,true),'当前与恢复后对照',
+                    ...differences(p.current,next.current,true)].join('\n');
+                if(await ask('重置本分支 · '+p.current.name,preview,'恢复并清除累计改动',true,
+                    '保存后生效。保留历史和收纳，其他候选不变。正文提醒将从恢复版重新累计。')) {
+                    Object.assign(p,next);focus(p.id);changed();
+                }
+            });
+        }
+        if(p.since!=null)note(page,'本分支已重置，正文提醒只累计重置后的修改。');
         for (const [i,v] of p.history.entries()) {
             const old=inspect(page,'历史 '+(i+1)+' · '+v.name,v);
             button(old,'history-'+i,'载入为草稿',()=>replaceDraft(p,v));
             button(old,'forget-'+i,'移除这版历史',async()=>{
-                if(await ask('移除这版历史',render(v),'移除',true)) {p.history.splice(i,1);changed();}
+                if(await ask('移除这版历史',render(v),'移除',true,'移除后不能从此版本重置，保存后生效。')) {forgetVersion(p,i);changed();}
             });
         }
         button(page,'delete','从当前进度删除面板',async()=>{
@@ -260,5 +285,6 @@ export function mountEditor(root, options) {
         });
     }
     draw();
+    focusBox?.scrollIntoView?.({block:'center'});
     return stop;
 }

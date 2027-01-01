@@ -4,6 +4,7 @@ import { validate, copyOf, references, targets, applyTarget, reminders, replacem
 import { createSheet, entries, printTree, changes, restoreNode, sync } from '../apps/copies/tree.js';
 import { defaults, sections, transfer, withRule } from '../apps/copies/rules.js';
 import { parseEdits } from '../apps/copies/assistant.js';
+import { composeRequest } from '../apps/linkage/analysis.js';
 
 const character = '虞安=[\n性格:[\n喜好：海风\n]\n外貌:[\n眼睛：蓝\n]\n]';
 const world = '城邦=[\n港口通行:[\n状态：开放\n]\n历法:[\n纪年：初年\n]\n]';
@@ -17,6 +18,43 @@ function grant(item, index = 0, name = '记录员') {
         editors: [{name, sections: [{id:node.id, name:node.name}]}] };
 }
 const data = (...items) => ({items});
+
+test('联动分析的参考列表与提议字段共用授权范围，不会经整份工具摘录绕过锁定', () => {
+    const item = panel('旁白未授权\n虞安=[\n性格:[\n喜好：海风\n隐私：密信\n秘密组:[\n住处：古塔\n]\n]\n外貌:[\n眼睛：琥珀\n]\n]');
+    const plain = {id:'备注',title:'纯文本',text:'其他资料',origin:null,baseline:null,kind:'world'};
+    const value = data(item,plain);
+    const rule = grant(item), prefs = {panels:[rule]};
+    const rows = entries(item.sheet.tree);
+    const id = name => rows.find(row => row.node.name === name).node.id;
+    item.sheet.log.push('过去的改写');
+    rule.locked = [id('隐私'),id('秘密组')];
+    const analysis = () => references(value,prefs,'analysis');
+    assert.deepEqual(references(value,undefined,'analysis'),[]);
+    assert.deepEqual(references(value,prefs,'unknown'),[]);
+    assert.equal(references(value,prefs,'tool')[0].text,item.text);
+    assert.equal(references(value,prefs,'tool')[1].text,plain.text);
+    assert.deepEqual(analysis(),targets(value,prefs).map(t => ({id:t.id,title:t.title,text:t.value})));
+    assert.deepEqual(analysis().map(r => r.text),['海风']);
+    const excerpt = analysis().map(r => ({owner:'amin.copies',ref:r.id,title:'资料副本 · '+r.title,text:r.text}));
+    const {data:request} = composeRequest({floor:1,reply:'本轮发言'},[],{references:excerpt});
+    assert.match(request,/海风/);
+    assert.doesNotMatch(request,/旁白|记录员|秘密组|隐私|住处|外貌|琥珀|密信|古塔|过去的改写|其他资料/);
+    rule.enabled = false;
+    assert.deepEqual(analysis(),[]);
+    rule.natural = true;
+    assert.deepEqual(analysis().map(r => r.text),['海风','琥珀']);
+    rule.propose = false;
+    assert.deepEqual(analysis(),[]);
+    assert.equal(references(value,prefs,'tool')[0].text,item.text);
+    rule.propose = true;
+    rule.locked.push(id('虞安'));
+    assert.deepEqual(analysis(),[]);
+    rule.locked = [];
+    prefs.privateCopies = [item.id];
+    assert.deepEqual(analysis(),[]);
+    assert.equal(references(value,prefs,'tool').length,1);
+    assert.equal(targets(value,prefs).length,4);
+});
 
 test('分区模板、重复键、星号、全半角、斜杠、原文、附加块和换行完整往返', () => {
     const source = '旁白：原样\r\n虞安＝［\r\n * 性格/一 : [\r\n ＊喜好：茶\r\n 喜好: 酒\r\n 备注\r\n]\r\n］\r\n物品=[\n钥匙: 2\n]\n尾：原样\n';

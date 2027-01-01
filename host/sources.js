@@ -97,6 +97,33 @@ function bindings(ctx) {
     };
 }
 
+const personaBindings = new WeakMap();
+let bindingSequence = 0;
+
+// Only the currently active persona may supply this book. Do not expand the
+// ordinary chat/character binding or the globally enabled book list.
+function personaBook(ctx) {
+    const file = ctx.powerUserSettings?.persona_description_lorebook;
+    const files = new Set();
+    if (present(file)) {
+        ensure(!/[\x00-\x1f]/.test(file), 'SOURCE_ID', '人设绑定书名称无效。');
+        files.add(identity(file));
+    }
+    const avatar = ctx.userAvatar ?? ctx.user_avatar ?? ctx.chatMetadata?.persona;
+    return { files, embedded: [], stamp: JSON.stringify([ctx.chatMetadata?.integrity, ctx.groupId, ctx.characterId,
+        ctx.name1, avatar, ...files]) };
+}
+
+// A bound host has a single context accessor for its lifetime. Only return
+// an opaque revision, never the user's file name or host chat identifiers.
+function personaRevision(context, stamp) {
+    const previous = personaBindings.get(context);
+    if (previous?.stamp === stamp) return previous.revision;
+    const revision = String(++bindingSequence);
+    personaBindings.set(context, { stamp, revision });
+    return revision;
+}
+
 function enabledBooks(ctx, wi) {
     const settings = wi?.world_info ?? ctx.worldInfoSettings?.world_info ?? ctx.worldInfoSettings;
     const enabled = wi?.selected_world_info ?? ctx.worldInfoSettings?.selected_world_info ?? settings?.globalSelect;
@@ -150,13 +177,14 @@ export async function listSources(kind, { context, assertActive, signal = new Ab
     const check = () => { checkLive(signal); assertActive(); };
     check();
     const globalOnly = kind === 'world-global';
-    ensure(['persona', 'character', 'world'].includes(kind) || globalOnly, 'SOURCE_KIND', '请选择人设、角色卡或世界资料。');
+    const personaOnly = kind === 'world-persona';
+    ensure(['persona', 'character', 'world'].includes(kind) || globalOnly || personaOnly, 'SOURCE_KIND', '请选择人设、角色卡或世界资料。');
     // IDs can narrow a fresh lookup, never add a file to the current bindings.
     ensure(ids === undefined || (Array.isArray(ids) && ids.length <= limits.rows &&
         ids.every(id => typeof id === 'string' && id.length <= 8192)), 'SOURCE_ID', '请重新选择参考项目。');
     const wanted = ids && new Set(ids);
     if (wanted?.size === 0) return [];
-    const { rows, add } = collector(globalOnly ? 'world' : kind);
+    const { rows, add } = collector(globalOnly || personaOnly ? 'world' : kind);
     if (kind === 'persona') {
         const ctx = context();
         const text = ctx.powerUserSettings?.persona_description;
@@ -182,11 +210,13 @@ export async function listSources(kind, { context, assertActive, signal = new Ab
             catch { /* Some hosts expose the enabled selection through context only. */ }
             check();
         }
-        const resolve = globalOnly ? ctx => enabledBooks(ctx, wi) : bindings;
+        const resolve = globalOnly ? ctx => enabledBooks(ctx, wi) : personaOnly ? personaBook : bindings;
         const selected = resolve(context());
+        const binding = personaOnly && personaRevision(context, selected.stamp);
         function current() {
             check();
             const ctx = context(), live = resolve(ctx);
+            if (personaOnly) ensure(binding === personaRevision(context, live.stamp), 'SOURCE_CHANGED', '人设绑定已变化，请重新选择。');
             ensure(live.stamp === selected.stamp, 'SOURCE_CHANGED', '本聊天的资料绑定已变化，请重新选择。');
             return { ctx, live };
         }
@@ -207,7 +237,7 @@ export async function listSources(kind, { context, assertActive, signal = new Ab
                 detach();
             }
             current();
-            entries(book, ['world', file], (globalOnly ? '全局已启用 · ' : '世界书 · ') + file, add, wanted);
+            entries(book, ['world', file], (globalOnly ? '全局已启用 · ' : personaOnly ? '人设绑定 · ' : '世界书 · ') + file, add, wanted);
         }
         for (const card of current().live.embedded) {
             if (wanted && !origins.has(JSON.stringify(['embedded', card.avatar]))) continue;
@@ -215,6 +245,9 @@ export async function listSources(kind, { context, assertActive, signal = new Ab
             const label = name(book.name) || '内嵌世界书';
             entries(book, ['embedded', card.avatar, label], label + ' · ' + card.avatar, add, wanted);
         }
+        // Keep file/entry identity shared for deduplication. The binding must
+        // still be checked separately when two personas use the same file.
+        if (personaOnly) for (const row of rows) row.binding = binding;
     }
     check();
     return wanted ? rows.filter(row => wanted.has(row.id)) : rows;

@@ -86,7 +86,7 @@ test('各类条目严格校验，任务领取与资料写入分离，同次重�
 });
 test('记忆、传闻和事实独立，遗忘、解决和草稿均不提醒，资料选择不展开引用',()=>{
     const v=empty(),fact={...record('fact','fact','真实姓名'),body:'秘密'};
-    v.records.push(fact,{...record('a','memory'),factId:'fact',person:'甲',knowledge:'rumor',body:'传闻',share:true},
+    v.records.push(fact,{...record('a','memory'),factId:'fact',person:'甲',knowledge:'rumor',body:'传闻',share:true,tool:true},
         {...record('b','memory'),factId:'fact',person:'乙',knowledge:'forgotten',body:'忘了',share:true},
         {...record('c','chronicle'),draft:true,body:'草稿'}, {...record('d','hook'),resolved:true,share:true});
     validate(v);
@@ -122,13 +122,69 @@ test('新档摘录限制导入格式、拒绝授权和执行信息，重建关�
     assert.throws(()=>importFile(v,raw,()=>'t'),/重复/);
 });
 test('目标拒绝过期值、未授权更新、错误进度和额外操作',()=>{
-    const v=empty();v.records.push(record('a:b','task'));
+    const v=empty();v.records.push({...record('a:b','task'),analysis:true});
     const id='a:b:progress', e={id,before:'0',after:'60'};
-    assert.equal(targets(v).length,2);
+    assert.equal(targets(v).filter(t=>!t.manualOnly).length,2);
     assert.equal(applyTarget(v,e).records[0].progress,60);
     for(const patch of [{after:'101'},{before:'10'},{id:'a:b:receipt'},{after:'1.2'}])
         assert.throws(()=>applyTarget(v,{...e,...patch}));
     assert.throws(()=>applyTarget(v,e,{locked:['a:b']}));
+});
+test('旧档不会自动获得工具和分析权限，导入和导出不携带权限',()=>{
+    const v=empty(),r=record('p','memory');
+    r.person='甲';r.body='列车';r.share=true;
+    delete r.tool;delete r.analysis;v.records.push(r);validate(v);
+    assert.equal(reminders(v).length,1);assert.deepEqual(references(v),[]);assert.deepEqual(targets(v).filter(t=>!t.manualOnly),[]);
+    r.tool=true;
+    assert.deepEqual(model.personOverview(v,'unrelated').map(x=>[x.ref,x.subject]),[['p','甲']]);
+    assert.deepEqual(references(v,null,'analysis'),[]);
+    r.analysis=true;r.tool=false;
+    assert.match(model.restoreNote(empty(),v),/正文、分析/);
+    assert.match(describe(v),/取材 正文、分析/);
+    assert.equal(targets(v).filter(t=>!t.manualOnly).length,1);assert.equal(references(v,null,'analysis').length,1);
+    assert.deepEqual(model.personOverview(v),[]);
+    r.tool=true;
+    const file=JSON.parse(exportFile(v));
+    assert.equal(file.records[0].analysis,false);assert.equal(file.records[0].tool,false);
+    file.records[0].analysis=true;
+    assert.throws(()=>importFile(empty(),JSON.stringify(file),()=> 'new'),/授权/);
+    r.knowledge='forgotten';
+    assert.deepEqual(model.personOverview(v),[]);assert.deepEqual(targets(v).filter(t=>!t.manualOnly),[]);assert.deepEqual(references(v),[]);
+});
+test('手动新增线索与任务只接受当前一楼来源，不附带任何权限、奖励或进度',()=>{
+    const v=empty(),source=[{floor:2,candidate:1,revision:'x'}];
+    assert.deepEqual(targets(v).map(t=>[t.id,t.manualOnly]),[['add-clue',true],['add-task',true]]);
+    assert.deepEqual(targets(v,{locked:['add-clue','add-task']}),[]);
+    assert.throws(()=>applyTarget(v,{id:'add-clue',before:'',after:'改写'}));
+    for(const kind of ['clue','task']){
+        const item={id:'p',kind,title:'找到车票',body:'在码头寻找。',source};
+        const next=model.appendJournal(v,item),r=next.records[0];
+        assert.equal(r.source[0].candidate,'1');assert.equal(r.share||r.tool||r.analysis,false);
+        if(kind==='task'){assert.equal(r.progress,0);assert.equal(r.reward,'');}
+        assert.throws(()=>model.appendJournal(next,{...item,id:'q'}),/重复/);
+        for(const extra of [{share:true},{analysis:true},{progress:100},{source:[]},{kind:'fact'},{body:'  '}])
+            assert.throws(()=>model.appendJournal(v,{...item,...extra}));
+    }
+    assert.deepEqual(v,empty());
+});
+test('人物概览按原编号定位记忆，不按同名标题或知情人猜测',()=>{
+    const value=empty();
+    value.records=['first','second'].map(id=>({...record(id,'memory','同名'),tool:true,person:'甲',body:id}));
+    const d=mount('journal',mountEditor,value,{focusId:'second'});
+    assert.equal(d.el('body').value,'second');
+});
+test('正文、工具和分析取材各自预览复制，更改后清空旧预览',async()=>{
+    const d=view(),copied=[];
+    d.root.ownerDocument.defaultView={navigator:{clipboard:{writeText:s=>copied.push(s)}}};
+    for(const [title,key] of [['甲','share'],['乙','tool'],['丙','analysis']]){
+        await d.click('add-task');d.fill('title',title);d.fill(key,true);
+    }
+    for(const id of ['reminders','tool','analysis']){
+        await d.click('preview-'+id);await d.click('copy-preview');
+    }
+    assert.deepEqual(copied.map(s=>s.match(/[甲乙丙]/g)),[['甲'],['乙'],['丙']]);
+    d.fill('analysis',false);await d.click('copy-preview');
+    assert.equal(copied.length,3);assert.equal(d.el('reminders').hidden,true);
 });
 test('模拟编辑任务、绑定线索、忘记事实、伏笔、手选前作和文件导出',async()=>{
     const d=view();await d.click('add-task');d.fill('title','找猫');d.fill('progress','30');

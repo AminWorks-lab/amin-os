@@ -1,5 +1,5 @@
 import {controls} from './controls.js';
-import {generationSpec,applyGeneration,hookDue} from './model.js';
+import {generationSpec,applyGeneration,hookDue,references} from './model.js';
 import {record,validate,kinds,statuses,knowledge,summary,reminders,sourceOf,sameSource,stillCurrent,nextRange,importFile,exportFile} from './model.js';
 
 const tabs={task:'任务与线索',memory:'事实与记忆',hook:'伏笔',chronicle:'编年史',prior:'前作背景',files:'导入导出'};
@@ -13,8 +13,25 @@ function signature(list) {
 export function mountEditor(root,options) {
     if(options.signal?.aborted)return ()=>{};
     const {value:v,newId,notice,readOnly}=options;
+    const jump=options.focusId;
+    if(jump) options.assertActive?.();
     const {page,add,clear,mark,field,button,ask,note,row,card,dispose,timeline,source,generateDraft,active}=controls(root,options);
     let selected='',tab='task',query='',drafting=false;
+    let locating=!!jump, focusBox;
+    if(jump){
+        // Both the desktop and person overview use the tool projection.
+        // A draft cannot grant access or silently redirect a memory to a
+        // different subject while its saved counterpart is still linked.
+        const allowed=state=>{
+            const target=state.records.find(r=>r.id===jump);
+            return target && references({records:[target]},undefined,'tool').length ? target : null;
+        };
+        const saved=allowed(options.saved??v), current=allowed(v);
+        if(saved && current && saved.kind===current.kind && saved.person===current.person){
+            selected=current.id;
+            tab=tabFor(current.kind);
+        }
+    }
     function apply(next){
         validate(next);Object.assign(v,next);mark();draw();notice('已更新档案草稿，请保存。');
     }
@@ -35,6 +52,10 @@ export function mountEditor(root,options) {
         for(const [key,title] of Object.entries(tabs)){
             if(readOnly&&key==='files')continue;
             button(nav,title,'tab-'+key,()=>{selected='';query='';tab=key;drafting=false;draw();},tab===key?'primary':'',true);
+        }
+        if(locating&&!selected){
+            note(page,'当前候选中找不到这条可供工具查看的档案，或其归属已变化。请重新选择分类。','missing-focus');
+            return;
         }
         if(tab==='files'){files();return;}
         const rows=timeline();
@@ -88,13 +109,14 @@ export function mountEditor(root,options) {
             if(matches.length>start+12)button(results,'下一页','next-page',()=>filter(start+12),'',true);
             if(matches.length>12)note(results,(start+1)+'–'+Math.min(start+12,matches.length)+' / '+matches.length);
         }
-        filter();
+        filter(locating?Math.floor(records.indexOf(current)/12)*12:0);
         details(current,rows,filter,floor);
     }
     function details(r,rows,filter,floor){
         const box=card(page,r.draft?'编年史 · 待审核':kinds[r.kind]);
+        if(locating)focusBox=add(box,'span','已定位','badge','focus');
         const set=(key,label,type='input',process=x=>x)=>{
-            const el=field(box,label,key,r[key],x=>{edit(r,key,process)(x);filter();},type);
+            const el=field(box,label,key,r[key],x=>{edit(r,key,process)(x);filter();clearPreview();},type);
             return el;
         };
         const links=(kind,skip='不关联')=>[['',skip],...v.records.filter(x=>x.kind===kind).map((x,i)=>[x.id,(i+1)+' · '+x.title])];
@@ -151,6 +173,7 @@ export function mountEditor(root,options) {
                 if(r.source.length)button(fields,'解除来源','unbind',()=>{r.source=[];mark();draw();});
             }
         }
+        let clearPreview=()=>{};
         if(r.draft){
             const actions=row(box);
             button(actions,'核对并采用','accept',async()=>{
@@ -165,11 +188,34 @@ export function mountEditor(root,options) {
             });
         }else{
             set('share','加入本候选正文提醒','checkbox');
-            button(box,'预览本应用提醒','preview-reminders',()=>{
-                const items=reminders(v,null,null,floor);
-                preview.textContent=items.map(t=>t.title+' · '+t.text).join('\n')||'暂无启用的提醒。';
+            set('tool','可供写作等工具手动选取','checkbox');
+            set('analysis','可供剧情分析选材与核对字段','checkbox');
+            note(box,'保存后按用途生效。是否投递正文、自动分析或写入由相应应用另行设置。下方可查看本页草稿中该用途的全部条目。');
+            const actions=row(box);
+            const preview=add(box,'textarea','','','reminders');
+            preview.rows=5;preview.readOnly=true;preview.hidden=true;
+            preview.setAttribute('aria-label','本应用取材预览');
+            const copy=button(box,'复制当前预览','copy-preview',async()=>{
+                if(!preview.value||preview.hidden)return;
+                const text=preview.value;
+                try {
+                    await root.ownerDocument.defaultView.navigator.clipboard.writeText(text);
+                    if(active()&&page.contains(preview)&&preview.value===text)notice('已复制当前预览。');
+                }catch{
+                    if(!active()||!page.contains(preview)||preview.value!==text)return;
+                    preview.focus?.();preview.select?.();notice('无法自动复制，请手动复制已选文字。',true);
+                }
             },'',true);
-            const preview=note(box,'','reminders');preview.style.whiteSpace='pre-wrap';
+            clearPreview=()=>{preview.hidden=copy.hidden=true;preview.value='';preview.textContent='';};
+            clearPreview();
+            for(const [id,label] of [['reminders','正文'],['tool','工具'],['analysis','分析']]){
+                button(actions,'预览'+label,'preview-'+id,()=>{
+                    const items=id==='reminders'?reminders(v,null,null,floor):references(v,null,id);
+                    const text=items.map(t=>t.title+' · '+t.text).join('\n');
+                    preview.hidden=false;copy.hidden=!text;
+                    preview.textContent=preview.value=text||'暂无可用于'+label+'的条目。';
+                },'',true);
+            }
         }
         button(box,'删除档案','delete',async()=>{
             if(r.receipt)throw Error('已领奖任务需要保留领取记录。');
@@ -242,5 +288,8 @@ export function mountEditor(root,options) {
             if(await ask('追加 '+incoming.length+' 条档案',incoming.map(r=>kinds[r.kind]+' · '+r.title+'\n'+r.body).join('\n\n'),'追加'))apply(next);
         });
     }
-    draw();return dispose;
+    draw();
+    locating=false;
+    focusBox?.scrollIntoView?.({block:'center'});
+    return dispose;
 }

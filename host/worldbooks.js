@@ -1,4 +1,6 @@
 import { checkLive, ensure, uniqueId, untilAborted } from '../core/guard.js';
+import { createScanControl } from './world-scan.js';
+import { supportsWorldScan } from './prompts.js';
 
 const valid = x => typeof x === 'string' && x.trim() && x.length <= 512 && !/[\x00-\x1f]/.test(x);
 const requireData = ok => ensure(ok, 'WORLD_DATA', '世界书标识、条目或版本无效，已停止操作。');
@@ -46,7 +48,7 @@ function control(value) {
     return { enabled: value.enabled, revision: value.revision, operation: value.operation };
 }
 
-function entries(table, transactional) {
+function entries(table, transactional, selected) {
     requireData(table && typeof table === 'object' && Object.keys(table).length <= 10000);
     const seen = new Set();
     return Object.entries(table).map(([key, row]) => {
@@ -58,15 +60,50 @@ function entries(table, transactional) {
             .replace(/[\x00-\x1f\u202a-\u202e\u2066-\u2069]/gu, ' ').slice(0, 512);
         const keys = row.key ?? row.keys;
         const state = transactional ? control(row) : { enabled: !row.disable && !row.disabled && row.enabled !== false };
-        return { uid, title, text: String(row.content ?? ''), keys: Array.isArray(keys) ? keys.join('、') : '', ...state };
+        return { uid, title, text: String(row.content ?? ''), keys: Array.isArray(keys) ? keys.join('、') : '',
+            ...state, ...(selected?.has(uid) ? { source: row } : {}) };
     });
 }
 
 // Stock edit replaces the entire book without a version guard. Never emulate
 // conditional writes by racing a second GET against that endpoint.
-export function createWorldbooks({ scope, context, assertActive, signal, confirm }) {
+export function createWorldbooks({ scope, context, assertActive, signal, confirm, scanStore, shelfStorage = () => globalThis.localStorage }) {
     const check = () => { checkLive(signal); assertActive(); };
     const live = () => { check(); return context(); };
+    // The shelf is deliberately separate from chat data. Never fall back to
+    // a display name, a group member, or an unscoped storage key.
+    function character() {
+        const ctx=live();
+        if(grouped(ctx))return null;
+        const card=ctx.characters?.[ctx.characterId];
+        if(!valid(card?.avatar))return null;
+        let parts;
+        try {parts=JSON.parse(scope.key);}catch{return null;}
+        if(!Array.isArray(parts))return null;
+        const [account,type,owner]=parts;
+        if(type!=='character'||owner!==card.avatar||!Array.isArray(account)||
+            !['user','profile'].includes(account[0])||!valid(account[1]))return null;
+        return {label:card.name||owner,key:'amin.worldbooks.shelf.v1:'+JSON.stringify([account,owner])};
+    }
+    function shelf() {
+        const who=character();
+        ensure(who,'WORLD_SCOPE','当前没有可核对的单聊角色。');
+        const store=shelfStorage();
+        ensure(store,'WORLD_SCOPE','当前浏览器无法使用本机角色组合。');
+        const raw=store.getItem(who.key);
+        return {who,store,raw};
+    }
+    function readShelf(){
+        return shelf().raw;
+    }
+    function writeShelf(previous,next){
+        const {who,store,raw}=shelf();
+        ensure(raw===previous,'WORLD_STALE','另一窗口已修改角色组合，请重新读取。');
+        ensure(next===null || (typeof next==='string'&&next.length<=1500000),'WORLD_SIZE','角色组合过大，请精简后保存。');
+        if(next===null)store.removeItem(who.key);
+        else store.setItem(who.key,next);
+        ensure(readShelf()===next,'WORLD_VERIFY','本机组合读回不一致，请重新读取。');
+    }
     let wi;
     const bridge = () => {
         const ctx = live(), api = ctx.aminWorldbookTransactionsV1;
@@ -80,9 +117,9 @@ export function createWorldbooks({ scope, context, assertActive, signal, confirm
         }
         const { books, complete, globalsKnown } = directory(live(), wi);
         return { books: [...books.values()].map(({ original, ...item }) => item), complete, globalsKnown,
-            writable: !!bridge(), group: grouped(live()) };
+            writable: !!bridge(), group: grouped(live()), character:character()?.label };
     }
-    async function read(key) {
+    async function read(key, selected) {
         const ctx = live(), item = directory(ctx, wi).books.get(key);
         if (!item) changed();
         const { original, ...info } = item;
@@ -104,7 +141,7 @@ export function createWorldbooks({ scope, context, assertActive, signal, confirm
             requireData(data?.name === item.name && valid(data.id));
             return { ...info, id: data.id, global: data.global.enabled, switch: control(data.global), rows: entries(data.entries, true) };
         }
-        return { ...info, rows: entries(data?.entries, false) };
+        return { ...info, rows: entries(data?.entries, false, selected) };
     }
     async function inspect(rules, undo, readonly = false) {
         requireData(Array.isArray(rules) && rules.length > 0 && rules.length <= 10000);
@@ -196,5 +233,15 @@ export function createWorldbooks({ scope, context, assertActive, signal, confirm
         }
         return { records, skipped };
     }
-    return Object.freeze({ list, read, preview, apply });
+    async function verifyHeld(record,view) {
+        const api=bridge();
+        ensure(api && valid(record.receipt),'WORLD_READONLY','此项尚未读回，不能转为永久。');
+        checkLive(view);
+        const {changes,skipped}=await inspect([record],true);
+        checkLive(view);
+        if(api!==bridge()||changes.length!==1||skipped.length)changed();
+    }
+    const scan = createScanControl({ scope, store: scanStore, check, signal, confirm, read,
+        supported: () => typeof confirm === 'function' && !bridge() && supportsWorldScan(live()) });
+    return Object.freeze({ list, read: key => read(key), preview, apply, verifyHeld, readShelf, writeShelf, scan });
 }

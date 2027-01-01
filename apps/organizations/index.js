@@ -10,11 +10,16 @@ const dictionary = list => Object.fromEntries(list.map((e,i)=>[e.id,(i+1)+' · '
 export function mountEditor(root,options) {
     if(options.signal?.aborted)return ()=>{};
     const { value, readOnly, newId, preferences, signal, host, notice }=options;
+    const jump=options.focusId;
+    if(jump) options.assertActive?.();
+    const hit=jump && (options.saved??value).entries.some(e=>e.id===jump) && value.entries.find(e=>e.id===jump);
     const { page,el,section,row,note,body,button,input,ask,writePrefs,prefs,draw,changed,stop,fresh }=controls(root,options,renderPage);
-    let chosen=value.entries[0]?.id, comparison='', relation='member', other='', selection=null;
+    let chosen=jump?hit?.id:value.entries[0]?.id, comparison='', relation='member', other='', selection=null;
+    let locating=!!jump, focusBox;
     let mode='update', instruction='', pending=null, privateText='', privateBasis='';
     const locked=(e,key)=>prefs().locked?.includes(targetId(e,key));
     function select(id) {
+        locating=false;
         chosen=id;relation='member';other='';selection=null;instruction='';pending=null;
         privateText='';privateBasis='';mode='update';
     }
@@ -194,9 +199,14 @@ export function mountEditor(root,options) {
         }
     }
     function renderPage() {
-        const e=value.entries.find(x=>x.id===chosen)??value.entries[0];
+        const e=value.entries.find(x=>x.id===chosen);
+        if(locating&&!e) el(page,'p','当前候选中找不到这条势力资料，请重新选择。','notice','missing-focus');
         note(page,'改名后关联保持。旧版本可从存档与历史查看。');
-        if(e)input(page,'select','当前对象',e.id,id=>{select(id);draw();},dictionary(value.entries),true);
+        if(value.entries.length) {
+            const choices=dictionary(value.entries);
+            if(!e) choices['']='请选择对象';
+            input(page,'select','当前对象',e?.id??'',id=>{select(id);draw();},choices,true);
+        }
         const add=row(page);
         for(const [kind,label] of Object.entries(kinds)) button(add,'new-'+kind,'新建'+label,()=>{
             if(value.entries.length>=300)throw Error('最多 300 条记录。');
@@ -205,6 +215,7 @@ export function mountEditor(root,options) {
         });
         if(!e)return;
         const box=section();
+        if(locating)focusBox=el(box,'span','已定位 · '+e.name,'badge','focus');
         basic(box,e,'name','名称');basic(box,e,'date','资料时间');
         basic(box,e,'situation','局势',true);basic(box,e,'source','资料依据或摘录',true);
         if(preferences&&!readOnly) {
@@ -226,5 +237,6 @@ export function mountEditor(root,options) {
         });
     }
     draw();
+    focusBox?.scrollIntoView?.({block:'center'});
     return stop;
 }

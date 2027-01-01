@@ -59,5 +59,5 @@ export async function inspectBackup(file) {
         (!branch || graph.key === data.source), 'FILE', invalid);
     return { kind: branch ? '分支副本' : point === true ? '单份存档' : '全部进度',
         apps: Object.keys(index.owners).length, pins: graph.pins.length, versions: graph.changes.length,
-        digest: index.digest.slice(0, 12) };
+        status: !branch && Object.hasOwn(index.owners, 'amin.status'), digest: index.digest.slice(0, 12) };
 }

@@ -2,10 +2,74 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { empty, validate, describe, summary } from '../apps/status/model.js';
 import { mountEditor } from '../apps/status/index.js';
+import { mountWorkspace } from '../ui/progress.js';
 
 function sample(type = 'number', value = '100') {
     return { groups: [{ id: 'group-id', title: '日常', fields: [{ id: 'field-id', name: '余额', type, value }] }] };
 }
+
+const dom = await import('jsdom').catch(error => {
+    if (error.code !== 'ERR_MODULE_NOT_FOUND') throw error;
+});
+
+test('真实进度栏挂载只读楼层，沿用折叠和布局，临时调整不写入，刷新重读候选差值', { skip: !dom }, async t => {
+    const { window } = new dom.JSDOM('<main></main>');
+    const root = window.document.querySelector('main');
+    const by = key => root.querySelector('[data-testid="status-' + key + '"]');
+    const preferences = preferenceStore();
+    await preferences.write({ layout:'compact', folded:['group-id'] }, 0);
+    const stored = preferences.read();
+    let reloads = 0;
+    const view = {
+        read: () => ({ readOnly:true, head:1, own:true, saved:sample('number', reloads ? '80' : '70'),
+            previousSaved:sample(), label:'本楼' }),
+        check() {}, keep() { assert.fail('不允许创建草稿'); }, async reload() { reloads++; },
+    };
+    const dispose = mountWorkspace(root, { view, name:'状态面板', mountEditor, signal:new AbortController().signal,
+        preferences, floor:{index:1} });
+    t.after(() => { dispose(); window.close(); });
+    assert.equal(by('layout').value, 'compact');
+    assert.equal(by('group-0').open, false);
+    const expanded = new Promise(resolve => by('group-0').addEventListener('toggle', resolve, { once:true }));
+    by('fold-0').click();
+    await expanded;
+    assert.equal(by('group-0').open, true);
+    assert.match(by('delta-0-0').textContent, /−30/u);
+    assert.equal(by('value-0-0').textContent, '70');
+    by('layout').value = 'profile';
+    by('layout').dispatchEvent(new window.Event('change'));
+    assert.ok(by('group-0').classList.contains('status-profile'));
+    assert.equal(by('group-0').open, true);
+    assert.equal(by('editor').querySelector('input, textarea'), null);
+    assert.equal(by('overview'),null);
+    assert.deepEqual(preferences.read(),stored);
+    const old = by('refresh');
+    old.click();
+    await settled();
+    assert.equal(reloads,1);
+    assert.equal(by('group-0').open, false);
+    assert.equal(by('layout').value, 'compact');
+    assert.match(by('delta-0-0').textContent, /−20/u);
+    assert.equal(by('value-0-0').textContent, '80');
+    old.click();
+    assert.equal(reloads,1);
+    assert.deepEqual(preferences.read(),stored);
+});
+
+test('已存变化按稳定标识比较，编辑优先显示相对已存值的差异，缺少前一版本时不猜测', () => {
+    const previousSaved = sample('number', '100');
+    previousSaved.groups[0].id = 'prior-group';
+    const v = view(sample('number', '70'), { previousSaved });
+    assert.match(v.el('delta-0-0').textContent, /上次保存.*−30/u);
+    v.fill('value-0-0','72');
+    assert.equal(v.el('delta-0-0').textContent,'+2');
+    v.click('overview');
+    assert.equal(v.el('delta-0-0').textContent,'+2');
+    v.dispose();
+    const read = view(sample('number','70'), { readOnly:true, previousSaved:null });
+    assert.equal(read.el('delta-0-0'), undefined);
+    read.dispose();
+});
 
 test('状态面板允许从空白开始，分组和字段以各自标识区分', () => {
     const first = empty();
@@ -426,6 +490,125 @@ function preferenceStore() {
         },
     };
 }
+
+test('状态刷新可在当前和只读楼层使用，拦截未保存、迟到表单与重复请求', async () => {
+    const task = Promise.withResolvers();
+    let calls = 0;
+    const v = view(sample(), { refreshSaved: () => { calls++; return task.promise; } });
+    v.fill('value-0-0', '80');
+    v.click('refresh');
+    assert.equal(calls, 0);
+    assert.match(v.notices.at(-1), /保存或放弃/u);
+    v.fill('value-0-0', '100');
+    const old = v.el('value-0-0');
+    v.click('refresh');
+    v.click('refresh');
+    v.fill('value-0-0', '50');
+    assert.equal(v.changes.length, 2);
+    assert.equal(calls, 1);
+    v.dispose();
+    task.resolve(true);
+    await settled();
+    old.oninput();
+    assert.equal(v.changes.length, 2);
+    const read = view(sample(), { readOnly: true, refreshSaved: async () => { calls++; } });
+    read.click('refresh');
+    await settled();
+    assert.equal(calls, 2);
+    assert.equal(read.changes.length, 0);
+    const changed = view(sample(), { assertActive() { throw Error('已换候选'); }, refreshSaved: () => calls++ });
+    changed.click('refresh');
+    assert.equal(calls, 2);
+    assert.equal(changed.el('refresh').disabled, false);
+    assert.match(changed.notices.at(-1), /已换候选/u);
+});
+
+test('酒馆人设按次发送，选取角色名称不附带原文，变化后阻止请求', async () => {
+    const prompts = [];
+    let contents = '本次游客';
+    const host = {
+        listSources: async kind => kind === 'persona'
+            ? [{ source: '当前用户人设', title: '客人', text: contents }]
+            : [{ source: '角色卡', title: '甲', text: '不分享的原卡' }],
+        generate: async prompt => { prompts.push(prompt); return '{"edits":[]}'; },
+    };
+    const v = view(sample(), { host });
+    v.fill('source-0', true);
+    v.fill('instructions', '核对');
+    v.click('character-load');
+    await settled();
+    v.click('character-name-0');
+    assert.equal(v.el('role').value, '甲');
+    v.click('identity-load');
+    await settled();
+    v.click('prompt');
+    await settled();
+    assert.doesNotMatch(v.el('prompt-text').value, /本次游客|不分享的原卡/u);
+    v.fill('identity-0', true);
+    v.click('prompt');
+    await settled();
+    assert.match(v.el('prompt-text').value, /本次游客/u);
+    v.click('generate');
+    await settled();
+    assert.match(prompts[0], /本次游客/u);
+    assert.equal(v.el('identity-0').checked, false);
+    v.click('generate');
+    await settled();
+    assert.doesNotMatch(prompts[1], /本次游客|不分享的原卡/u);
+    v.fill('identity-0', true);
+    contents = '已换人设';
+    v.click('generate');
+    await settled();
+    assert.equal(prompts.length, 2);
+    assert.match(v.notices.at(-1), /人设.*变更/u);
+});
+
+test('按角色与阶段共享一条规则，跨聊导入先预览，默认停用且不改状态', async () => {
+    const a = view(sample(), { preferences: preferenceStore() });
+    a.el('rule-title').value = '车票';
+    a.fill('rule-role', '甲');
+    assert.match(a.el('rule-scope').textContent, /仅角色.*甲/u);
+    a.el('rule-mode').value = 'create';
+    a.el('rule-body').value = '为 {{char}} 建立车票';
+    a.click('rule-save');
+    await settled();
+    a.click('rule-export-0');
+    const json = a.el('rule-json').value;
+    assert.doesNotMatch(json, /余额|100|enabled/u);
+    const preferences = preferenceStore();
+    const b = view(sample(), { preferences });
+    b.el('rule-json').value = json;
+    b.click('rule-import');
+    assert.match(b.prompts[0].question.preview, /甲.*初建.*车票/su);
+    await b.answer(false);
+    assert.equal(preferences.read().value, null);
+    b.click('rule-import');
+    await b.answer(true);
+    await settled();
+    assert.equal(preferences.read().value.rules[0].enabled, false);
+    b.click('rule-edit-0');
+    b.el('rule-enabled').checked = true;
+    b.click('rule-save');
+    await settled();
+    b.fill('instructions', '出行');
+    b.fill('source-0', true);
+    for (const [role, mode, matched] of [['甲', 'update', false], ['乙', 'fill', false], ['甲', 'replace', true]]) {
+        b.fill('role', role);
+        b.fill('mode', mode);
+        b.click('prompt');
+        await settled();
+        assert.equal(b.el('prompt-text').value.includes('为 甲 建立车票'), matched);
+    }
+    b.click('rule-import');
+    await settled();
+    assert.match(b.notices.at(-1), /同名规则/u);
+    b.el('rule-json').value = JSON.stringify({ ...JSON.parse(json), enabled: true });
+    b.click('rule-import');
+    await settled();
+    assert.match(b.notices.at(-1), /格式/u);
+    assert.equal(preferences.read().value.rules.length, 1);
+    assert.equal(b.changes.length, 0);
+});
 
 test('整理保留身份，重名移动须核对，折叠、视图与锁定按聊天记住', async () => {
     const preferences = preferenceStore(), data = sample();

@@ -42,12 +42,27 @@ function prepare(config, part, basePrompt) {
     };
 }
 
-export function engine(config, parts, { request, wait, delay, signal, confirm, generateOnly }) {
+export function capacity(config, health) {
+    if (isCloud(config)) return 3;
+    const count = health?.batch_concurrency;
+    return config.provider === 'mimo' && Number.isInteger(count) && count > 0 ? Math.min(count, 3) : 1;
+}
+
+export function validateHealth(config, health) {
+    if (config.provider === 'azuma') {
+        if (!(health.app === 'azuma-bert-vits2' && health.ready === true &&
+            health.version === '2.3' && health.weights === 'G_18200.pth')) throw Error('Azuma 服务未就绪');
+    } else if (health.app !== 'mimo-rvc-studio' || health.rvc_model !== 'DXL1.pth' || !health.key_configured) {
+        throw Error('DXL1 服务未就绪');
+    }
+}
+
+export function engine(config, parts, { request, wait, delay, signal, confirm, generateOnly, retry }) {
     const info = route(config);
     const dxl = config.provider === 'mimo';
     const base = dxl ? mimoEndpoint(config) : isCloud(config) ? null : endpoint(config.url);
     const auth = dxl ? remoteHeaders(config) : {};
-    let session, jobs;
+    let session, jobs, health;
 
     async function send(url, format, body, headers = auth) {
         const response = await wait(() => request(url, {
@@ -68,9 +83,40 @@ export function engine(config, parts, { request, wait, delay, signal, confirm, g
             title: (connectOnly ? '连接语音服务 · ' : action + ' · ') + info.name,
             description: info.destination + (connectOnly
                 ? '。先获取默认声线，稍后再次确认发送内容。'
-                : '。将发送以下内容合成语音，文字与音频将保存在本机当前聊天的音频库，云端服务可能计费。'),
+                : '。共 ' + parts.length + ' 段，' +
+                    (generateOnly && config.provider !== 'azuma' ? '按服务能力最多并行 3 段。' : '按顺序逐段处理。') +
+                    (config.provider === 'volcengine' ? '音色 ' + config.cloud.speaker + '。' : '') +
+                    '文字与音频将保存在本机当前聊天的音频库。' +
+                    (config.provider === 'azuma' ? '' : '云端可能计费，停止不会撤销已提交的用量。') +
+                    (retry ? '部分失败请求可能已经计费，请确认是否重试。' : '')),
             preview, accept: connectOnly ? '获取声线' : action, signal,
         }));
+    }
+
+    async function probe() {
+        if (base) {
+            const approved = await wait(() => confirm({
+                title: '检测服务 · ' + info.name, description: info.destination +
+                    '。仅读取服务状态，不提交正文或合成任务。' + (dxl && config.remote ? '将使用远程访问密钥。' : ''),
+                preview: 'GET ' + base + '/health', accept: '检测连接', signal,
+            }));
+            if (approved !== true) return;
+            health = await send(base + '/health', 'json');
+            validateHealth(config, health);
+            return info.name + ' 已就绪，仅生成时最多并行 ' + capacity(config, health) + ' 段。';
+        }
+        jobs = [prepare(config, parts[0])];
+        const approved = await wait(() => confirm({
+            title: '测试合成 · ' + info.name, description: info.destination +
+                '。将发送一次测试合成，可能计费。仅检查返回音频，不播放、不保存。' +
+                (config.provider === 'volcengine' ? '音色 ' + config.cloud.speaker + '。' : ''),
+            preview: [jobs[0].prompt, parts[0].text].filter(Boolean).join('\n\n'),
+            accept: '确认测试一次', signal,
+        }));
+        if (approved !== true) return;
+        const blob = await synthesize(0);
+        if (blob.size < 44 || !blob.type.startsWith('audio/')) throw Error('无效音频');
+        return info.name + ' 已返回测试音频，未播放或保存。';
     }
 
     async function start() {
@@ -78,14 +124,9 @@ export function engine(config, parts, { request, wait, delay, signal, confirm, g
         if (!needPrompt) jobs = parts.map(part => prepare(config, part));
         if (await approve(needPrompt) !== true) return false;
         if (!base) return true;
-        const health = await send(base + '/health', 'json');
-        if (!dxl) {
-            if (!(health.app === 'azuma-bert-vits2' && health.ready === true &&
-                health.version === '2.3' && health.weights === 'G_18200.pth')) throw Error('Azuma 服务未就绪');
-            return true;
-        }
-        if (health.app !== 'mimo-rvc-studio' || health.rvc_model !== 'DXL1.pth' || !health.key_configured)
-            throw Error('DXL1 服务未就绪');
+        health = await send(base + '/health', 'json');
+        validateHealth(config, health);
+        if (!dxl) return true;
         session = await send(base + '/api/session', 'json');
         if (!session.token) throw Error('无效会话');
         if (needPrompt) {
@@ -127,7 +168,5 @@ export function engine(config, parts, { request, wait, delay, signal, confirm, g
         if (config.provider === 'volcengine') return 1;
         return parts[i].speed / (dxl || !base ? 1 : jobs[i].body.speed);
     }
-    return { start, synthesize, rate };
+    return { start, probe, synthesize, rate, capacity: () => generateOnly ? capacity(config, health) : 1 };
 }
-
-

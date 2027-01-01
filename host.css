@@ -10,6 +10,35 @@
 #chat .amin-platform-actions {
     margin: 0.45rem 0;
 }
+#chat .amin-platform-actions[hidden],
+#chat .amin-platform-actions .amin-floor-result[hidden] {display:none}
+#chat .amin-floor-stack {
+    display:grid;
+    grid-template-columns:minmax(0,1fr);
+    gap:.6rem;
+    margin-block:.6rem;
+    min-width:0;
+}
+#chat .amin-platform-actions .amin-floor-quick,
+#chat .amin-platform-actions .amin-floor-result {
+    display:flex;
+    flex-wrap:wrap;
+    justify-content:inherit;
+    align-items:center;
+    gap:.4rem;
+    flex-basis:100%;
+    min-width:0;
+    overflow-wrap:anywhere;
+}
+#chat .amin-platform-actions .amin-floor-result {font-size:.9em;white-space:pre-wrap}
+#chat .amin-platform-actions button[data-moving],
+#chat .amin-platform-actions button[data-drop] {outline:2px solid currentColor;outline-offset:1px}
+#chat .amin-platform-actions button[data-moving] {opacity:.6;cursor:grabbing}
+#chat .amin-platform-actions button[aria-keyshortcuts] {
+    -webkit-touch-callout:none;
+    user-select:none;
+    touch-action:none;
+}
 #chat .amin-platform-actions[data-align=center] { justify-content: center; }
 #chat .amin-platform-actions[data-align=end] { justify-content: flex-end; }
 #chat .amin-platform-actions > .amin-platform-overflow {

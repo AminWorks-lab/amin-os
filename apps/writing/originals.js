@@ -2,6 +2,7 @@
 // enter the draft, scratch store, preset library or other windows.
 const labels = {
     persona: '用户人设',
+    'world-persona': '人设绑定书',
     character: '角色原卡',
     world: '本聊天绑定书',
     'world-global': '全局已启用书',
@@ -11,7 +12,12 @@ function copyRow(kind, row) {
     if (!row || ![row.id, row.source, row.title, row.text].every(v => typeof v === 'string' && v.trim())) {
         throw Error('资料格式无效，请重新读取。');
     }
-    return { kind, id: row.id, source: row.source, title: row.title, text: row.text };
+    const result = { kind, id: row.id, source: row.source, title: row.title, text: row.text };
+    if (kind === 'world-persona') {
+        if (typeof row.binding !== 'string' || !row.binding) throw Error('未能核实人设绑定，请重新读取。');
+        result.binding = row.binding;
+    }
+    return result;
 }
 
 function material(row) {
@@ -28,7 +34,7 @@ export function combinedReference(progress, rows, host, active) {
         guard();
         // Read only the selected IDs from each explicitly chosen category.
         // Grouping keeps ten rows from the same book to one lookup.
-        for (const kind of new Set(selected.map(row => row.kind))) {
+        async function verifyGroup(kind) {
             const group = selected.filter(row => row.kind === kind);
             const current = await host.listSources(kind, group.map(row => row.id));
             check();
@@ -39,9 +45,15 @@ export function combinedReference(progress, rows, host, active) {
                     throw Error('所选' + labels[kind] + '已变化或移除，请重新选择。');
             }
         }
+        const kinds = new Set(selected.map(row => row.kind));
+        const personaBook = kinds.delete('world-persona');
+        for (const kind of kinds) await verifyGroup(kind);
         if (progress) await progress.verify();
         guard();
         check();
+        // The user could switch persona while other books or app references
+        // are being re-read. Resolve the current binding as the final read.
+        if (personaBook) await verifyGroup('world-persona');
     }
     return { items, assertActive: check, verify };
 }

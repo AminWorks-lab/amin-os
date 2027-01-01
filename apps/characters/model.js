@@ -3,6 +3,9 @@ export const fields = {
     appearance: '外貌与发型', wear: '穿戴', skills: '技能与专长',
 };
 const additions = ['age', 'personality'];
+export const sourceNames = Object.freeze({
+    'amin.inventory': '背包与账本', 'amin.relationships': '人物关系', 'amin.journal': '个人记忆', 'amin.scene': '场景与日程',
+});
 
 export const empty = () => ({ people: [] });
 export function person(id, name = '') {
@@ -32,6 +35,7 @@ export function validate(value) {
     for (const [index, p] of value.people.entries()) {
         const keys = Object.keys(person('')).filter(key => !additions.includes(key) || Object.hasOwn(p ?? {}, key));
         if (Object.hasOwn(p ?? {}, 'links')) keys.push('links');
+        if (Object.hasOwn(p ?? {}, 'sources')) keys.push('sources');
         identify(p, keys);
         if (!named(p.name)) throw Error('请填写第 ' + (index + 1) + ' 位人物的姓名。');
         if (Object.hasOwn(p, 'age') && !line(p.age)) throw Error('年龄请填写 160 字以内的单行文字。');
@@ -57,6 +61,18 @@ export function validate(value) {
             }
         }
         const origins = new Set();
+        if (Object.hasOwn(p, 'sources')) {
+            if (!Array.isArray(p.sources) || p.sources.length > 400) throw Error('每个人物最多关联 400 条来源。');
+            const seen = new Set();
+            for (const source of p.sources) {
+                if (!shape(source, ['owner', 'ref', 'link']) || typeof source.owner !== 'string' ||
+                    !Object.hasOwn(sourceNames, source.owner) || !line(source.ref, 1024) || !source.ref.trim() ||
+                    typeof source.link !== 'string' || !/^[a-f0-9]{64}$/u.test(source.link)) throw Error('人物关联标识无效。');
+                const address = JSON.stringify([source.owner, source.ref]);
+                if (seen.has(address)) throw Error('不可重复关联同一来源。');
+                seen.add(address);
+            }
+        }
         for (const item of p.excerpts) {
             identify(item, ['id', 'origin', 'title', 'text']);
             if (!line(item.origin, 4096) || !text(item.title, 1024) || !item.title.trim() ||
@@ -84,6 +100,7 @@ function profile(p) {
 
 export function describe({ people }) {
     return people.map(p => ['【' + p.name + '】', profile(p),
+        ...(p.sources ?? []).map(source => '关联 · ' + sourceNames[source.owner] + ' · ' + source.ref),
         ...(p.links ?? []).map(link => '绑定 · ' + link.name + '（世界状态）'),
         ...p.excerpts.map(item => '摘录 · ' + item.title + '\n' + item.text)].join('\n')).join('\n\n') || '暂无人物';
 }

@@ -1,5 +1,6 @@
 import { ensure, object } from '../../core/guard.js';
 import { sha256HexSync } from './digest.js';
+import { initializationFields, blankField } from './initialization.js';
 
 const MAP = 'amin.map', SCENE = 'amin.scene', EFFECTS = 'amin.effects', DICE = 'amin.dice',
     STATUS = 'amin.status', CHARACTER = 'amin.characters', JOURNAL = 'amin.journal', LINK = 'amin.linkage';
@@ -57,10 +58,12 @@ function diceCheck(commands, entries) {
 
 // Only the built-in adapters below can obtain a frame. Never dispatch a
 // caller-supplied property name as an unchecked method on an app's module.
-export function transaction({ source, frame, list, prefs, assertActive, caller, refresh, background = false,
+export function transaction({ source, frame, list, prefs, preferenceVersion, assertActive, caller, refresh, background = false,
     permitted = () => true, canWrite = () => true, mayAuto }) {
     const policy = permissions[source];
     const known = new Map(), hints = new Map();
+    const digest = (owner, target) => sha256HexSync(JSON.stringify(['analysis/1', frame.key, owner, target]));
+    const applied = (owner, target) => !!frame.receipts.get(owner)?.has(digest(owner, target));
     const owners = list.map(({ id, name }) => {
         const { model, value } = frame.entries.get(id);
         let targets = source !== MAP && model.targets ? model.targets(clone(value), prefs(id)) : [];
@@ -69,6 +72,7 @@ export function transaction({ source, frame, list, prefs, assertActive, caller, 
         for (const target of targets) {
             ensure(typeof target.id === 'string' && typeof target.value === 'string' &&
                 typeof target.title === 'string' && !table.has(target.id), 'INVALID_TARGET', '可修改字段的标识重复或格式无效。');
+            if (target.manualOnly && (background || source !== LINK)) continue;
             if (permitted(id, target)) {
                 if (background && mayAuto && id === STATUS && targets.filter(t => t.title === target.title).length !== 1) {
                     ensure(false, 'AMBIGUOUS', '自动分析字段存在相同名称，请手动确认。');
@@ -78,9 +82,13 @@ export function transaction({ source, frame, list, prefs, assertActive, caller, 
         }
         known.set(id, table);
         const generation = source === LINK && !background && model.generationSpec && model.applyGeneration ?
-            model.generationSpec(clone(value)) : null;
-        if (generation) hints.set(id, true);
-        return { id, name, targets: clone([...table.values()]), generation: clone(generation) };
+            clone(model.generationSpec(clone(value))) : null;
+        if (generation) {
+            const fields = initializationFields(id, table.values(), value);
+            hints.set(id, new Set(fields));
+            generation.fields = frame.receipts.get(id)?.size ? fields.filter(t => !applied(id,t)) : fields;
+        }
+        return { id, name, targets: clone([...table.values()]), generation };
     });
     let used = false, busy = false;
     const check = () => {
@@ -88,9 +96,16 @@ export function transaction({ source, frame, list, prefs, assertActive, caller, 
         assertActive();
         frame.check();
     };
-    const digest = (owner, target) => sha256HexSync(JSON.stringify(['analysis/1', frame.key, owner, target]));
-    const applied = (owner, target) => !!frame.receipts.get(owner)?.has(digest(owner, target));
     const verify = async () => { check(); await frame.verify(); check(); };
+    // Only the foreground review that was granted access to saved status
+    // fields can ask for the applicable rules. The session token covers
+    // preferences, owner instances and their enabled state throughout.
+    const status = source === LINK && !background && known.get(STATUS)?.size && frame.entries.get(STATUS);
+    const statusRules = status?.model?.analysisRules && preferenceVersion ? ({ role, user } = {}) => {
+        check();
+        const rows = status.model.analysisRules(prefs(STATUS), { role, user });
+        return { version: preferenceVersion(STATUS), rows: clone(rows) };
+    } : undefined;
     function query(owner, method, arg) {
         check();
         const entry = frame.entries.get(owner);
@@ -115,23 +130,37 @@ export function transaction({ source, frame, list, prefs, assertActive, caller, 
         if (source === DICE) diceCheck(commands, frame.entries);
         if (auto) ensure(background && source === LINK && mayAuto?.(commands) === true, 'DENIED', '此建议需要手动确认。');
         if (commands.some(c => c.method === 'applyGeneration')) ensure(commands.every(c => c.method === 'applyGeneration'),
-            'DENIED', '联合初始化只能新增记录，不能混入其他操作。');
+            'DENIED', '联合初始化不能混入其他操作。');
+        const modes = new Set(commands.filter(c => c.method === 'applyGeneration').map(c => c.arg.mode ?? 'add'));
+        ensure(modes.size <= 1 && [...modes].every(m => ['add','fill','update'].includes(m)),
+            'DENIED', '建档模式无效或不一致。');
         const values = {}, claims = {}, seen = new Set(), proof = new Map();
         for (const { owner, method, arg, anchor, witness } of commands) {
             const entry = frame.entries.get(owner), { model } = entry;
+            let citation;
             if (witness) {
                 ensure(source === LINK && method !== 'applyGeneration' && typeof frame.cite === 'function',
                     'DENIED', '无法核对原句。');
-                frame.cite(witness.at, witness.quote);
+                citation = frame.cite(witness.at, witness.quote);
                 const { at, quote } = witness, digest = sha256HexSync(quote);
                 proof.set(at + '/' + digest, { at, length: quote.length, digest });
             }
             const value = clone(values[owner] ?? entry.value);
             let next;
-            if (method === 'applyTarget') {
+            const patch = method === 'applyGeneration' && Object.hasOwn(arg, 'after');
+            if (patch) {
+                ensure(source === LINK && !background && hints.get(owner)?.has(arg.id) &&
+                    (arg.mode === 'update' || (arg.mode === 'fill' && blankField(arg.before))) &&
+                    typeof arg.after === 'string' && arg.after.trim() &&
+                    Object.keys(arg).every(k => ['mode','id','before','after','source'].includes(k)),
+                    'DENIED', '只能补空白或更新已选的建档字段，不能清空原值。');
+            }
+            if (method === 'applyTarget' || patch) {
                 const target = known.get(owner)?.get(arg.id), key = digest(owner, arg.id);
                 ensure([LINK, DICE, CHARACTER].includes(source) && target && canWrite(owner, arg.id) && !seen.has(key) &&
                     typeof model.applyTarget === 'function', 'DENIED', '目标未授权、已锁定或在同一批中重复。');
+                ensure(!auto || !target.manualOnly, 'DENIED', '这个字段需要手动确认。');
+                ensure(owner !== JOURNAL || !target.manualOnly, 'DENIED', '新增档案需要单独校验本楼原句。');
                 ensure(target.value === arg.before && typeof arg.after === 'string' && arg.before !== arg.after,
                     'CONFLICT', '目标已变更，或建议没有实际变化。');
                 seen.add(key);
@@ -141,7 +170,24 @@ export function transaction({ source, frame, list, prefs, assertActive, caller, 
                     (claims[owner] ??= []).push(key);
                     arg.batch = key;
                 }
-                next = model.applyTarget(value, arg, prefs(owner));
+                if (patch && owner === JOURNAL) {
+                    const row = value.records.find(r => r.id + ':body' === arg.id);
+                    next = model.applyGeneration(value, { kind:row.kind, body:arg.after },
+                        { targetId:row.id, mode:arg.mode, source:arg.source });
+                } else {
+                    next = model.applyTarget(value, arg, prefs(owner));
+                }
+            } else if (method === 'appendJournal') {
+                ensure(source === LINK && !background && !auto && owner === JOURNAL && model.appendJournal &&
+                    citation && ['clue','task'].includes(arg.kind) && Object.keys(arg).length === 3 &&
+                    typeof arg.title === 'string' && typeof arg.body === 'string',
+                    'DENIED', '请按本楼原句手动核对新增线索或任务。');
+                const id = 'add-' + arg.kind, key = digest(owner, id);
+                ensure(known.get(owner)?.get(id)?.manualOnly && canWrite(owner, id), 'DENIED', denial);
+                ensure(!seen.has(key) && !applied(owner, id), 'REPLAY', '本楼已经新增过此类档案。');
+                seen.add(key);
+                (claims[owner] ??= []).push(key);
+                next = model.appendJournal(value, { ...arg, id:key, source:[citation] });
             } else if (method === 'purchase') {
                 ensure(source === LINK && !auto && owner === 'amin.inventory' && model.purchase, 'DENIED', denial);
                 const target = known.get(owner)?.get(arg.account);
@@ -186,6 +232,7 @@ export function transaction({ source, frame, list, prefs, assertActive, caller, 
     }
     return Object.freeze({ owners, label: frame.label, key: frame.key, version: frame.head + 1,
         assertActive: check, verify, query, commit: (commands, label, options) => run(commands, label, false, options?.verify),
+        ...(statusRules ? { statusRules } : {}),
         ...(mayAuto ? { applyAutomatic: commands => run(commands, '已授权的状态更新', true) } : {}),
         applied(owner, target) { check(); return known.get(owner)?.has(target) && applied(owner, target); },
         validate(input) { prepare(input); return true; },

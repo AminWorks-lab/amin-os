@@ -1,6 +1,7 @@
 import { defaults, validatePreferences } from './library.js';
 import { renderLibrary } from './library-view.js';
 import { renderEffects, launchForm, promptPage } from './records-view.js';
+import { tiles } from './model.js';
 
 export function mountEditor(root, options) {
     const { signal, readOnly, value, change, host = {}, preferences, notice = () => {} } = options;
@@ -123,7 +124,16 @@ export function mountEditor(root, options) {
         show(renderEffects);
         notice('效果草稿已更新，请保存当前候选。');
     }
-    const ui = { page, value, host, readOnly, add, panel, line, note, details, field, button, go, show,
+    const focus = options.focusId;
+    const visible = focus && tiles(value,prefs).some(row => row.id === focus);
+    function locate(card, id) {
+        if (pageVersion !== 1 || !visible || focus !== id) return;
+        add(card,'span','已定位','badge','focused');
+        queueMicrotask(() => {
+            if (active() && page.contains(card)) card.scrollIntoView?.({ block: 'center' });
+        });
+    }
+    const ui = { page, value, host, readOnly, add, panel, line, note, details, field, button, go, show, locate,
         ask, guard, savePrefs, commit, notice, get prefs() { return prefs; }, mark() { dirty = true; },
         signal: controller.signal, newId: options.newId ?? (() => crypto.randomUUID()), batch: options.batch,
         launch: skill => go(current => launchForm(current, skill)), saved: options.saved };
@@ -135,6 +145,7 @@ export function mountEditor(root, options) {
         page.remove();
     }
     signal?.addEventListener('abort', close, { once: true });
-    show(renderEffects);
+    if (focus && !visible) notice('条目已变化或不可见，已打开生效记录。');
+    show(!readOnly && visible && (focus === 'effects:library' || focus.startsWith('skill:')) ? renderLibrary : renderEffects);
     return close;
 }

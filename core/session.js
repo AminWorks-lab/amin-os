@@ -1,6 +1,7 @@
-import { checkLive, connect, ensure, failure, own, uniqueId, untilAborted } from './guard.js';
-import { validateRecord } from './storage.js';
+import { checkLive, connect, ensure, failure, own, unfinished, uniqueId, untilAborted } from './guard.js';
+import { validateRecord, sameBackups } from './storage.js';
 import { bindCompletion } from '../host/completion.js';
+import { registerBranchReceiver } from '../host/branch.js';
 
 // Keep a newly observed ambiguity through rapid A -> B -> A transitions,
 // including the interval before its small local transaction finishes.
@@ -53,6 +54,7 @@ export async function openSession({ scope, directory, contracts, storage, signal
         if (!progress) {
             progress = import('../services/progress/index.js').then(({ createProgress }) => createProgress({
                 scope: progressScope, directory, storage, signal, confirm, drafts, report,
+                backups() { guard(); return structuredClone(state.progressBackups ?? []); },
                 checkpoints() { guard(); return structuredClone(state.checkpoints ?? {}); },
                 setCheckpoints(config, check) {
                     const copy = structuredClone(config);
@@ -62,6 +64,7 @@ export async function openSession({ scope, directory, contracts, storage, signal
                 commit(change, verify, after) {
                     return serialize(next => {
                         if (change.dropPreferences && next.preferences) delete next.preferences[change.dropPreferences];
+                        if (change.backups) next.progressBackups = change.backups.index;
                         if (change.meta) {
                             next.progress = change.meta;
                             const held = new Set([...uncertain, ...(change.uncertain ?? [])]);
@@ -72,6 +75,7 @@ export async function openSession({ scope, directory, contracts, storage, signal
                         }
                         return () => {
                             if (!change.meta) uncertain.clear();
+                            else for (const hash of state.uncertain ?? []) uncertain.add(hash);
                             after();
                         };
                     }, verify, change);
@@ -115,10 +119,16 @@ export async function openSession({ scope, directory, contracts, storage, signal
         // session. A late callback holding its scratch object cannot edit A'
         // after A -> B -> A, even before the next session finishes loading.
         for (const [id, cached] of drafts) {
-            const draft = cached.memory.draft;
-            if (!draft || draft.dirty === false) drafts.delete(id);
+            const { draft, floorDrafts } = cached.memory;
+            if (!unfinished(cached.memory)) drafts.delete(id);
             else {
-                try { drafts.set(id, { instance: cached.instance, memory: { draft: structuredClone(draft) } }); }
+                try {
+                    const memory = {};
+                    if (draft && draft.dirty !== false) memory.draft = structuredClone(draft);
+                    if (floorDrafts instanceof Map) memory.floorDrafts = structuredClone(new Map(
+                        [...floorDrafts].filter(([, item]) => item && item.dirty !== false)));
+                    drafts.set(id, { instance: cached.instance, memory });
+                }
                 catch { drafts.delete(id); }
             }
         }
@@ -127,6 +137,8 @@ export async function openSession({ scope, directory, contracts, storage, signal
         listeners.clear();
     }, { once: true });
 
+    const hasProgress = id => !!state.progress?.owners?.[id] ||
+        !!state.progressBackups?.some(row => row.owners.includes(id));
     function snapshot() {
         guard();
         return {
@@ -137,15 +149,15 @@ export async function openSession({ scope, directory, contracts, storage, signal
                 compatible: directory.compatible(state, m.id),
                 clearing: state.audioPending?.app === m.id,
                 promptEnabled: !!state.apps[m.id]?.prompt,
+                scanCount: state.apps[m.id]?.scan?.rows.length ?? 0,
                 analysisCount: state.apps[m.id]?.analysis?.fields.length ?? 0,
-                hasData: own(state.data, m.id) || !!state.progress?.owners?.[m.id] || !!state.preferences?.[m.id],
+                hasData: own(state.data, m.id) || hasProgress(m.id) || !!state.preferences?.[m.id],
                 progressSaves: m.stores.includes('progress') ? state.progress?.pins || 0 : undefined,
                 versionSaved: m.stores.includes('progress') ? state.progress?.revision || 0 : state.data[m.id]?.version || 0,
                 bytes: (state.data[m.id] ? new TextEncoder().encode(JSON.stringify(state.data[m.id].value)).byteLength :
                     state.progress?.owners?.[m.id]?.bytes || 0) + (state.preferences?.[m.id] ?
                     new TextEncoder().encode(JSON.stringify(state.preferences[m.id])).byteLength : 0),
-                running: !!runtimes.get(m.id)?.app, draft: !!drafts.get(m.id)?.memory.draft &&
-                    drafts.get(m.id).memory.draft.dirty !== false,
+                running: !!runtimes.get(m.id)?.app, draft: unfinished(drafts.get(m.id)?.memory),
                 providers: m.automation ? directory.providers(state, m.id, m.automation.name) : [],
                 linked: state.grants[m.id]?.target ?? null,
             })),
@@ -174,6 +186,8 @@ export async function openSession({ scope, directory, contracts, storage, signal
                 try {
                     stored = await storage.raw(key, signal);
                     body = await storage.rawProgress(key, signal);
+                    if (attachment.backups && !sameBackups((await storage.rawBackups(key, signal)) ?? [],
+                        attachment.backups.records)) throw error;
                 } catch { throw error; }
                 guard();
                 if (JSON.stringify(stored) !== JSON.stringify(next) || body !== attachment.raw) throw error;
@@ -245,14 +259,17 @@ export async function openSession({ scope, directory, contracts, storage, signal
             }
         }
     }
-    async function installSelected() {
+    async function installSelected(selected) {
         guard();
+        ensure(selected === undefined || Array.isArray(selected) && selected.every(id => typeof id === 'string'),
+            'INVALID_INPUT', '请重新选择应用。');
         const base = state.token;
         const ready = () => {
             guard();
             ensure(base === state.token, 'EXPIRED', '应用或资料已更新，请重新选择。');
         };
-        const choices = snapshot().apps.filter(m => !m.installed && m.compatible && !m.clearing);
+        const choices = snapshot().apps.filter(m => !m.installed && m.compatible && !m.clearing &&
+            (!selected || selected.includes(m.id)));
         ensure(choices.length, 'UNAVAILABLE', '当前没有可选装的应用。');
         const chosen = await confirm({
             title: '为这段聊天选装应用',
@@ -288,8 +305,8 @@ export async function openSession({ scope, directory, contracts, storage, signal
         if (operation === 'clear' && manifest.permissions.includes('voice') && (state.preferences?.[id] || clearAudio)) {
             return clearLibrary(id, inactive);
         }
-        if (operation === 'clear' && manifest.stores.includes('progress') && state.progress?.owners?.[id]) {
-            ensure(!expected && state.progress?.owners?.[id], 'DENIED', '请先卸载当前聊天中的应用。');
+        if (operation === 'clear' && manifest.stores.includes('progress') && hasProgress(id)) {
+            ensure(!expected, 'DENIED', '请先卸载当前聊天中的应用。');
             return getProgress().then(service => service.clear(id, inactive)).then(() => {
                 drafts.delete(id);
                 report({ text: manifest.name + '的本聊天进度和历史资料已清除。' });
@@ -326,6 +343,7 @@ export async function openSession({ scope, directory, contracts, storage, signal
                         'INCOMPATIBLE', '应用状态已变化或保留资料不兼容。');
                     next.apps[id] = { ...app, instance: uniqueId(), enabled: enable };
                     delete next.apps[id].prompt;
+                    delete next.apps[id].scan;
                 }
             }
             for (const [source, grant] of Object.entries(next.grants)) {
@@ -419,10 +437,64 @@ export async function openSession({ scope, directory, contracts, storage, signal
         return directory.list().filter(m => state.apps[m.id]?.enabled && !retiring.has(m.id) &&
             directory.compatible(state, m.id) && m.stores.includes('progress') && test(m));
     }
+    // This is a system surface. No app gets access to another app's history.
+    let lastIndex;
+    async function turnSummaries() {
+        guard();
+        if (scope.generating || !scope.context) return;
+        const sources = participants(m => state.apps[m.id].floorVisible !== false && state.progress?.owners?.[m.id]);
+        if (!sources.length) return;
+        const owners = sources.map(m => m.id);
+        const token = state.token;
+        const check = () => {
+            guard();
+            ensure(state.token === token && !owners.some(id => retiring.has(id)), 'EXPIRED', '当前资料已更新，请重新核对本楼。');
+        };
+        if (lastIndex?.token !== token) {
+            const task = getProgress().then(service => service.turns(owners, check));
+            lastIndex = { token, task };
+            task.catch(() => { if (lastIndex?.task === task) lastIndex = null; });
+        }
+        const index = await lastIndex.task;
+        check();
+        index.verifySelection();
+        const labels = new Map(index.labels);
+        const reviewer = directory.list().find(m => m.permissions.includes('analysis') &&
+            state.apps[m.id]?.enabled && state.apps[m.id].analysis && !retiring.has(m.id));
+        const pending = () => reviewer && runtimes.get(reviewer.id)?.app?.suggestions?.();
+        const proposal = pending();
+        if (proposal?.events.length) {
+            const n = proposal.floor - 1;
+            labels.set(n, '待核对 · ' + proposal.events.length + ' 件' + (labels.has(n) ? ' · ' + labels.get(n) : ''));
+        }
+        return {
+            labels, verifySelection: index.verifySelection, reminder: index.reminder,
+            detail(floor) {
+                check();
+                const data = index.detail(floor);
+                const current = pending();
+                const review = current?.floor === floor.index + 1 && current.events?.length;
+                ensure(data || review, 'EXPIRED', '待核对内容已变，请从当前候选重新打开。');
+                return { ...data, ...(review ? { review: { id: reviewer.id, events: current.events } } : {}) };
+            },
+        };
+    }
+    async function desktopFrame(list, check, base) {
+        const clock = participants(m => m.clock && state.progress?.owners?.[m.id])[0]?.id;
+        const ids = list.map(m => m.id);
+        if (clock && !ids.includes(clock)) ids.push(clock);
+        const frame = await (await getProgress()).inspect(ids, () => {
+            check();
+            ensure(!clock || !retiring.has(clock), 'EXPIRED', '时钟已变化，请重新核对。');
+        }, { matches: stored => stored.token === base });
+        await frame.verify();
+        const time = frame.entries.get(clock);
+        return { entries: frame.entries, now: time?.model.minutes?.(time.value) };
+    }
     async function search(query, caller = signal) {
         const needle = String(query).trim().toLocaleLowerCase();
         ensure(needle && needle.length <= 200, 'SEARCH', '请填写 1 至 200 字的搜索词。');
-        const list = participants(m => state.progress?.owners?.[m.id]);
+        const list = participants(m => state.progress?.owners?.[m.id] || state.preferences?.[m.id]);
         if (!list.length) return [];
         const base = state.token;
         const check = () => {
@@ -430,16 +502,18 @@ export async function openSession({ scope, directory, contracts, storage, signal
             checkLive(caller);
             ensure(base === state.token && !list.some(m => retiring.has(m.id)), 'EXPIRED', '资料或应用已更新，请再搜索一次。');
         };
-        const frame = await (await getProgress()).inspect(list.map(m => m.id), check);
-        await frame.verify();
+        const frame = await desktopFrame(list, check, base);
+        check();
         const results = [];
         for (const { id, name } of list) {
             const { model, value } = frame.entries.get(id);
-            for (const row of model.references?.(value) ?? []) {
+            const prefs = structuredClone(state.preferences?.[id]?.value ?? {});
+            const rows = model.searchEntries?.(value, prefs, frame.now) ?? model.references?.(value, prefs, 'tool', frame.now) ?? [];
+            for (const row of rows) {
                 if (![name, row.title, row.text].some(s => s.toLocaleLowerCase().includes(needle))) continue;
                 const hit = row.text.toLocaleLowerCase().indexOf(needle);
                 const start = Math.max(hit - 40, 0);
-                results.push({ id, title: name + ' · ' + row.title,
+                results.push({ id, ...(row.ref || row.id ? { ref: row.ref || row.id } : {}), title: name + ' · ' + row.title,
                     text: (start ? '…' : '') + row.text.slice(start, start + 220) + (row.text.length > start + 220 ? '…' : '') });
                 if (results.length >= 100) return results;
             }
@@ -453,7 +527,7 @@ export async function openSession({ scope, directory, contracts, storage, signal
         const requested = choose ? [] : (request?.tiles ?? []).slice(0, 6);
         const granted = (id, row) => requested.some(item => item.id === id && item.key === row) &&
             Array.isArray(state.appearance?.live) && state.appearance.live.some(item => item.id === id && item.key === row);
-        const list = participants(m => state.progress?.owners?.[m.id] &&
+        const list = participants(m => (state.progress?.owners?.[m.id] || state.preferences?.[m.id]) &&
             (choose ? choose === m.id : requested.some(item => item.id === m.id && granted(item.id, item.key))));
         if (!list.length) return [];
         const active = () => {
@@ -461,12 +535,14 @@ export async function openSession({ scope, directory, contracts, storage, signal
             checkLive(caller);
             ensure(base === state.token && !list.some(m => retiring.has(m.id)), 'EXPIRED', '资料已更新，请重新加载本页。');
         };
-        const frame = await (await getProgress()).inspect(list.map(m => m.id), active, { matches: stored => stored.token === base });
-        await frame.verify();
+        const frame = await desktopFrame(list, active, base);
+        active();
         const result = [];
         for (const { id } of list) {
             const { model, value } = frame.entries.get(id);
-            for (const row of model.references?.(value) ?? []) {
+            const prefs = structuredClone(state.preferences?.[id]?.value ?? {});
+            const rows = model.tiles?.(value, prefs, frame.now) ?? model.references?.(value, prefs, 'tool', frame.now) ?? [];
+            for (const row of rows) {
                 if (!row.id || !choose && !granted(id, row.id)) continue;
                 result.push({ id, key: row.id, title: row.title.slice(0, 80), text: row.text.slice(0, 160) });
                 if (result.length >= (choose ? 100 : 6)) return result;
@@ -535,6 +611,7 @@ export async function openSession({ scope, directory, contracts, storage, signal
             const ok = await confirm({
                 title: '允许“' + m.name + '”查看本次联动资料？',
                 description: scope.label + ' · ' + frame.label + '。仅限已保存的可用字段、选项和结算依据。' +
+                    (m.permissions.includes('analysis') ? '状态更新规则需要另选。' : '') +
                     '不会自动向模型发送，保存前还会显示差异。',
                 preview: list.map(o => o.name).join('、'), accept: '本次允许', signal: caller,
             });
@@ -543,6 +620,7 @@ export async function openSession({ scope, directory, contracts, storage, signal
         await frame.verify();
         const prefs = owner => structuredClone(state.preferences?.[owner]?.value ?? {});
         const tx = transaction({ source: m.id, frame, list, prefs, assertActive: check, caller,
+            preferenceVersion: owner => state.preferences?.[owner]?.version ?? 0,
             refresh: options.refresh, background: !!trusted, mayAuto: trusted?.mayAuto,
             permitted: trusted?.permitted, canWrite: trusted?.canWrite });
         if (!trusted) approvals.set(tx, runtime);
@@ -550,10 +628,10 @@ export async function openSession({ scope, directory, contracts, storage, signal
     }
     function revoke(id, permission) {
         const instance = access(id);
-        ensure(['analysis', 'prompt'].includes(permission), 'DENIED', '这项授权不支持在此撤销。');
+        ensure(['analysis', 'prompt', 'scan'].includes(permission), 'DENIED', '这项授权不支持在此撤销。');
         const expected = state.apps[id][permission];
         ensure(expected, 'EXPIRED', '这项授权已撤销。');
-        const withdrawal = permission === 'analysis' ? expected.id : id;
+        const withdrawal = permission === 'prompt' ? id : expected.id;
         ensure(!withdrawing.has(withdrawal), 'BUSY', '正在撤销授权。');
         withdrawing.add(withdrawal);
         if (permission === 'analysis') automatic.get(id)?.abort();
@@ -562,12 +640,54 @@ export async function openSession({ scope, directory, contracts, storage, signal
                 'EXPIRED', '授权已经变化。');
             delete next.apps[id][permission];
             return () => report({ text: '已撤销' + directory.get(id).manifest.name + '的' +
-                (permission === 'prompt' ? '正文提示权限。' : '自动分析权限。') });
+                ({ prompt: '正文提示权限。', analysis: '自动分析权限。', scan: '世界书生成快照。' })[permission] });
         }, () => access(id, instance)).finally(() => withdrawing.delete(withdrawal));
+    }
+    // A world scan is permission to filter the host's own scan, not to
+    // supply arbitrary text. It lives on the installation, outside exports.
+    function scanStore(id, active) {
+        return Object.freeze({
+            read() { active(); return structuredClone(state.apps[id].scan ?? null); },
+            save(grant, previous, check) {
+                const copy = structuredClone(grant);
+                return serialize(next => { next.apps[id].scan = copy; }, () => {
+                    active();
+                    check();
+                    ensure(!retiring.has(id) && !withdrawing.has(previous) && state.apps[id].scan?.id === previous,
+                        'EXPIRED', '生成快照或应用已变化，请重新核对。');
+                });
+            },
+            revoke() { active(); return revoke(id, 'scan'); },
+        });
+    }
+    function worldScan(caller) {
+        guard();
+        const list = directory.list().filter(m => m.permissions.includes('worldbooks') &&
+            state.apps[m.id]?.enabled && state.apps[m.id].scan && directory.compatible(state, m.id));
+        if (list.length !== 1) return null;
+        const { id } = list[0], { scan, instance } = state.apps[id], base = state.token;
+        function check() {
+            access(id, instance);
+            checkLive(caller);
+            ensure(base === state.token && !retiring.has(id) && !withdrawing.has(scan.id),
+                'EXPIRED', '世界书生成授权已变化。');
+        }
+        check();
+        return {
+            rows: structuredClone(scan.rows),
+            async verify() {
+                check();
+                const stored = await storage.load(key, caller);
+                check();
+                ensure(stored.token === base && stored.apps[id]?.enabled && stored.apps[id]?.instance === instance &&
+                    stored.apps[id]?.scan?.id === scan.id, 'EXPIRED', '世界书生成授权已变化。');
+            }, check,
+        };
     }
     function analysis(id, runtime) {
         const { active, services } = runtime;
         return Object.freeze({
+            refresh() { active(); changed(); },
             current() {
                 active();
                 const saved = structuredClone(state.apps[id]?.analysis ?? null);
@@ -633,8 +753,11 @@ export async function openSession({ scope, directory, contracts, storage, signal
             const tx = await openBatch(m, runtime, { signal: control.signal, assertActive: check }, permission);
             const fields = permission.fields(tx);
             let sent = false;
-            await app.afterReply({ tx, fields, includeUser: rule.includeUser, request: async prompt => {
+            const limit = rule.limit ?? 24000;
+            await app.afterReply({ tx, fields, includeUser: rule.includeUser, limit, request: async prompt => {
                 ensure(!sent, 'DENIED', '当前回复已触发过一次分析。');
+                ensure(typeof prompt === 'string' && prompt.length <= limit,
+                    'BUDGET', '超出本聊天自动分析的 ' + limit + ' 字符上限，本次未发送。');
                 sent = true;
                 await tx.verify();
                 return background.generate(prompt, { signal: control.signal, verify: tx.verify,
@@ -763,6 +886,33 @@ export async function openSession({ scope, directory, contracts, storage, signal
             host: runtime.services?.host, voice: runtime.services?.voice,
             references: m.permissions.includes('references') ? Object.freeze({
                 available: () => sources().length > 0,
+                ...(m.permissions.includes('people') ? {
+                    async people({ personId, select = false, floor, signal: caller = control.signal } = {}) {
+                        const base = state.token, owners = sources();
+                        const check = () => {
+                            active();
+                            checkLive(caller);
+                            ensure(state.token === base && !retiring.has(id) && !owners.some(owner => retiring.has(owner)),
+                                'EXPIRED', '人物、权限或来源资料已变化，请重新核对。');
+                        };
+                        check();
+                        const { people } = await import('../services/progress/people.js');
+                        check();
+                        return people({ personId, select, signal: caller }, {
+                            owners, confirm, prefs: owner => structuredClone(state.preferences?.[owner]?.value ?? {}),
+                            inspect: async ids => {
+                                ensure(ids.every(owner => owner === id || owners.includes(owner)), 'DENIED', '来源不可用。');
+                                return (await getProgress()).inspect(ids, check, { floor, matches: stored => stored.token === base });
+                            },
+                            openApp: openApp && ((owner, ref) => { check(); return openApp(owner, { floor, focusId: ref }); }),
+                            subscribe(listener) {
+                                check();
+                                listeners.add(listener);
+                                return () => listeners.delete(listener);
+                            },
+                        });
+                    },
+                } : {}),
                 ...(m.directoryLinks ? { async resolve(request, { signal: caller = control.signal, floor } = {}) {
                     active();
                     const base = state.token;
@@ -770,14 +920,16 @@ export async function openSession({ scope, directory, contracts, storage, signal
                     ensure(Array.isArray(wanted) && wanted.length && wanted.length <= 400 &&
                         wanted.every(row => typeof row?.owner === 'string' && typeof row.ref === 'string'),
                         'DENIED', '请选择有效的关联。');
+                    const clock = participants(item => item.clock && state.progress?.owners?.[item.id])[0]?.id;
                     const check = () => {
                         active();
                         checkLive(caller);
-                        ensure(base === state.token && !wanted.some(row => retiring.has(row.owner)),
+                        ensure(base === state.token && !retiring.has(clock) && !wanted.some(row => retiring.has(row.owner)),
                             'EXPIRED', '关联或来源已有变化，请重新核对。');
                     };
                     const owners = [...new Set(wanted.map(row => row.owner))].filter(owner => sources().includes(owner));
-                    const frame = await (await getProgress()).inspect([id, ...owners], check,
+                    const ids = [...new Set([id, ...owners, clock].filter(Boolean))];
+                    const frame = await (await getProgress()).inspect(ids, check,
                         { floor, matches: stored => stored.token === base });
                     const links = frame.entries.get(id).value.links ?? [];
                     const stored = links.flatMap(link => [link.left, link.right]);
@@ -790,9 +942,11 @@ export async function openSession({ scope, directory, contracts, storage, signal
                         accept: '仅检查这一次', signal: caller });
                     if (ok !== true) return null;
                     await frame.verify();
+                    const time = frame.entries.get(clock);
+                    const now = time?.model.minutes?.(time.value);
                     const tables = new Map(owners.map(owner => {
                         const { model, value } = frame.entries.get(owner);
-                        return [owner, model.references?.(value) ?? []];
+                        return [owner, model.references?.(value, structuredClone(state.preferences?.[owner]?.value ?? {}), 'tool', now) ?? []];
                     }));
                     const items = wanted.map(({ owner, ref }) => {
                         const rows = tables.get(owner)?.filter(row => row.id === ref);
@@ -808,9 +962,11 @@ export async function openSession({ scope, directory, contracts, storage, signal
                 async pick({ floor, signal: caller = control.signal } = {}) {
                     const owners = sources();
                     ensure(owners.length, 'UNAVAILABLE', '本聊天没有已启用且保存过资料的来源。');
-                    const participants = [id, ...owners].map(owner => [owner, access(owner)]);
-                    const matches = record => participants.every(([owner, instance]) =>
-                        record.apps[owner]?.enabled && record.apps[owner].instance === instance && !retiring.has(owner));
+                    const participants = [id, ...owners].map(owner =>
+                        [owner, access(owner), state.preferences?.[owner]?.version]);
+                    const matches = record => participants.every(([owner, instance, version]) =>
+                        record.apps[owner]?.enabled && record.apps[owner].instance === instance && !retiring.has(owner) &&
+                        (owner === id || record.preferences?.[owner]?.version === version));
                     const check = () => {
                         active();
                         checkLive(caller);
@@ -818,8 +974,10 @@ export async function openSession({ scope, directory, contracts, storage, signal
                     };
                     check();
                     const service = await getProgress();
+                    const analyzing = m.permissions.includes('analysis');
                     const result = await service.pick({ owners, receiver: m.name, floor, caller, check, matches,
-                        includeRef: !!m.directoryLinks });
+                        prefs: owner => structuredClone(state.preferences?.[owner]?.value ?? {}),
+                        purpose: analyzing ? 'analysis' : 'tool', includeRef: !!m.directoryLinks || analyzing });
                     if (!result || !openApp) return result;
                     return { ...result, async open(owner) {
                         ensure(result.items.some(item => item.owner === owner), 'DENIED', '只能打开已勾选的来源应用。');
@@ -889,13 +1047,23 @@ export async function openSession({ scope, directory, contracts, storage, signal
                 };
                 const services = await bindServices?.(pkg.manifest, scope, {
                     assertActive: active, signal: control.signal, confirm, session: sessions.get(id),
+                    scanStore: pkg.manifest.permissions.includes('worldbooks') ? scanStore(id, active) : undefined,
                     voiceEpoch: state.voiceEpoch ?? '',
-                    async verifyVoice(caller) {
+                    async verifyVoice(caller = control.signal, targetKey) {
                         active();
-                        const stored = await storage.load(key, caller ?? control.signal);
+                        checkLive(caller);
+                        const stored = await storage.load(key, caller);
                         active();
+                        checkLive(caller);
                         ensure(stored.apps[id]?.instance === instance && stored.apps[id].enabled && !retiring.has(id) &&
                             (stored.voiceEpoch ?? '') === (state.voiceEpoch ?? ''), 'EXPIRED', '本次朗读会话已结束。');
+                        if (targetKey !== undefined) {
+                            const { verifyVoiceTarget } = await import('../host/voice-library.js');
+                            active();
+                            const result = await verifyVoiceTarget(storage, key, targetKey, caller);
+                            active();
+                            return result;
+                        }
                     },
                     settings() {
                         active();
@@ -921,6 +1089,8 @@ export async function openSession({ scope, directory, contracts, storage, signal
                 active();
                 runtime.services = services;
                 const context = sdk(id, runtime);
+                runtime.context = context;
+                runtime.quick = module.quick;
                 const app = pkg.manifest.stores.includes('progress')
                     ? (await getProgress()).activate(id, module, context) : module.activate(context);
                 active();
@@ -1037,35 +1207,87 @@ export async function openSession({ scope, directory, contracts, storage, signal
             noteVisibleCollisions(progressScope);
         }).catch(() => { /* selection is checked again before any use */ });
     }
+    registerBranchReceiver({ scope: progressScope, signal, report, restore: async (file, check) =>
+        (await getProgress()).restore(file, () => { guard(); check(); }, signal) });
     return {
         snapshot, manage, installSelected, setFloorVisible, link, configureLink, revoke,
+        backups() { guard(); return structuredClone(state.progressBackups ?? []); },
+        async protect(action, options) {
+            const result = await (await getProgress()).protect(action, options);
+            guard();
+            return result;
+        },
+        async mountHistory(root, floor, viewSignal) {
+            guard();
+            checkLive(viewSignal);
+            floor?.assertActive();
+            const available = participants();
+            const owner = (available.find(m => state.progress?.owners?.[m.id]) ?? available[0])?.id;
+            ensure(owner, 'UNAVAILABLE', '请先启用一款记录剧情进度的应用。');
+            const instance = access(owner);
+            const ctx = { scratch: {}, signal, assertActive: () => access(owner, instance) };
+            const service = await getProgress();
+            return service.activate(owner, { mountEditor() {} }, ctx).mount(root, {
+                floor, viewSignal, historyOnly: true, historyOwners: () => participants().map(m => m.id),
+            });
+        },
+        async quick(id, action, { floor, signal: caller = signal } = {}) {
+            checkLive(caller);
+            const { runtime } = await load(id);
+            const active = () => {
+                runtime.active();
+                checkLive(caller);
+                floor?.assertActive();
+                ensure(!retiring.has(id), 'EXPIRED', '应用正在停止。');
+            };
+            active();
+            ensure(typeof runtime.quick === 'function' && directory.get(id).manifest.stores.includes('progress'),
+                'UNAVAILABLE', '应用没有此快捷操作。');
+            const view = await (await getProgress()).open(id, runtime.context, { floor, viewSignal: caller });
+            active();
+            const saved = view.read();
+            ensure(!saved.readOnly && !saved.draft, 'DIRTY', '请先到当前进度保存或放弃草稿。');
+            return runtime.quick(action, { view, host: runtime.services?.host, newId: uniqueId, assertActive: active });
+        },
         appearance() { guard(); return structuredClone(state.appearance ?? {}); },
         setAppearance(value) {
             guard();
             const copy = structuredClone(value);
             return serialize(next => { next.appearance = copy; });
         },
-        search, tileData, materials, afterReply,
+        search, tileData, materials, afterReply, turnSummaries, worldScan,
+        canExport() {
+            guard();
+            return !!state.progress || directory.list().some(m => m.shareBackup &&
+                (own(state.data, m.id) || m.backupLibrary && !!state.preferences?.[m.id]?.value));
+        },
         hasPrompts() { guard(); return Object.values(state.apps).some(app => app.enabled && app.prompt); },
         async restoreChat(file) {
             guard();
             const { restoreChat } = await import('../services/transfer.js');
             return restoreChat({ file, scope, current: () => { guard(); return state; },
                 directory, drafts, signal, confirm,
-                save: (values, check) => serialize(next => {
+                save: (values, check, preferences = {}) => serialize(next => {
                     for (const [owner, value] of Object.entries(values)) {
                         const m = directory.get(owner).manifest;
-                        ensure(m.stores.includes('chat') && next.audioPending?.app !== owner, 'DENIED',
+                        ensure(m.shareBackup && m.stores.includes('chat') && next.audioPending?.app !== owner, 'DENIED',
                             '只能恢复未在清除中的普通应用数据。');
                         next.data[owner] = { schema: m.dataVersion, version: (next.data[owner]?.version ?? 0) + 1,
                             value: structuredClone(value) };
                     }
+                    for (const [owner, value] of Object.entries(preferences)) {
+                        const m = directory.get(owner).manifest;
+                        ensure(m.backupLibrary && m.shareBackup && m.stores.includes('chat') && m.permissions.includes('preferences') &&
+                            next.audioPending?.app !== owner, 'DENIED', '当前应用无法恢复预设库。');
+                        (next.preferences ??= {})[owner] = {
+                            version: (next.preferences[owner]?.version ?? 0) + 1, value: structuredClone(value),
+                        };
+                    }
                     return () => {
-                        for (const owner of Object.keys(values)) {
+                        for (const owner of new Set([...Object.keys(values), ...Object.keys(preferences)])) {
                             cancelCalls(c => c.source === owner || c.target === owner);
                             stop(owner);
-                            const draft = drafts.get(owner)?.memory.draft;
-                            if (!draft || draft.dirty === false) drafts.delete(owner);
+                            if (!unfinished(drafts.get(owner)?.memory)) drafts.delete(owner);
                         }
                     };
                 }, check),
@@ -1090,11 +1312,25 @@ export async function openSession({ scope, directory, contracts, storage, signal
         },
         exportData() {
             guard();
-            return { format: 'amin-app-content/1', scope: key, chat: scope.label, data: structuredClone(state.data) };
+            const data = {};
+            for (const m of directory.list()) {
+                if (m.shareBackup && m.stores.includes('chat') && own(state.data, m.id))
+                    data[m.id] = structuredClone(state.data[m.id]);
+            }
+            return { format: 'amin-app-content/1', scope: key, chat: scope.label, data };
         },
         async exportAll() {
             const output = this.exportData();
             const expected = state.token;
+            const { exportLibraries } = await import('../services/transfer.js');
+            guard();
+            ensure(state.token === expected, 'CONFLICT', '导出期间资料已更新，请重试。');
+            try {
+                const libraries = exportLibraries(state);
+                if (Object.keys(libraries).length) output.libraries = libraries;
+            } catch {
+                output.omitted = ['预设库无法核验，已排除。'];
+            }
             if (state.progress) {
                 const raw = await storage.rawProgress(key, signal);
                 guard();
@@ -1103,7 +1339,7 @@ export async function openSession({ scope, directory, contracts, storage, signal
                 if (typeof raw === 'string') {
                     try { belongs = JSON.parse(raw)?.key === key; } catch { /* never export an unscoped record */ }
                 }
-                if (!belongs) output.omitted = ['进度原始记录缺失或无法核实聊天归属，已排除。'];
+                if (!belongs) (output.omitted ??= []).push('进度原始记录缺失或无法核实聊天归属，已排除。');
                 else {
                     const { sha256HexSync } = await import('../services/progress/digest.js');
                     guard();

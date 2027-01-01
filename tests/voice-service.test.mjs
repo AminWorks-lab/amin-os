@@ -319,3 +319,202 @@ test('offline temporary records and retry tokens never follow a shared session t
     await assert.rejects(other.voice.play([], { retryId: result.retryId }));
     assert.equal(other.calls.length, 0);
 });
+
+test('检查本机或远程服务仅读取状态，云端只在确认后测试一次且不保存', async () => {
+    const local = setup(azuma, [() => json(health)]);
+    assert.match(await local.voice.check(), /已就绪/);
+    assert.equal(local.calls[0].url, azuma.url + '/health');
+    assert.equal(local.calls[0].body, undefined);
+    const remote = setup(dxl, [() => json({
+        app: 'mimo-rvc-studio', rvc_model: 'DXL1.pth', key_configured: true, batch_concurrency: 9,
+    })]);
+    assert.match(await remote.voice.check(), /3 段/);
+    assert.equal(remote.calls.length, 1);
+    assert.equal(remote.calls[0].redirect, 'error');
+    assert.doesNotMatch(JSON.stringify(remote.dialogs), /test-secret/);
+    const denied = setup(mimo, [], { confirm: () => false });
+    assert.equal(await denied.voice.check(), undefined);
+    assert.equal(denied.calls.length, 0);
+    const cloud = setup(mimo, [direct]);
+    assert.match(await cloud.voice.check(), /测试音频/);
+    assert.equal(cloud.calls.length, 1);
+    assert.match(cloud.dialogs[0].description, /可能计费/);
+    assert.match(cloud.dialogs[0].preview, /你好，语音测试。/);
+    assert.equal(JSON.parse(cloud.calls[0].body).messages[1].content, '你好，语音测试。');
+    assert.deepEqual(await cloud.voice.history(), []);
+    assert.equal(cloud.tracks.length, 0);
+});
+
+test('仅生成最多并发三段，乱序完成后按原文顺序补失败段，旧重试票据失效', async () => {
+    const list = Array.from({ length: 7 }, (_, i) => ({ ...parts[0], text: '段' + i }));
+    const gates = list.map(() => Promise.withResolvers());
+    let active = 0, peak = 0;
+    const ctx = setup(mimo, gates.map(gate => async () => {
+        peak = Math.max(peak, ++active);
+        try { return await gate.promise; } finally { active--; }
+    }).concat([direct, direct]));
+    const pending = ctx.voice.play(list, { generateOnly: true });
+    const tick = () => new Promise(resolve => setImmediate(resolve));
+    await tick();
+    assert.equal(ctx.calls.length, 3);
+    for (const index of [2, 3, 0, 1, 5, 4, 6]) {
+        gates[index].resolve([0, 2].includes(index) ? json({}) : direct());
+        await tick();
+    }
+    const result = await pending;
+    assert.equal(peak, 3);
+    assert.equal(result.failed, 2);
+    assert.equal((await ctx.voice.history()).length, 5);
+    const retry = await ctx.voice.play([], { retryId: result.retryId });
+    assert.equal(retry.failed, 0);
+    assert.deepEqual(ctx.calls.slice(7).map(call => JSON.parse(call.body).messages[1].content), ['段0', '段2']);
+    assert.match(ctx.dialogs[1].description, /可能已经计费/);
+    await assert.rejects(ctx.voice.play([], { retryId: result.retryId }));
+    assert.equal(ctx.calls.length, 9);
+});
+
+test('仅生成中途停止会撤销排队段，同时中止所有在途请求并丢弃迟到结果', async () => {
+    const deferred = Promise.withResolvers();
+    const ctx = setup(mimo, Array.from({ length: 9 }, () => () => deferred.promise));
+    const pending = ctx.voice.play(Array(9).fill(parts[0]), { generateOnly: true });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(ctx.calls.length, 3);
+    ctx.voice.stop();
+    await pending;
+    assert.ok(ctx.calls.every(call => call.signal.aborted));
+    deferred.resolve(direct());
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(ctx.calls.length, 3);
+    assert.deepEqual(await ctx.voice.history(), []);
+});
+
+test('DXL1 尊重两路上限，Azuma 与边合成边播放保持单路', async () => {
+    const pending = Promise.withResolvers();
+    const list = Array(6).fill(parts[0]);
+    for (const [provider, initial, generateOnly, expected] of [
+        [{ ...dxl, voicePrompt: '预设' }, [
+            () => json({ app: 'mimo-rvc-studio', rvc_model: 'DXL1.pth', key_configured: true, batch_concurrency: 2 }),
+            () => json({ token: 'mock' }),
+        ], true, 2],
+        [azuma, [() => json(health)], true, 1],
+        [mimo, [], false, 1],
+    ]) {
+        const ctx = setup(provider, initial.concat(list.map(() => () => pending.promise)));
+        const task = ctx.voice.play(list, { generateOnly });
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(ctx.calls.length, initial.length + expected);
+        ctx.voice.stop();
+        await task;
+    }
+    pending.resolve(direct());
+});
+
+test('跨聊天管理需单独授权，限同账号，目标令牌与聊天版本绑定，删除再次确认', async () => {
+    const key = (account, suffix) => JSON.stringify([['user', account], 'character', 'same.png', '同名', suffix]);
+    const here = key('one', 'self'), target = key('one', 'other'), outsider = key('two', 'other');
+    const row = { id: 'hidden-id', text: '录音片段', updatedAt: 10, size: 72, volume: .5, rate: 1 };
+    const approved = [false, true, false, true, true];
+    let epoch = 'before', scans = 0, deleted = 0, reads = 0;
+    const dialogs = [];
+    const ctx = setup(null, [], {
+        scopeKey: here, voiceEpoch: '',
+        confirm: dialog => { dialogs.push(dialog); return approved.shift(); },
+        verifyVoice(signal, candidate) {
+            signal.throwIfAborted();
+            if (candidate) { assert.equal(candidate, target); return { voiceEpoch: epoch }; }
+        },
+        library: { otherChats() { scans++; return [here, target, outsider, 'not-a-scope']; } },
+        libraryFor(key, version) {
+            assert.equal(key, target);
+            assert.equal(version, epoch);
+            return {
+                list() { reads++; return [row]; },
+                get(id) { assert.equal(id, row.id); return { ...row, blob: new Blob([new Uint8Array(72)], { type: 'audio/wav' }) }; },
+                remove(id) { assert.equal(id, row.id); deleted++; },
+            };
+        },
+    });
+    const controller = new AbortController();
+    const authorize = () => ctx.voice.otherChats({ signal: controller.signal });
+    assert.equal(await authorize(), undefined);
+    assert.equal(scans, 0);
+    const chats = await authorize();
+    assert.equal(chats.length, 1);
+    assert.equal(reads, 0);
+    await assert.rejects(ctx.voice.otherHistory(outsider));
+    const rows = await ctx.voice.otherHistory(chats[0].id);
+    assert.doesNotMatch(JSON.stringify([rows, chats]), /hidden-id|other|self|user/);
+    await ctx.voice.replayOther(rows[0].id);
+    assert.equal(ctx.tracks.length, 1);
+    assert.equal(ctx.calls.length, 0);
+    assert.equal(await ctx.voice.removeOther(rows[0].id), false);
+    assert.equal(deleted, 0);
+    assert.equal(await ctx.voice.removeOther(rows[0].id), true);
+    assert.match(dialogs[3].preview, /录音片段/);
+    assert.equal(deleted, 1);
+    await assert.rejects(ctx.voice.replayOther(rows[0].id));
+    const [again] = await ctx.voice.otherHistory(chats[0].id);
+    epoch = 'after';
+    await assert.rejects(ctx.voice.removeOther(again.id));
+    assert.equal(deleted, 1);
+    controller.abort();
+    await assert.rejects(ctx.voice.otherHistory(chats[0].id));
+});
+
+test('高增益仅作用于当前服务音频，暂停等待用户激活，结束与取消时释放节点', async () => {
+    const gains = [], nodes = [];
+    let closed = 0, resumed = 0;
+    function node() {
+        const item = { connect() {}, disconnect() { this.disconnected = true; } };
+        nodes.push(item);
+        return item;
+    }
+    class Context {
+        state = 'suspended';
+        createMediaElementSource() { return node(); }
+        createGain() {
+            const gain = { value: 1 };
+            gains.push(gain);
+            return Object.assign(node(), { gain });
+        }
+        async resume() { this.state = 'running'; resumed++; }
+        async close() { closed++; }
+    }
+    const ctx = setup(mimo, [direct, direct], { AudioContext: Context });
+    const list = [{ ...parts[0], volume: 1.5 }, { ...parts[0], volume: .8 }];
+    await ctx.voice.play(list, { onStatus({ phase }) { if (phase === 'paused') ctx.voice.toggle(); } });
+    assert.deepEqual(ctx.tracks.map(t => t.volume), [1, .8]);
+    assert.equal(gains[0].value, 1.5);
+    assert.equal(resumed, 1);
+    assert.equal(closed, 1);
+    assert.ok(nodes.every(n => n.disconnected));
+    const selected = (await ctx.voice.history()).find(row => row.volume === 1.5);
+    await ctx.voice.replay(selected.id, { onStatus({ phase }) { if (phase === 'paused') ctx.voice.stop(); } });
+    assert.equal(closed, 2);
+    assert.equal(ctx.calls.length, 2);
+    assert.equal(ctx.revoked.length, 3);
+});
+
+test('无 Web Audio 时明确降至 100%，超出 200% 则请求前拒绝', async () => {
+    const ctx = setup(mimo, [direct], { AudioContext: null });
+    const messages = [];
+    await ctx.voice.play([{ ...parts[0], volume: 1.5 }], { onStatus: s => messages.push(s.message) });
+    assert.equal(ctx.voice.supportsGain(), false);
+    assert.equal(ctx.tracks[0].volume, 1);
+    assert.ok(messages.some(message => message.includes('100%')));
+    await assert.rejects(ctx.voice.play([{ ...parts[0], volume: 2.1 }]));
+    assert.equal(ctx.calls.length, 1);
+});
+
+test('停止三秒段后停顿不继续合成下一段', async () => {
+    const ctx = setup(mimo, [direct, direct]);
+    const wait = Promise.withResolvers();
+    const pending = ctx.voice.play([{ ...parts[0], pauseMs: 3000 }, ...parts], {
+        onStatus(status) { if (status.message.includes('段后停顿')) wait.resolve(); },
+    });
+    await wait.promise;
+    ctx.voice.stop();
+    await pending;
+    assert.equal(ctx.calls.length, 1);
+    assert.equal(ctx.tracks.length, 1);
+});

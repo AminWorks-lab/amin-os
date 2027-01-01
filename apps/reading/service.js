@@ -101,6 +101,21 @@ export function mountService({ panel, voice, add, button, signal, applied }) {
             });
         }
         const startup = add(local, 'div', 'muted');
+        const tools = add(local, 'div', 'row');
+        const configPage = button(tools, '打开本机配置页', 'open-config', () => {
+            const p = provider.value;
+            if (!['azuma', 'mimo'].includes(p) || remote.checked || url.value !== localURL(p)) return;
+            const origin = localURL(p);
+            const doc = panel.ownerDocument;
+            if (!doc.defaultView.confirm('在新标签页打开本机配置页 ' + origin + '？不会启动程序或传入凭据。')) return;
+            if (signal.aborted) return;
+            const link = doc.createElement('a');
+            link.href = origin + '/';
+            link.target = '_blank';
+            link.rel = 'noopener noreferrer';
+            link.click();
+            info.textContent = '已请求打开 ' + origin + '。若页面未出现，请检查弹窗权限和服务状态。';
+        });
         function reflect() {
             const p = provider.value;
             const dxl = p === 'mimo';
@@ -108,12 +123,14 @@ export function mountService({ panel, voice, add, button, signal, applied }) {
             seedField.hidden = p !== 'azuma';
             remoteField.hidden = ratioField.hidden = !dxl;
             remoteFieldKey.hidden = !dxl || !remote.checked;
+            configPage.hidden = local.hidden || remote.checked || url.value !== localURL(p);
             character.hidden = !dxl && p !== 'mimo-direct';
             direct.hidden = p !== 'mimo-direct';
             volc.hidden = p !== 'volcengine';
             startup.textContent = dxl && remote.checked
                 ? '请在运行 DXL1 的电脑上启动服务，填写该电脑的 HTTPS 地址和远程访问密钥。'
-                : '在电脑上运行模型目录内的「启动试听.cmd」，再用浏览器打开服务地址核对配置。默认地址为 ' + localURL(p) + '。';
+                : '先在服务电脑上运行模型目录内的「启动试听.cmd」。本机配置页仅支持默认地址 ' +
+                    localURL(p) + '。自定义地址请自行在浏览器核对。';
             hint.textContent = {
                 azuma: '本机合成，使用模型自带声线，不支持指定情绪。请先在电脑上启动 Azuma 服务。',
                 mimo: 'DXL1 会把文本交给 MiMo 云端，可能计费。请先在服务所在电脑启动工作室并配置密钥。',
@@ -132,12 +149,38 @@ export function mountService({ panel, voice, add, button, signal, applied }) {
             url.value = remote.checked ? '' : localURL('mimo');
             reflect();
         };
-        url.oninput = () => { key.value = ''; };
+        url.oninput = () => { key.value = ''; reflect(); };
         reflect();
         add(form, 'span', 'muted', '仅应用到当前会话。密钥不回显，每次应用须重填。切换服务会清空凭据。');
         const actions = add(form, 'div', 'row');
         const save = button(actions, '检查并应用', 'configure', () => apply(false), 'primary');
         const reset = button(actions, '恢复已有配置', 'clear-config', () => apply(true));
+        if (voice.check && config.configured) {
+            const cloud = ['mimo-direct', 'volcengine'].includes(config.provider);
+            let checking;
+            const test = button(actions, (cloud ? '测试合成（可能计费）' : '检测连接') +
+                ' · ' + PROVIDERS[config.provider], 'check-service', async () => {
+                if (checking || pending || signal.aborted) return;
+                checking = new AbortController();
+                save.disabled = reset.disabled = test.disabled = true;
+                cancel.hidden = false;
+                info.textContent = '等待确认检测已应用的服务…';
+                try {
+                    const result = await voice.check({ signal: AbortSignal.any([signal, checking.signal]) });
+                    if (!signal.aborted) info.textContent = result || '已取消检测。';
+                } catch (error) {
+                    if (!signal.aborted) info.textContent = error.message || '服务暂不可用。';
+                } finally {
+                    checking = undefined;
+                    save.disabled = reset.disabled = test.disabled = false;
+                    cancel.hidden = true;
+                }
+            });
+            const cancel = button(actions, '停止检测', 'cancel-check', () => checking?.abort());
+            cancel.hidden = true;
+            add(form, 'span', 'muted', '检测使用已应用的配置。修改参数后请先检查并应用。' +
+                (cloud ? '测试只发送示例句和声线设置，不读取朗读稿。' : '仅读取服务状态，不合成。'));
+        }
         function collect() {
             const p = provider.value;
             const config = { provider: p, cloud: {} };

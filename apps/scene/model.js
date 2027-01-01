@@ -200,6 +200,27 @@ export function reminders(v) {
     const p=v.places.find(x=>x.id===v.current);
     return [...(v.clock!==null && v.shareClock?[{id:'clock',title:'剧情时间',text:stamp(v)}]:[]),...(p?.share?[reference(p)]:[])];
 }
+
+export function personOverview(v, personId, prefs) {
+    validate(v);
+    const visible = new Map(v.places.filter(p => p.share).map(p => [p.id,p]));
+    const current = visible.get(v.current), rows = [];
+    if (current) rows.push({
+        ref: 'place:' + current.id, kind: 'scene', title: current.name, subject: current.people,
+        text: [reference(current).text,v.shareClock && v.clock!==null && stamp(v)]
+            .filter(Boolean).join('\n') || current.name,
+    });
+    const schedule = forecasts(v);
+    for (const [i,plan] of v.plans.entries()) {
+        const place = visible.get(plan.place);
+        if (!plan.enabled || !place) continue;
+        const status = !v.shareClock || v.clock===null ? '计划' : schedule[i].active ? '计划时段内' : '计划时段外';
+        const days = plan.days.length ? plan.days.map(d => '星期'+v.calendar.weekdays[d]).join('、') : '每天';
+        rows.push({ ref:'plan:'+plan.id, kind:'plan', title:plan.person+' · '+place.name, subject:plan.person,
+            text:[days, timeText(plan.start)+' – '+timeText(plan.end), status].join(' · ') });
+    }
+    return rows;
+}
 export function summary(v) {return [v.places.find(p=>p.id===v.current)?.name || '未进入场景',stamp(v)].join(' · ');}
 export function restoreNote(before,after) {
     const pending=due(after);
@@ -219,13 +240,35 @@ const labels = {description:'描述',people:'确认在场',weather:'天气',obje
 export function targets(v,prefs) {
     validate(v);
     const locked=new Set(prefs?.locked??[]);
-    return v.places.filter(p=>p.id===v.current && !locked.has(p.id)).flatMap(p=>Object.entries(labels).map(([key,title])=>({
+    const result=v.places.filter(p=>p.id===v.current && !locked.has(p.id)).flatMap(p=>Object.entries(labels).map(([key,title])=>({
         id:p.id+':'+key,title:p.name+' · '+title,kind:'text',value:p[key]
     })));
+    const current=v.places.find(p=>p.id===v.current);
+    const choices=v.places.filter(p=>!locked.has(p.id) && v.places.filter(q=>q.name.trim()===p.name.trim()).length===1)
+        .map(p=>p.name);
+    if (!locked.has('scene:enter') && (!current || choices.includes(current.name)) && choices.some(name=>name!==current?.name))
+        result.push({id:'scene:enter',title:'切换场景',kind:'choice',value:current?.name??'',choices,manualOnly:true,
+            hint:'仅在确实抵达时填写可选的场景原名，例如“候车室”。只切换场景，不移动地图，需手动确认。'});
+    if (v.clock!==null && !locked.has('scene:advance')) result.push({
+        id:'scene:advance',title:'本轮推进分钟',kind:'text',value:'0',manualOnly:true,
+        hint:'当前时间 '+stamp(v)+'。仅填写本轮新增的正整数分钟，例如 10。不要写绝对时间。需手动确认。',
+    });
+    return result;
 }
 export function applyTarget(v,edit,prefs) {
     const t=targets(v,prefs).find(x=>x.id===edit?.id);
     need(t && t.value===edit.before && text(edit.after),'场景已变化、锁定或建议格式不正确。');
+    if (t.manualOnly) need(!edit.auto && !edit.background,'时钟与场景切换需要手动确认。');
+    if (edit.id==='scene:advance') {
+        need(/^[1-9]\d{0,7}$/.test(edit.after),'推进时间须为正整数分钟。');
+        return advance(v,Number(edit.after),'本轮手动核对');
+    }
+    if (edit.id==='scene:enter') {
+        need(t.choices.includes(edit.after) && edit.after!==edit.before,'目的场景不可用、重名或已经在此。');
+        const place=v.places.find(p=>p.name===edit.after);
+        need(!due(v).some(e=>e.place===place.id),'目标场景仍有到期的离场变化，请先到场景面板核对。');
+        return enter(v,place.id);
+    }
     const next=structuredClone(v);
     next.places.find(x=>x.id===next.current)[edit.id.split(':').at(-1)]=edit.after;
     validate(next);

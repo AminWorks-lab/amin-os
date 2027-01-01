@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { setImmediate as tick } from 'node:timers/promises';
 import { activate } from '../apps/linkage/index.js';
+import { recoverEvents } from '../apps/linkage/recovery.js';
 import { evaluate, requestFor, fieldsOf, sourceOf, selectedActions, literalStatus } from '../apps/linkage/analysis.js';
 import { bindServices, watchTavern } from '../host/tavern.js';
 import { selection } from '../host/selection.js';
@@ -109,6 +110,50 @@ async function purchaseContext(text = reply) {
     const parse = (...events) => evaluate(output(...events), source, fields, tx);
     return { env, tx, fields, source, parse };
 }
+
+test('联动取回 · 只限完整事件，截断或坏项不拆单，同句扣款须复核，取消和换候选不写账', async () => {
+    const { env,tx,fields,source }=await purchaseContext();
+    const valid=event(amount,[buy],{reason:'检查“车票”中的 ]}, {" 与 \\ 引号'});
+    const mixed=event(amount,[buy,{field:'F99',after:'5'}]);
+    const prefix=output(mixed,valid,event('不存在的付款。')).slice(0,-2);
+    const raw=prefix+',{"reason":"截断在 \\" 中间';
+    assert.throws(()=>evaluate(raw,source,fields,tx),/完整的 JSON/);
+    const job=recoverEvents(raw,source,fields,tx);
+    assert.deepEqual(job.events.map(row=>row.originalIndex),[2]);
+    assert.equal(job.events[0].selected,false);
+    assert.equal(job.notes.length,3);
+    assert.match(job.notes.join(' '),/第 1 个事件.*第 2 项变化.*第 3 个事件.*末尾不完整/);
+    assert.throws(()=>job.selected(),/没有选中/);
+    job.events[0].selected=true;
+    const { commands,balances }=job.selected();
+    assert.deepEqual(balances,['70.00']);
+    assert.equal(commands.length,1);
+    assert.equal(commands[0].method,'purchase');
+    const duplicate=recoverEvents(output(valid,valid),source,fields,tx);
+    duplicate.events.forEach(event=>event.selected=true);
+    assert.throws(()=>duplicate.selected(),/重复/);
+    env.permit=false;
+    assert.equal(await tx.commit(commands),false);
+    assert.equal(env.read(I).accounts[0].balance,10000);
+    env.permit=true;
+    env.swipe(1);
+    assert.throws(()=>job.selected(),{code:'EXPIRED'});
+    env.swipe(0);
+    assert.equal(env.read(I).accounts[0].balance,10000);
+    assert.equal(env.sent.length,0);
+});
+
+test('联动取回 · 不从错误根、未闭合事件、夹杂指令和超限结果中猜测内容',async()=>{
+    const {env,tx,fields,source}=await purchaseContext();
+    const good=output(event());
+    for(const raw of [good.slice(0,-3), '其他内容'+good,good+'{}',good.slice(0,-1)+',"commands":[]}',
+        '{"events":['+JSON.stringify(event())+'}}',output(...Array(41).fill(event())),
+        output(event(amount,[buy],{reason:'长'.repeat(401)})),output(event(amount,[buy],{reason:''})),
+        good+' '.repeat(120000)]){
+        assert.throws(()=>recoverEvents(raw,source,fields,tx));
+    }
+    assert.equal(env.read(I).accounts[0].balance,10000);
+});
 
 test('联动 · 请求只包括勾选字段和相邻输入，拒绝未完成或超长正文', async () => {
     const { env, fields, source } = await purchaseContext();
@@ -278,6 +323,120 @@ async function grant(env, mode = 'auto', includeUser = false) {
 const setCount = '行程 · 人数=3';
 const countResult = output(event(setCount, [{ field: 'F1', after: '3' }], { reason: '第三人已到' }));
 const people = env => env.read(S).groups[0].fields[0].value;
+
+const floorAt = index => ({ index, assertActive() {} });
+
+test('楼层变更 · 引文只从当前候选重取，收支与入库一起撤销，取消及旧页二次点击均不补写', async () => {
+    const { env, tx, parse } = await purchaseContext();
+    await tx.commit(selectedActions(parse(event())).commands, '支付和取票');
+    const summary = await env.session.turnSummaries(), detail = summary.detail(floorAt(1));
+    assert.match(summary.labels.get(1), /重生成沿用楼前/);
+    assert.match(summary.reminder(), /背包与账本/);
+    assert.equal(detail.latest, true);
+    assert.equal(detail.canUndo, true);
+    assert.deepEqual(detail.versions[0].quotes, [amount]);
+    assert.equal(detail.versions[0].title, '支付和取票');
+    assert.match(detail.versions[0].compare().detail, /车票/);
+    assert.doesNotMatch(detail.versions[0].compare().detail, /行程|机密附件/);
+    env.permit = false;
+    const snapshot = env.raw;
+    assert.equal(await detail.apply('undo'), false);
+    assert.equal(env.raw, snapshot);
+    env.permit = true;
+    env.lost = true;
+    assert.equal(await detail.apply('undo'), true);
+    assert.deepEqual(env.read(I), wallet);
+    await assert.rejects(detail.apply('undo'), { code: 'EXPIRED' });
+    const undone = await env.session.turnSummaries();
+    assert.equal(undone.reminder(), '');
+    assert.equal(undone.detail(floorAt(1)).rewind, false);
+    env.swipe(1);
+    assert.throws(undone.reminder.bind(undone, null), { code: 'EXPIRED' });
+    await env.open();
+    const sibling = await env.session.turnSummaries();
+    assert.equal(sibling.labels.get(1), undefined);
+    assert.throws(() => sibling.detail(floorAt(1)), { code: 'EXPIRED' });
+});
+
+test('楼层变更 · 旧楼禁止直接撤销，编辑了前文、换候选、卸载或撤权时原变更失效', async () => {
+    const { env, tx, parse } = await purchaseContext();
+    await tx.commit(selectedActions(parse(event())).commands);
+    const summary = await env.session.turnSummaries();
+    const original = summary.detail(floorAt(1));
+    const prior = summary.detail(floorAt(0));
+    assert.equal(prior.latest, false);
+    await assert.rejects(prior.apply('undo'), { code: 'READ_ONLY' });
+    await assert.rejects(prior.apply('rewind'), { code: 'READ_ONLY' });
+    env.chat[0].mes += '将原文改变';
+    assert.throws(() => original.versions[0].compare(), { code: 'EXPIRED' });
+    await assert.rejects(original.apply('rewind'), { code: 'EXPIRED' });
+    const changed = await (await env.open()).turnSummaries();
+    assert.equal(changed.labels.size, 0);
+    env.chat[0].mes = '别带入机密附件';
+    await env.open();
+    const restored = await env.session.turnSummaries();
+    await env.session.manage(I, 'disable');
+    assert.throws(() => restored.detail(floorAt(1)), { code: 'EXPIRED' });
+    assert.equal((await env.session.turnSummaries()).labels.has(1), false);
+    assert.equal(env.read(I).accounts[0].balance, 7000);
+});
+
+test('楼层变更 · 明确允许审核时只给出待审项，撤权即失效，切回不重发', async () => {
+    const env = environment(setCount);
+    env.response = countResult;
+    await grant(env, 'review');
+    const session = await env.open(true);
+    await session.afterReply();
+    const summary = await session.turnSummaries();
+    assert.match(summary.labels.get(1), /待核对/);
+    const { review } = summary.detail(floorAt(1));
+    assert.equal(review.id, L);
+    assert.equal(review.events[0].quote, setCount);
+    assert.equal(people(env), '2');
+    assert.equal(env.sent.length, 1);
+    await session.revoke(L, 'analysis');
+    assert.throws(() => summary.detail(floorAt(1)), { code: 'EXPIRED' });
+    assert.equal((await session.turnSummaries()).labels.has(1), false);
+    await (await env.open()).afterReply();
+    assert.equal(env.sent.length, 1);
+});
+
+test('楼层变更 · 自动分析被截断时完整单项只进入待核对，不能自动应用，即使已授权明文赋值',async()=>{
+    const env=environment(setCount);
+    env.response=countResult.slice(0,-2)+',{"quote":"';
+    await grant(env);
+    const session=await env.open(true);
+    await session.afterReply();
+    assert.equal(people(env),'2');
+    const summary=await session.turnSummaries();
+    assert.match(summary.labels.get(1),/待核对/);
+    assert.equal(summary.detail(floorAt(1)).review.events[0].quote,setCount);
+    await session.revoke(L,'analysis');
+    assert.throws(()=>summary.detail(floorAt(1)),{code:'EXPIRED'});
+    assert.equal(people(env),'2');
+});
+
+test('楼层变更 · 已授权的单字段自动保存留下楼层入口，确认期间换候选拒绝整轮撤回', async () => {
+    const env = environment(setCount);
+    env.response = countResult;
+    await grant(env);
+    const session = await env.open(true);
+    await session.afterReply();
+    assert.equal(people(env), '3');
+    const detail = (await session.turnSummaries()).detail(floorAt(1));
+    assert.match(detail.versions[0].title, /授权/);
+    let resolve;
+    env.permit = new Promise(done => { resolve = done; });
+    const pending = detail.apply('rewind');
+    await tick();
+    assert.match(env.requests.at(-1).title, /撤销本楼全部变化/);
+    env.swipe(1);
+    resolve(true);
+    await assert.rejects(pending, { code: 'EXPIRED' });
+    assert.equal(people(env), '2');
+    env.swipe(0);
+    assert.equal(people(env), '3');
+});
 
 test('联动 · 完成事件与后台加载间静默切候选、换对象、改用户输入均不能分析其他内容', async () => {
     for (const change of [

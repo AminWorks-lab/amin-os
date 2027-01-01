@@ -1,13 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createWorldbooks } from '../host/worldbooks.js';
-import { manager, editBook, share, parseShare, rules, filterRows } from '../apps/worldbooks/model.js';
+import { manager, editBook, share, parseShare, rules, filterRows, shelfProfiles, updateShelf, readingList } from '../apps/worldbooks/model.js';
 import { activate } from '../apps/worldbooks/index.js';
 
 const key = JSON.stringify(['file', '旅行']);
 const combo = { name: '昼', books: [{ name: '旅行', key, id: 'stable', global: true,
     entries: [{ uid: '0', enabled: false }, { uid: '1', enabled: true }] }] };
-function room() {
+function room({shelf,username='甲',avatar='a.png',chat='1'}={}) {
     const life = new AbortController();
     const state = { calls: 0, confirmations: [], agree: true };
     const control = enabled => ({ enabled, revision: 'v1', operation: null });
@@ -44,7 +44,10 @@ function room() {
         readPreviewWorld: async () => structuredClone(book), loadWorldInfo() { assert.fail('禁止调用会自动保存的加载器'); },
     };
     const runtime = { assertActive: () => life.signal.throwIfAborted(), signal: life.signal, store, scratch: {} };
-    const host = createWorldbooks({ ...runtime, scope: { label: '甲' }, context: () => ctx,
+    ctx.characters[0].avatar=avatar;
+    const host = createWorldbooks({ ...runtime, scope: { label: '甲',
+        key:JSON.stringify([['user',username],'character',avatar,chat,'identity-'+chat]) }, context: () => ctx,
+        shelfStorage:()=>({getItem:key=>shelf.get(key)??null,setItem:(key,value)=>shelf.set(key,value),removeItem:key=>shelf.delete(key)}),
         confirm: async dialog => { state.confirmations.push(dialog); state.onConfirm?.(); return state.agree; } });
     runtime.host = { worldbooks: host };
     return { life, ctx, state, book, host, runtime, store, model: manager(runtime) };
@@ -67,6 +70,65 @@ test('不完整宿主采用只读视图，区分绑定、全局、其他，按�
     assert.match(changes[1], /灯塔.*开 → 关/);
     await assert.rejects(model.change(combo), /只读/);
     assert.equal(state.calls, 0);
+});
+
+test('角色组合只共享本机同账号和头像文件，跨聊需显式取用，群聊或换角不可读写',async()=>{
+    const shelf=new Map();
+    const a=room({shelf}),b=room({shelf,chat:'2'});
+    const item=structuredClone(combo);item.books[0].picked=['1'];
+    const raw=updateShelf(null,item);
+    a.host.writeShelf(null,raw);
+    assert.doesNotMatch(raw,/stable|picked|operation|灯塔|held|paused/);
+    assert.deepEqual(shelfProfiles(b.host.readShelf()),[parseShare(share(item))]);
+    assert.deepEqual(b.model.snapshot().profiles,[]);
+    assert.equal(b.state.calls,0);
+    assert.equal(room({shelf,username:'乙'}).host.readShelf(),null);
+    assert.equal(room({shelf,avatar:'other.png'}).host.readShelf(),null);
+    assert.throws(()=>b.host.writeShelf(null,raw),/重新读取/);
+    a.ctx.groupId=0;
+    assert.throws(()=>a.host.readShelf(),/单聊/);
+    a.ctx.groupId=null;a.ctx.characters[0].avatar='new.png';
+    assert.throws(()=>a.host.writeShelf(raw,null),/单聊/);
+    b.host.writeShelf(raw,updateShelf(raw,item,true));
+    assert.equal(shelf.size,0);
+});
+
+test('只读宿主清单保留原件，暂停、改用临时和撤销后恢复固定清单',async()=>{
+    const {ctx,host,state,model,runtime}=room();
+    delete ctx.aminWorldbookTransactionsV1;
+    const book=await host.read(key),plan=parseShare(share(combo));
+    const project=()=>readingList(model.snapshot(),book);
+    await model.trial(plan);
+    assert.deepEqual(project().rows.map(r=>r.enabled),[false,true]);
+    assert.equal(project().global,true);
+    await model.suspend();assert.equal(project(),null);
+    await model.suspend();await model.promote();
+    plan.books[0].entries=[{uid:'missing',enabled:false}];
+    await model.trial(plan);
+    assert.equal(project().missing,1);
+    assert.deepEqual(project().rows.map(r=>r.enabled),[true,false]);
+    await model.withdraw();
+    assert.deepEqual(readingList(manager(runtime).snapshot(),book).rows.map(r=>r.enabled),[false,true]);
+    await model.withdraw();
+    assert.equal(project(),null);
+    assert.deepEqual(await host.read(key),book);assert.equal(state.calls,0);
+    assert.doesNotMatch(JSON.stringify(model.snapshot()),/灯塔|末班车/);
+});
+
+test('改回相同值、无回执或缺失事务接口不能转为永久，清除本地记录不回写',async()=>{
+    const {ctx,model,book,state}=room();
+    await model.change(combo);
+    book.entries[0].revision='outer';
+    await assert.rejects(model.keep(1),/变化/);
+    delete ctx.aminWorldbookTransactionsV1;
+    await assert.rejects(model.keep(0),/不能转为永久/);
+    assert.equal(model.snapshot().held.length,3);
+    await model.forget(1);assert.equal(model.snapshot().held.length,2);
+    assert.equal(state.calls,1);
+    const other=room();
+    other.state.afterWrite=()=>{other.book.global.operation=null;};
+    await assert.rejects(other.model.change(combo),/读回/);
+    await assert.rejects(other.model.keep(1),/不能转为永久/);
 });
 
 test('群聊只列实际成员绑定，不继承单聊写权限，内嵌书不写回', async () => {
@@ -179,7 +241,8 @@ test('写后聊天切换只保留原聊天待核对记录，无法在另一个�
 });
 
 test('只读页面打开、筛选、批量选择后保存，重开勾选仍在', async () => {
-    const { ctx, runtime, store } = room();
+    const shelf=new Map();
+    const { ctx, runtime, store } = room({shelf});
     delete ctx.aminWorldbookTransactionsV1;
     const ids = new Map();
     const doc = { defaultView: { confirm: () => true }, createElement(tag) {
@@ -206,6 +269,17 @@ test('只读页面打开、筛选、批量选择后保存，重开勾选仍在',
     await get('all-only').onclick();
     await get('save').onclick();
     assert.deepEqual(store.value.profiles[0].books[0].entries.map(e => e.enabled), [true, false]);
+    await get('save-shelf').onclick();
+    assert.equal(shelf.size,1);
+    await get('trial').onclick();
+    assert.match(get('excerpt').value,/灯塔/);
+    assert.doesNotMatch(get('excerpt').value,/末班车/);
+    await get('promote').onclick();
+    assert.equal(store.value.local.name,'常用组合');
+    await get('new').onclick();await get('read-shelf').onclick();await get('take-0').onclick();
+    assert.equal(runtime.scratch.draft.value.name,'常用组合');
+    assert.equal(runtime.scratch.draft.value.books[0].picked,undefined);
+    delete runtime.scratch.draft;
     await open();
     assert.equal(get('pick-0').checked, true);
     assert.equal(get('apply'), undefined);

@@ -114,6 +114,21 @@ export function references(v) {
         ...v.accounts.map(a => ({ id: a.id, title: title(a), text: amount(a.balance) + ' ' + a.unit })),
     ];
 }
+
+// Only project fields already visible to manual reference tools. Ownership
+// changes are checked by the permission service before returning a saved link.
+export function personOverview(v, personId, prefs) {
+    validate(v);
+    const rows = new Map(references(v, prefs).map(row => [row.id, row]));
+    function project(item, kind) {
+        const row = rows.get(item.id);
+        return row ? [{ ref: item.id, subject: item.owner, kind, title: row.title, text: row.text }] : [];
+    }
+    return [
+        ...v.items.flatMap(item => project(item, item.worn && item.quantity > 0 ? 'worn' : 'item')),
+        ...v.accounts.flatMap(account => project(account, 'account')),
+    ];
+}
 export function describe(v) {
     const lock = it => it.locked ? '（联动锁定）' : '';
     return [summary(v), ...v.items.map(it => title(it) + ' × ' + it.quantity + lock(it) + '\n' +

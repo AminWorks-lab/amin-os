@@ -106,6 +106,26 @@ test('时限只看剧情分钟，授权场景分钟可阻止过期提醒，刷�
     assert.throws(() => launch(b,s,use(s,{ rule:'不同规则' }),'three'), /快照/);
 });
 
+test('桌面搜索和磁贴按较晚剧情分钟核对时限，到期不再显示记录或计入统计', async () => {
+    const { searchEntries, tiles } = await import('../apps/effects/model.js');
+    const timed = skill({ duration:'20' });
+    const library = { ...prefs, skills:[timed] };
+    const data = launch(advance(empty(),5), timed, use(timed), 'rec');
+    const snapshot = structuredClone(data);
+    for (const [value, now, active] of [
+        [data, undefined, true], [data, 24, true], [data, 25, false], [data, 30, false],
+        [advance(data,25), 12, false], [advance(data,25), undefined, false],
+    ]) {
+        for (const rows of [searchEntries(value,library,now), tiles(value,library,now)]) {
+            assert.equal(rows.some(r => r.id === 'rec'), active);
+            assert.ok(rows.some(r => r.id === 'skill:skill'));
+        }
+        const count = tiles(value,library,now).find(r => r.id === 'effects:active');
+        assert.equal(count.text, (active ? 1 : 0) + ' 条可见生效记录');
+    }
+    assert.deepEqual(data, snapshot);
+});
+
 test('叠层、暂停前到期周期、结算重验与分割不复制消耗', () => {
     const s = skill({ policy:'stack', cap:'2', duration:'40' });
     const a = launch(advance(empty(),0),s,use(s),'one',charge);
@@ -133,4 +153,46 @@ test('叠层、暂停前到期周期、结算重验与分割不复制消耗', ()
     assert.equal(pending(split,100)[0].amount,'-6');
     assert.equal(settle(split,pending(split,100),100).clock,100);
     assert.equal(pending(paused)[0].cycles,2);
+});
+
+test('搜索和磁贴分别投影能力与生效记录，隐藏、已删和失效不外露',async()=>{
+    const { searchEntries,tiles } = await import('../apps/effects/model.js');
+    const visible = skill({group:'g'});
+    const value = active();
+    const prefs={ ...defaults(),groups:[{id:'g',name:'夜行'}],skills:[visible,
+        skill({id:'other',name:'隐藏项',hidden:true}),skill({id:'old',name:'已删项',deleted:true})] };
+    const search=searchEntries(value,prefs), cards=tiles(value,prefs);
+    assert.deepEqual(search.map(r=>r.id),['skill:skill','record']);
+    assert.match(search[0].text,/夜行[\s\S]*原始/);
+    assert.doesNotMatch(JSON.stringify(cards),/原始|只能看清近处|隐藏项|已删项/);
+    assert.match(cards.find(r=>r.id==='effects:active').text,/1 条/);
+    assert.equal(searchEntries(maintain(value,'record','pause'),prefs).length,1);
+    assert.equal(references(value).length,1);
+    visible.hidden=true;
+    assert.deepEqual(searchEntries(value,prefs),[]);
+    assert.doesNotMatch(JSON.stringify(tiles(value,prefs)),/灯火|甲板/);
+    assert.equal(value.effects[0].skill.hidden,false);
+    visible.hidden=false;
+    visible.deleted=true;
+    assert.deepEqual(searchEntries(value,prefs),[]);
+});
+
+test('固定检定回执按完整 ID 记账，结束或移除不能复用，旧版存档仍可读', async()=>{
+    const dice = await import('../apps/dice/model.js');
+    const rolls = dice.empty();
+    for (const id of ['sharedprefix-a','sharedprefix-b']) rolls.rolls.push(dice.makeRoll(rolls,{mode:'dnd'},id,()=>14,1));
+    const [first,second]=dice.blocks(rolls);
+    assert.equal(first.text,second.text);
+    const act=(state,block,id)=>launch(state,skill(),use(skill(),{ command:block.text }),id,null,[block]);
+    const old=empty();
+    const a=act(old,first,'rec');
+    assert.equal(validate(old),true);
+    assert.equal(validate(a),true);
+    assert.throws(()=>act(a,first,'dupe'),/重复/);
+    assert.throws(()=>act(maintain(a,'rec','remove'),first,'removed'),/重复/);
+    assert.equal(act(a,second,'another').effects.length,2);
+    assert.throws(()=>validate({...a,checks:[...a.checks,...a.checks]}),/重复/);
+    assert.throws(()=>validate({...a,checks:[{rollId:'',effectId:'rec'}]}));
+    assert.deepEqual(mapText(a,x=>x).checks,a.checks);
+    assert.equal(act(old,first,'sibling').effects.length,1);
 });

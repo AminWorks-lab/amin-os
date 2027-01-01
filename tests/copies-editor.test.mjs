@@ -4,6 +4,7 @@ import { mountEditor } from '../apps/copies/index.js';
 import { copyOf, describe, empty, modified, sourcesOf, summary, validate, targets, reminders, replacements,
     references, applyTarget } from '../apps/copies/model.js';
 import { composePrompt } from '../host/prompts.js';
+import { sha256HexSync } from '../services/progress/digest.js';
 
 const character = { id: 'card-a', kind: 'character', title: '阿远', text: '在等车。', source: '角色卡 · A' };
 const world = { id: 'timetable', kind: 'world', title: '车次', text: '末班车 21:00', source: '书 · 交通' };
@@ -258,6 +259,135 @@ test('确认后复核来源期间关页、取消或继续编辑，旧结果不�
         assert.equal(ui.updates.length, mode === 'newer' ? 1 : 0);
         assert.equal(ui.warnings.length, mode === 'newer' ? 1 : 0);
     }
+});
+
+const scopeOf = key => ({key:sha256HexSync(key),head:1,version:'progress',digest:sha256HexSync});
+
+test('单副本停供不关闭正文或提议，不随重新分区、读档或复制规则丢失', async () => {
+    const preferences = preferenceStore();
+    const ui = editor({value:{items:[roleCard(),{...roleCard(),id:'other'}]}, extra:{preferences}});
+    await ui.click('structure-0');
+    const old = structuredClone(ui.value);
+    ui.tick('share-0',false);
+    ui.tick('send-0');
+    ui.tick('propose-0');
+    ui.tick('natural-0');
+    await ui.click('save-rules-0');
+    const prefs = preferences.read().value;
+    assert.equal(references(ui.value,prefs).length,1);
+    assert.equal(references(ui.value,prefs)[0].id,'other');
+    assert.equal(references(ui.value).length,2);
+    assert.equal(reminders(ui.value,prefs).length,1);
+    assert.equal(targets(ui.value,prefs).length,2);
+    await ui.click('unstructure-0');
+    assert.equal(ui.get('share-0').checked,false);
+    assert.equal(references(ui.value,prefs).length,1);
+    await ui.click('structure-0');
+    assert.equal(ui.get('share-0').checked,false);
+    assert.equal(references(old,prefs).length,1);
+    ui.tick('share-0');
+    await ui.click('save-rules-0');
+    assert.equal(references(ui.value,preferences.read().value).length,2);
+});
+
+test('两份副本分别保留待核对 AI 结果，不泄漏建议或署名，切候选不串，重开后重新选取并核对原署名', async () => {
+    const preferences = preferenceStore();
+    const extra = {preferences,draftScope:scopeOf('A'),host:{generate:async prompt => JSON.stringify([
+        {id:0,before:'海风',after:prompt.includes('第一份') ? '未采用甲' : '未采用乙',by:'伪造',reason:'单独理由'},
+    ])}};
+    const ui = editor({value:{items:[roleCard(),{...roleCard(),id:'other'}]},extra});
+    for (const i of [0,1]) {
+        const card = ui.get('card-' + i);
+        card.open = true;
+        card.ontoggle();
+        await ui.click('structure-' + i);
+        ui.input('by-' + i,'用户指定');
+        ui.input('request-' + i,i === 0 ? '第一份' : '第二份');
+        await ui.click('generate-' + i);
+        assert.equal(ui.value.items[i].pending,undefined);
+        await ui.click('keep-result-' + i);
+        assert.equal(ui.value.items[i].pending.by,'用户指定');
+        assert.equal(ui.value.items[i].text,roleCard().text);
+    }
+    const value = JSON.parse(JSON.stringify(ui.value));
+    assert.equal(validate(value),true);
+    assert.equal(preferences.read().version,0);
+    assert.equal(value.items[0].pending.result[0].after,'未采用甲');
+    assert.equal(value.items[1].pending.result[0].after,'未采用乙');
+    assert.doesNotMatch(JSON.stringify(value),/伪造|第一份|第二份/);
+    assert.doesNotMatch(JSON.stringify([references(value),describe(value),summary(value)]),/未采用|用户指定|单独理由/);
+    const hidden = editor({value,extra:{...extra,draftScope:scopeOf('B')}});
+    assert.equal(hidden.get('pending-0'),undefined);
+    const reopened = editor({value,extra});
+    await reopened.click('resume-0');
+    assert.match(reopened.warnings.at(-1).text,/勾选/);
+    reopened.tick('resume-field-0-0');
+    await reopened.click('resume-0');
+    assert.match(reopened.warnings.at(-1).text,/署名/);
+    reopened.input('by-0','用户指定');
+    await reopened.click('resume-0');
+    assert.match(value.items[0].text,/未采用甲/);
+    assert.equal(value.items[0].pending,undefined);
+    assert.equal(value.items[1].pending.result[0].after,'未采用乙');
+    assert.equal(value.items[1].text,roleCard().text);
+});
+
+test('过时结果和含一次性参考的保留结果只读，不持久化其他工具的正文或授权，确认期间撤权不改资料', async () => {
+    for (const mode of ['reference','changed','revoke','late','cancel']) {
+        const preferences = preferenceStore();
+        const extra = {preferences,draftScope:scopeOf('A'),host:{
+            generate:async () => '[{"id":0,"before":"海风","after":"未采纳"}]',
+        },references:{pick:async () => ({
+            items:[{title:'来源',text:'不落盘的材料'}],assertActive() {},verify:async () => {},
+        })}};
+        const ui = editor({value:{items:[roleCard()]},extra,confirm:() => mode !== 'cancel' || !ui.get('keep-result-0')});
+        await ui.click('structure-0');
+        if (mode === 'reference') await ui.click('pick-0');
+        ui.input('request-0','不落盘的要求');
+        await ui.click('generate-0');
+        await ui.click('keep-result-0');
+        const value = structuredClone(ui.value);
+        if (mode === 'cancel') { assert.equal(value.items[0].pending,undefined); continue; }
+        assert.doesNotMatch(JSON.stringify(value),/不落盘/);
+        if (mode === 'changed') value.items[0].title = '改过';
+        if (mode === 'revoke') await preferences.write({},0);
+        const restored = editor({value,extra,confirm:async () => {
+            if (mode === 'late') await preferences.write({},0);
+            return true;
+        }});
+        assert.ok(restored.get('pending-0'));
+        if (mode === 'late') {
+            restored.tick('resume-field-0-0');
+            await restored.click('resume-0');
+        } else {
+            assert.equal(restored.get('resume-0'),undefined);
+            await restored.click('discard-result-0');
+            assert.equal(value.items[0].pending,undefined);
+        }
+        assert.equal(value.items[0].text,roleCard().text);
+    }
+});
+
+test('保留新面板只存核对过的标题正文，损坏记录拒绝，重开后采用需要单独确认', async () => {
+    const extra = {draftScope:scopeOf('A'),host:{
+        generate:async () => '{"title":"车站","text":"天气：晴","by":"模型冒名"}',
+    }};
+    const ui = editor({value:{items:[{...manual}]},extra});
+    ui.input('request-0','整理');
+    await ui.click('generate-0');
+    await ui.click('keep-result-0');
+    const value = structuredClone(ui.value);
+    assert.equal(validate(value),true);
+    assert.doesNotMatch(JSON.stringify(value),/模型冒名/);
+    const bad = structuredClone(value);
+    bad.items[0].pending.result.grant = true;
+    assert.throws(() => validate(bad),/待核对/);
+    const restored = editor({value,extra});
+    await restored.click('resume-new-0');
+    assert.equal(restored.dialogs.length,1);
+    assert.equal(value.items[0].text,'天气：晴');
+    assert.equal(value.items[0].pending,undefined);
+    assert.equal(validate(value),true);
 });
 
 test('世界书人物单条摘录保留书和条目身份，授权只影响所选分区，刷新后只替换正确的世界书段', async () => {

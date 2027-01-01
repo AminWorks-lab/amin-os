@@ -30,6 +30,12 @@ export function validateRecord(record, key) {
         !number(record.revision) || (record.revision ? !id(record.token) : record.token !== '') ||
         !object(record.apps) || !object(record.data) || !object(record.grants)) throw corrupt();
     json(record);
+    const backups = record.progressBackups;
+    if (backups !== undefined && (!Array.isArray(backups) || backups.length > 3 ||
+        !backups.every(row => object(row) && id(row.id) && number(row.when) && number(row.bytes) &&
+            number(row.pins) && typeof row.digest === 'string' && /^[a-f0-9]{64}$/u.test(row.digest) &&
+            Array.isArray(row.owners) && row.owners.length && row.owners.every(packageId)) ||
+        new Set(backups.map(row => row.id)).size !== backups.length)) throw corrupt();
     if (own(record, 'appearance') && !object(record.appearance)) throw corrupt();
     if (own(record, 'voiceEpoch') && !id(record.voiceEpoch)) throw corrupt();
     if (own(record, 'audioPending')) {
@@ -51,9 +57,18 @@ export function validateRecord(record, key) {
         if (!packageId(app) || !object(value) || !id(value.instance) || typeof value.enabled !== 'boolean' ||
             (own(value, 'floorVisible') && typeof value.floorVisible !== 'boolean') ||
             (own(value, 'prompt') && (value.prompt !== true || !value.enabled))) throw corrupt();
+        if (own(value, 'scan')) {
+            const scan = value.scan, name = s => typeof s === 'string' && !!s.trim() && s.length <= 512 && !/[\x00-\x1f]/u.test(s);
+            if (!value.enabled || !object(scan) || !id(scan.id) || !name(scan.name) || !id(scan.at) ||
+                !Number.isFinite(Date.parse(scan.at)) || !Array.isArray(scan.rows) || !scan.rows.length || scan.rows.length > 1000 ||
+                scan.rows.some(row => !object(row) || !name(row.world) || !name(row.uid) || typeof row.enabled !== 'boolean' ||
+                    typeof row.stamp !== 'string' || !/^[0-9a-f]{64}$/u.test(row.stamp)) ||
+                new Set(scan.rows.map(row => JSON.stringify([row.world, row.uid]))).size !== scan.rows.length) throw corrupt();
+        }
         if (own(value, 'analysis')) {
             const rule = value.analysis;
             if (!value.enabled || !object(rule) || !id(rule.id) || typeof rule.includeUser !== 'boolean' ||
+                (own(rule, 'limit') && (!number(rule.limit) || rule.limit < 1000 || rule.limit > 78000)) ||
                 typeof rule.route !== 'string' || !/^[0-9a-f]{64}$/u.test(rule.stamp) ||
                 !Array.isArray(rule.fields) || !rule.fields.length || rule.fields.length > 120 ||
                 rule.fields.some(f => !object(f) || !packageId(f.owner) || !id(f.instance) ||
@@ -146,12 +161,15 @@ export function createStorage({ factory = globalThis.indexedDB, name = 'amin-os-
             signal?.addEventListener('abort', cancel, { once: true });
             tx.onabort = () => {
                 detach();
-                reject(error || (signal?.aborted
+                reject(error || (tx.error?.name === 'QuotaExceededError'
+                    ? failure('QUOTA', '本机存储空间不足，未保存本次修改。请腾出空间后重试。') : signal?.aborted
                     ? failure('EXPIRED', '原聊天已离开。')
                     : failure('STORAGE', '本机存储未确认写入，请检查可用空间后重试。')));
             };
             tx.oncomplete = () => { detach(); resolve(result); };
             const sideKey = ['progress', key];
+            const vaultKey = ['progress-backups', key];
+            const vault = progress?.backups ? store.get(vaultKey) : null;
             const prior = progress ? store.get(sideKey) : null;
             const get = store.get(key);
             get.onsuccess = () => {
@@ -161,8 +179,14 @@ export function createStorage({ factory = globalThis.indexedDB, name = 'amin-os-
                     if (!change) return;
                     if (prior) ensure(prior.result === progress.previous, 'CONFLICT',
                         '进度内容已变化，本次修改没有覆盖原版本。请重新载入核对。');
+                    if (vault) ensure(sameBackups(vault.result ?? [], progress.backups.previous), 'CONFLICT',
+                        '近期备份已发生变化，请重读后再试。');
                     const next = change(result);
-                    if (progress) {
+                    if (vault && !progress.backups.verifyOnly) {
+                        if (progress.backups.records.length) store.put(progress.backups.records, vaultKey);
+                        else store.delete(vaultKey);
+                    }
+                    if (progress && progress.raw !== progress.previous) {
                         if (progress.raw === undefined) store.delete(sideKey);
                         else store.put(progress.raw, sideKey);
                     }
@@ -180,12 +204,19 @@ export function createStorage({ factory = globalThis.indexedDB, name = 'amin-os-
     return {
         raw: (key, signal) => transaction(key, null, signal),
         rawProgress: (key, signal) => transaction(['progress', key], null, signal),
+        rawBackups: (key, signal) => transaction(['progress-backups', key], null, signal),
         async load(key, signal) {
             const stored = await transaction(key, null, signal);
             return stored === undefined ? emptyRecord(key) : validateRecord(stored, key);
         },
         commit(previous, next, guard, signal, progress) {
-            ensure(!!progress === (JSON.stringify(previous.progress) !== JSON.stringify(next.progress)),
+            const same = (a,b) => JSON.stringify(a) === JSON.stringify(b);
+            const vault = progress?.backups;
+            ensure((vault ? same(next.progressBackups, vault.index) && vault.records.length === vault.index.length &&
+                (!vault.verifyOnly || sameBackups(vault.previous, vault.records)) :
+                same(previous.progressBackups, next.progressBackups)) &&
+                (!!progress === (!same(previous.progress, next.progress) || !!vault)) &&
+                (!vault || !same(previous.progress, next.progress) || progress.previous === progress.raw),
                 'BAD_REVISION', '进度和保存索引必须一起提交。');
             return transaction(previous.key, stored => {
                 checkCommit(previous, next, stored);
@@ -201,4 +232,14 @@ export function createStorage({ factory = globalThis.indexedDB, name = 'amin-os-
             else slot.cancel?.();
         },
     };
+}
+
+// Compare the large JSON strings directly. Escaping 3 x 12 MiB twice inside
+// the IDB transaction would create several additional full-size copies.
+export function sameBackups(a, b) {
+    return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((item, i) => {
+        if (!object(item) || !object(b[i])) return false;
+        const { raw, ...meta } = item, { raw: other, ...rest } = b[i];
+        return raw === other && JSON.stringify(meta) === JSON.stringify(rest);
+    });
 }

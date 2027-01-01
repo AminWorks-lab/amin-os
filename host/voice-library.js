@@ -1,6 +1,36 @@
 // V2 adds a per-chat generation without re-keying the existing metadata or
 // blobs. Every operation checks it in the same transaction as its data access.
 const database = 'amin-os-platform-voice-v1';
+
+function chatIdentity(key) {
+    try {
+        const data = JSON.parse(key);
+        if (!Array.isArray(data) || data.length !== 5 || JSON.stringify(data) !== key) return;
+        const [user, type, owner, chat, integrity] = data;
+        if (!Array.isArray(user) || user.length !== 2 || !['profile', 'user'].includes(user[0]) ||
+            !['character', 'group'].includes(type) || ![user[1], owner, chat, integrity].every(s =>
+                typeof s === 'string' && s.trim())) return;
+        return { user: JSON.stringify(user), label: (type === 'group' ? '群聊 ' : '角色 ') + owner + ' · ' + chat };
+    } catch { /* Ignore malformed keys from interrupted imports. */ }
+}
+
+export function otherChatLabel(current, key) {
+    const target = chatIdentity(key);
+    if (!target || key === current || target.user !== chatIdentity(current)?.user) return null;
+    return target.label;
+}
+
+// Called by the core only after checking that the requesting app instance
+// is still enabled. Never pass the target chat's settings to that app.
+export async function verifyVoiceTarget(storage, current, key, signal) {
+    signal?.throwIfAborted();
+    if (!otherChatLabel(current, key)) throw expired();
+    const stored = await storage.load(key, signal);
+    signal?.throwIfAborted();
+    if (stored.key !== key || stored.audioPending || typeof (stored.voiceEpoch ?? '') !== 'string')
+        throw expired();
+    return { voiceEpoch: stored.voiceEpoch ?? '' };
+}
 const expired = () => Object.assign(Error('本聊天的音频库已清除，请重新载入。'), { code: 'VOICE_EXPIRED' });
 const timeout = () => Object.assign(Error('音频库响应超时，请关闭其他旧版窗口后重试。'), { code: 'VOICE_TIMEOUT' });
 
@@ -100,6 +130,15 @@ export function createVoiceLibrary(scopeKey, factory = globalThis.indexedDB, ran
         } finally { db.close(); }
     }
     return {
+        // Enumerate only keys belonging to the same account. Do not fetch
+        // another chat's text or blobs until the user chooses that chat.
+        otherChats: signal => transaction(false, signal, entries => {
+            const identity = chatIdentity(scopeKey);
+            if (!identity) throw expired();
+            const prefix = '[' + identity.user + ',';
+            const query = entries.getAllKeys(ranges.bound([prefix], [prefix + '\uffff']));
+            return () => [...new Set(query.result.map(key => key[0]))].filter(key => otherChatLabel(scopeKey, key));
+        }),
         verify: signal => transaction(false, signal, () => {}),
         list: signal => transaction(false, signal, entries => {
             const query = entries.getAll(range());

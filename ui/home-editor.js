@@ -1,12 +1,29 @@
 import { icon } from './icons.js';
 import { editLive } from './home-live.js';
+import { editCollections } from './home-groups.js';
+import { placementEditor } from './home-layout.js';
+import { editMedia, tileImages, tileImageLimit } from './home-media.js';
+import { editTileLooks } from './home-tile-editor.js';
+import { baseStyle, styleFields, masks, finishes, tileOpacity, tones } from './home-window.js';
+import { editFloorTools } from './quick-actions.js';
 import { themes, layouts, scales, backdrops, tileSizes, colors, tileLimit,
     arrangeApps, readDesktop, reorder, visual } from './home.js';
 
 export function editDesktop(ui, { items, draft, preview, accept, cancel, session, signal }) {
     const { content, document, element, box, button, picture, label } = ui;
+    const jump = element('select','desk-jump'), panels = [];
+    jump.dataset.testid = 'desktop-jump';
+    jump.setAttribute('aria-label','跳到设置分区');
+    jump.append(element('option','','整理桌面'));
+    jump.onchange = () => {
+        const panel = panels[jump.selectedIndex-1];
+        jump.selectedIndex = 0;
+        panel?.scrollIntoView({block:'start'});
+    };
     const section = name => {
         const panel = box('panel stack desk-section');
+        panels.push(panel);
+        jump.append(element('option','',name));
         panel.append(element('h3', '', name));
         content.append(panel);
         return panel;
@@ -27,13 +44,15 @@ export function editDesktop(ui, { items, draft, preview, accept, cancel, session
     };
     const edit = (key, value) => { draft[key] = value; preview(draft); };
     const row = box('row desk-edit-bar');
+    let placement;
     const save = button('desktop-save', '保存', async node => {
+        if (placement && !placement.validate()) return;
         const controls = [...content.querySelectorAll('button, input, select')].filter(item => !item.disabled);
         for (const control of controls) control.disabled = true;
-        try { await accept(readDesktop(draft, items)); }
+        try { await media.commit(readDesktop(draft, items), accept); }
         finally { if (node.isConnected) for (const control of controls) control.disabled = false; }
     }, 'primary', 'check');
-    row.append(element('h2', 'stretch', '整理桌面'), button('desktop-cancel', '取消', cancel, 'quiet'), save);
+    row.append(jump, button('desktop-cancel', '取消', cancel, 'quiet'), save);
     content.append(row);
     const style = section('本聊天外观');
     const scaleLabels = Object.fromEntries(scales.map(n => [n, n + '%']));
@@ -50,17 +69,33 @@ export function editDesktop(ui, { items, draft, preview, accept, cancel, session
             select('主题', 'desktop-theme', themes, draft.theme, value => edit('theme', value)),
             select('文字大小', 'desktop-zoom', scaleLabels, draft.zoom, value => edit('zoom', Number(value))),
             select('排列', 'desktop-layout', layouts, draft.layout, value => edit('layout', value)),
-            select('桌面背景', 'desktop-backdrop', backdrops, draft.backdrop, value => edit('backdrop', value)));
+            select('桌面背景', 'desktop-backdrop', backdrops, draft.backdrop, value => edit('backdrop', value)),
+            ...styleFields(select,draft,edit));
     }
     const controls = box('row');
     controls.append(wide, box('spacer'), button('reset-style', '恢复外观', () => {
         const value = readDesktop({}, items);
-        Object.assign(draft, { theme: value.theme, wide: value.wide, backdrop: value.backdrop, zoom: value.zoom });
+        Object.assign(draft, baseStyle, { theme: value.theme, wide: value.wide, backdrop: value.backdrop, zoom: value.zoom,
+            mask:value.mask, tileOpacity:value.tileOpacity, finish:value.finish, motionPaused:false });
         drawOptions();
+        drawFinish();
         preview(draft);
     }, 'quiet'));
     drawOptions();
     style.append(grid, controls);
+    const background = section('背景与磁贴质感'), finish = box('desk-options');
+    function drawFinish() {
+        finish.replaceChildren(
+            select('磁贴质感','desktop-finish',finishes,draft.finish,value=>edit('finish',value)),
+            select('磁贴不透明度','desktop-tile-opacity',tileOpacity,draft.tileOpacity,value=>edit('tileOpacity',Number(value))),
+            select('背景遮罩','desktop-mask',masks,draft.mask,value=>edit('mask',Number(value))),
+            select('进入桌面时','desktop-motion',{play:'播放动效',pause:'暂停动效'},draft.motionPaused?'pause':'play',
+                value=>{ draft.motionPaused = value==='pause'; }));
+    }
+    drawFinish();
+    background.append(finish);
+    const media = editMedia(ui,draft,background,signal,save,session.appearance());
+    const refreshLooks = editTileLooks(ui,draft,items,section,select,signal,save);
     const floor = section('消息旁的按钮');
     const floorOptions = box('desk-options');
     floorOptions.append(
@@ -74,7 +109,14 @@ export function editDesktop(ui, { items, draft, preview, accept, cancel, session
     toggle.checked = draft.latestOnly;
     toggle.onchange = () => { draft.latestOnly = toggle.checked; };
     latest.append(toggle, label('只在最新一条非系统消息下显示'));
-    floor.append(floorOptions, latest, element('p', 'muted', '常用优先，其余按桌面排序。可在应用中心单独隐藏。'));
+    const saves = element('label','check'), showSaves = element('input');
+    showSaves.type = 'checkbox';
+    showSaves.dataset.testid = 'desktop-floor-saves';
+    showSaves.checked = draft.floorSaves !== false;
+    showSaves.onchange = () => { draft.floorSaves = showSaves.checked; };
+    saves.append(showSaves, label('最新楼显示存档与历史'));
+    floor.append(floorOptions, latest, saves, element('p', 'muted', '应用入口可在应用中心单独隐藏。'));
+    editFloorTools(ui,floor,draft,items);
     const available = () => arrangeApps(items, draft).apps;
     if (!available().length) {
         content.append(element('p', 'muted', '启用应用后可以在这里调整顺序和常用入口。'));
@@ -101,6 +143,7 @@ export function editDesktop(ui, { items, draft, preview, accept, cancel, session
         floor.append(details);
     }
     editLive(ui, session, draft, items, section, select, signal, () => save.disabled);
+    editCollections(ui, draft, available(), section);
     const sort = section('排序与常用');
     const positions = box('desk-positions');
     const status = element('p', 'muted');
@@ -199,56 +242,78 @@ export function editDesktop(ui, { items, draft, preview, accept, cancel, session
     function chooseLocal() {
         const value = draft.overrides[selected] || { theme: '', zoom: null };
         const update = (key, next) => {
-            value[key] = next;
-            if (value.theme || value.zoom) draft.overrides[selected] = value;
+            if (next === undefined) delete value[key];
+            else value[key] = next;
+            if (value.theme || value.zoom || Object.keys(baseStyle).some(name=>value[name]!==undefined)) draft.overrides[selected] = value;
             else delete draft.overrides[selected];
         };
         local.replaceChildren(
             select('主题', 'app-theme', { '': '跟随桌面', ...themes }, value.theme, choice => update('theme', choice)),
-            select('文字大小', 'app-zoom', { '': '跟随桌面', ...scaleLabels }, value.zoom ?? '', choice => update('zoom', Number(choice) || null)));
+            select('文字大小', 'app-zoom', { '': '跟随桌面', ...scaleLabels }, value.zoom ?? '', choice => update('zoom', Number(choice) || null)),
+            ...styleFields(select,value,update,true));
     }
     overrides.append(select('选择应用', 'style-app', options, selected, id => { selected = id; chooseLocal(); }), local,
         button('reset-app-style', '恢复跟随桌面', () => { delete draft.overrides[selected]; chooseLocal(); }, 'quiet'));
     chooseLocal();
 
     const custom = section('快捷方式');
+    placement = placementEditor(ui,draft,select,custom,renderCards);
     const cards = box('stack');
     const undo = [];
     const add = button('shortcut-add', '添加快捷方式', () => {
-        draft.tiles.push({id: selected, label: '', color: '', size: 'normal'});
+        draft.tiles.push({id: selected, label: '', color: '', size: 'normal', tone:'normal', iconColor:'', look:{}});
         renderCards();
         cards.lastElementChild?.querySelector('select')?.focus();
     }, 'quiet', 'add');
     const restore = button('shortcut-undo', '撤销删除', () => {
+        const prior = undo.at(-1);
+        if (prior && tileImages({ ...draft, tiles:[...draft.tiles,prior.tile] }).size > tileImageLimit) {
+            throw Error('恢复此入口会超出图片上限。请先移除一张磁贴图片，再撤销删除。');
+        }
         const removed = undo.pop();
         if (removed) draft.tiles.splice(removed.index, 0, removed.tile);
         renderCards();
     }, 'quiet');
     function renderCards() {
+        placement.draw();
+        refreshLooks?.();
         add.disabled = draft.tiles.length >= tileLimit;
         restore.disabled = !undo.length || add.disabled;
         cards.replaceChildren();
         draft.tiles.forEach((tile, i) => {
-            if (!Object.hasOwn(options, tile.id)) return;
             const card = box('desk-options shortcut-card');
+            card.dataset.slot = String(i);
+            const targets = Object.hasOwn(options,tile.id) ? options :
+                { ...options, [tile.id]: items.find(item=>item.id===tile.id)?.name + '（未启用）' };
+            card.append(element('h3','shortcut-heading','入口 ' + (i+1)));
             const name = element('label', 'field'), text = element('input');
             text.type = 'text';
             text.maxLength = 32;
             text.value = tile.label;
             text.dataset.testid = 'shortcut-name-' + i;
             text.placeholder = '跟随应用名称';
-            text.oninput = () => { tile.label = text.value; };
+            text.oninput = () => { tile.label = text.value; placement.draw(); };
+            text.onchange = () => refreshLooks?.();
             name.append(label('名称'), text);
             const duplicate = button('shortcut-copy-' + i, '复制', () => {
-                draft.tiles.splice(i+1, 0, { ...tile });
+                const copy = { ...tile, look:{...tile.look} };
+                delete copy.row;
+                delete copy.column;
+                draft.tiles.splice(i+1, 0, copy);
                 renderCards();
             });
             duplicate.disabled = add.disabled;
-            card.append(select('打开应用', 'shortcut-app-' + i, options, tile.id, id => { tile.id = id; }), name,
-                select('底色', 'shortcut-color-' + i, {'': '跟随应用', ...colors}, tile.color, value => { tile.color = value; }),
-                select('尺寸', 'shortcut-size-' + i, tileSizes, tile.size, value => { tile.size = value; }),
+            const update = key => value => { tile[key] = value; refreshLooks?.(); };
+            card.append(select('打开应用', 'shortcut-app-' + i, targets, tile.id, update('id')), name,
+                select('底色预设', 'shortcut-color-' + i, {'': '跟随应用', ...colors}, tile.color, update('color')),
+                select('尺寸', 'shortcut-size-' + i, tileSizes, tile.size, value => { tile.size = value; placement.draw(); refreshLooks?.(); }),
+                select('文字预设', 'shortcut-tone-' + i, tones, tile.tone, update('tone')),
+                select('图标预设', 'shortcut-icon-' + i, {'':'跟随底色',...colors}, tile.iconColor, update('iconColor')),
+                ...placement.fields(tile,i),
+                button('shortcut-look-'+i, '调整本块外观', () => refreshLooks?.(tile),'quiet'),
                 duplicate, button('shortcut-remove-' + i, '删除入口', () => {
                     undo.push({ tile: draft.tiles.splice(i, 1)[0], index: i });
+                    if (undo.length>tileLimit) undo.shift();
                     renderCards();
                 }, 'danger-text'));
             cards.append(card);

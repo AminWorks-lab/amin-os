@@ -467,10 +467,55 @@ def repair(page):
     print('PASS L12 模拟模型坏结果定位、原文与手改分开、换字段阻止重定向、修正后仅预览不记账')
 
 
+def recover(page):
+    tid = page.get_by_test_id
+    click = lambda name: tid(name).click()
+    open_room(page)
+    app(page, 'linkage')
+    click('link-start')
+    click('consent-yes')
+    tid('link-filter').fill('钱包')
+    click('link-all')
+    page.get_by_text('本次补充说明或粘贴分析结果', exact=True).click()
+    valid = {'quote': '我花了30元买了一张船票。', 'reason': '旅费', 'changes': [
+        {'field': 'F1', 'purchase': {'amount': '30.00', 'quantity': 1, 'item': '船票'}}]}
+    bad = {'quote': '林岚在钟楼旁等我。', 'reason': '另一件事', 'changes': [{'field': 'F99', 'after': '5'}]}
+    raw = json.dumps({'events': [bad, valid]}, ensure_ascii=False)[:-2] + ',{"quote":"还没写完'
+    tid('link-json').fill(raw)
+    click('link-paste')
+    expect(tid('link-notice')).to_contain_text('不是完整的 JSON')
+    click('link-recover')
+    expect(tid('link-recovery')).to_contain_text('取回 1 个完整事件')
+    expect(tid('link-recovery')).to_contain_text('第 1 个事件整项跳过')
+    expect(tid('link-recovery')).to_contain_text('末尾不完整')
+    expect(tid('link-event-0')).not_to_be_checked()
+    expect(tid('link-save')).to_be_disabled()
+    click('link-recovery-back')
+    expect(tid('link-json')).to_have_value(raw)
+    click('link-recover')
+    tid('link-event-0').check()
+    expect(tid('link-totals')).to_contain_text('70.00')
+    click('link-save')
+    click('consent-cancel')
+    expect(tid('link-event-0')).to_be_checked()
+    click('link-save')
+    click('consent-yes')
+    expect(tid('link-notice')).to_contain_text('一起保存')
+    app(page, 'inventory')
+    click('inventory-tab-accounts')
+    expect(tid('inventory-account-0')).to_contain_text('70.00 元')
+    print('PASS L16 截断和坏事件只取完整部分，返回修正、默认不选、取消后确认，付款一次')
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--screenshots', action='store_true')
-    parser.add_argument('--case', default='all', choices=['all', 'harbor', 'smoke', 'desktop', 'init', 'permissions', 'panels','onboarding','repair'])
+    desktop_checks = {'desktop': ('desktop', 'L07'), 'appearance': ('desktop-appearance', 'L13'),
+                      'compact': ('desktop-appearance', 'L14'), 'empty': ('desktop-onboarding', 'L15'),
+                      'tiles': ('desktop-tiles', 'L17'), 'phone': ('desktop-tiles', 'L18'),
+                      'large': ('desktop-tiles', 'L19')}
+    parser.add_argument('--case', default='all', choices=['all', 'harbor', 'smoke', *desktop_checks, 'init',
+                                                         'permissions', 'panels', 'onboarding', 'repair', 'recover'])
     parser.add_argument('--browser', default='C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe')
     args = parser.parse_args()
     errors = []
@@ -479,10 +524,13 @@ def main():
             args=['--mute-audio', '--disable-extensions', '--disable-background-networking', '--disable-sync'])
         try:
             for case, width in [('harbor', 1440), ('smoke', 360), ('desktop', 1366),
-                                ('init', 1366), ('permissions', 1000), ('panels', 1440), ('onboarding', 360), ('repair', 1440)]:
+                                ('init', 1366), ('permissions', 1000), ('panels', 1440), ('onboarding', 360), ('repair', 1440),
+                                ('appearance', 1366), ('compact', 320), ('empty', 360), ('recover', 1440),
+                                ('tiles', 1366), ('phone', 320), ('large', 3840)]:
                 if args.case not in ('all', case):
                     continue
-                context = browser.new_context(offline=True, viewport={'width': width, 'height': 920})
+                height = {'phone': 620, 'large': 2160}.get(case, 920)
+                context = browser.new_context(offline=True, viewport={'width': width, 'height': height})
                 context.add_init_script(base['SPEECH'])
                 context.set_default_timeout(5000)
                 for pattern in ['https://**/*', 'http://**/*']:
@@ -498,11 +546,12 @@ def main():
                         smoke(page, args.screenshots)
                     elif case in ('init', 'permissions', 'panels'):
                         {'init': initialize, 'permissions': verify_permissions, 'panels': panels}[case](page)
-                    elif case in ('onboarding', 'repair'):
-                        {'onboarding': onboarding, 'repair': repair}[case](page)
+                    elif case in ('onboarding', 'repair', 'recover'):
+                        {'onboarding': onboarding, 'repair': repair, 'recover': recover}[case](page)
                     else:
-                        result = page.evaluate((ROOT / 'tests/desktop-browser.mjs').read_text(encoding='utf8'))
-                        print('PASS L07', result)
+                        module, label = desktop_checks[case]
+                        result = page.evaluate((ROOT / ('tests/' + module + '-browser.mjs')).read_text(encoding='utf8'))
+                        print('PASS', label, result)
                     assert not errors, errors
                 except Exception:
                     print(case, page.locator('#example-error').text_content(), errors)

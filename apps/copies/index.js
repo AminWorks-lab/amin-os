@@ -1,6 +1,6 @@
 import { copyOf, kinds, modified, sourcesOf, subject } from './model.js';
 import { createSheet } from './tree.js';
-import { ruleFor, roles } from './rules.js';
+import { privateCopies, ruleFor, roles } from './rules.js';
 import { panel } from './panel.js';
 
 const sameSource = (item, row) => item.origin.source === row.source &&
@@ -15,8 +15,13 @@ export function mountEditor(root, options) {
     if (signal.aborted) return () => {};
     const requests = new AbortController();
     const doc = root.ownerDocument, items = value.items;
-    const remembered = !readOnly && preferences?.read()?.value?.focus;
-    const first = items.find(item => item.id === remembered) || items[0];
+    const jump = options.focusId;
+    if (jump) options.assertActive?.();
+    const settings = preferences?.read()?.value;
+    const remembered = !readOnly && settings?.focus;
+    const linked = jump && privateCopies(settings)?.has(jump) === false &&
+        (options.saved ?? value).items.some(item => item.id === jump) && items.find(item => item.id === jump);
+    const first = jump ? linked : items.find(item => item.id === remembered) || items[0];
     const expanded = new Set(first ? [first.id] : []);
     let disposed = false, edition = 0, renderId = 0, searchId = 0, pending = false;
     let connected = root.isConnected === true;
@@ -311,6 +316,9 @@ export function mountEditor(root, options) {
         const prefs = preferences?.read()?.value;
         const current = () => live() && mount === renderId;
         cards.replaceChildren();
+        if (mount === 1 && jump && !linked) {
+            add(cards, 'p', '该副本已不存在或不再允许从桌面查看，请重新选择。', 'notice', 'missing-focus');
+        }
         if (!items.length) add(cards, 'p', '暂无角色或世界资料。', 'muted');
         items.forEach((item, i) => {
             const type = item.sheet && item.kind === 'world' && item.origin
@@ -320,7 +328,9 @@ export function mountEditor(root, options) {
             const body = add(card, 'div', undefined, 'stack');
             let title, text, restore, hint;
             function refresh() {
-                summary.textContent = type + ' · ' + nameOf(item) + (modified(item) ? ' · 已改动' : '');
+                const pending = item.pending && item.pending.key === options.draftScope?.key;
+                summary.textContent = type + ' · ' + nameOf(item) + (modified(item) ? ' · 已改动' : '') +
+                    (pending ? ' · 有待核对结果' : '');
                 if (hint) {
                     const changes = ['title', 'text'].filter(key => item[key] !== item.baseline[key]);
                     hint.textContent = changes.length ? changes.map(key => key === 'title' ? '名称' : '正文').join('和') +
@@ -387,6 +397,10 @@ export function mountEditor(root, options) {
             };
             refresh();
             if (card.open) draw();
+            if (mount === 1 && item === linked) {
+                const marker = add(summary, 'span', '已定位', 'badge', 'focus');
+                marker.scrollIntoView?.({ block: 'center' });
+            }
             if (item === focus) title?.focus();
         });
     }

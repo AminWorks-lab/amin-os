@@ -11,6 +11,11 @@ class Element {
         this.style = {};
         this.attributes = {};
         this.label = '';
+        this.classList = { toggle: (name, enabled) => {
+            const names = new Set((this.className ?? '').split(/\s+/u).filter(Boolean));
+            if (enabled) names.add(name); else names.delete(name);
+            this.className = [...names].join(' ');
+        } };
     }
     set textContent(value) { this.replaceChildren(); this.label = String(value); }
     get textContent() { return this.label + this.children.map(n => n.textContent).join(''); }

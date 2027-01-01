@@ -4,9 +4,18 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { createDirectory } from '../core/directory.js';
 import { emptyRecord } from '../core/storage.js';
 import { openSession } from '../core/session.js';
+import { catalog } from '../catalog.js';
 
 const root = new URL('../', import.meta.url);
 const read = path => readFileSync(new URL(path, root), 'utf8');
+
+test('扩展、安装包和各内置应用使用同一版本，示例页面从实际运行的扩展读取版本', () => {
+    const { version } = JSON.parse(read('manifest.json'));
+    assert.equal(JSON.parse(read('package.json')).version, version);
+    assert.ok(catalog.length && catalog.every(item => item.manifest.version === version));
+    assert.ok(read('preview.js').includes('globalThis.AminOSPlatform.version'));
+    assert.ok(read('README.md').includes('AminOS-platform-' + version + '-preview.html'));
+});
 
 // The empty system must have no dependency on running either current app.
 test('完全空目录也能打开，既不登记身份也不产生业务数据', async () => {
@@ -48,7 +57,10 @@ test('启动静态依赖止于目录和通用宿主服务，应用代码与语�
 });
 
 test('应用无法通过静态导入穿透到其他应用或旧插件，内核和桌面没有写死业务包名', () => {
-    const paths = readdirSync(root, { recursive: true }).map(name => name.replaceAll('\\', '/'));
+    // Walk only runtime sources. An isolated host can create/delete staging
+    // files under dist while this check runs, and large archives are private.
+    const paths = ['apps', 'core', 'host', 'ui'].flatMap(dir =>
+        readdirSync(new URL(dir + '/', root), { recursive: true }).map(name => dir + '/' + name.replaceAll('\\', '/')));
     for (const path of paths.filter(path => path.endsWith('.js'))) {
         if (/^(core|ui|host)\//.test(path)) {
             assert.doesNotMatch(read(path), /\bamin\.(?:writing|reading)\b/, path);

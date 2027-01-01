@@ -1,5 +1,6 @@
 import { ensure, failure, object, own, packageId, uniqueId } from '../../core/guard.js';
 import { sha256HexSync } from './digest.js';
+import { archiveOwner, compactHistory, historyValue, validateBlocks } from './history-blocks.js';
 
 const cap = 12 * 1024 * 1024;
 const size = text => new TextEncoder().encode(text).length;
@@ -8,6 +9,24 @@ const id = value => typeof value === 'string' && !!value.trim() && value.length 
 const validNote = text => typeof text === 'string' && text.length <= 500 && !text.includes('\0');
 const index = (ref, end, min = -1) => Number.isInteger(ref) && min <= ref && ref < end;
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+export const retentionChoices = [0, 5, 10, 20, 50];
+
+// These lightweight pointers are separate from pins and the revision graph.
+// Dropping a pointer never retires an active branch or an undo dependency.
+function capture(graph) {
+    const limit = graph.retention ?? 10;
+    if (limit) graph.autoPoints = [graph.changes.length - 1, ...(graph.autoPoints ?? [])].slice(0, limit);
+}
+
+export function setRetention(previous, limit) {
+    ensure(retentionChoices.includes(limit), 'RETENTION', '检查点保留数量无效。');
+    ensure((previous.retention ?? 10) !== limit, 'UNCHANGED', '自动记录设置未改变。');
+    const graph = structuredClone(previous);
+    graph.retention = limit;
+    graph.autoPoints = (graph.autoPoints ?? []).slice(0, limit);
+    graph.revision++;
+    return graph;
+}
 
 function integrity(condition) {
     if (!condition) throw failure('PROGRESS_CORRUPT', '进度记录不完整或归属不符。原记录已保留，请先导出核对。');
@@ -56,7 +75,7 @@ export function parts(graph, revision) {
 }
 
 function unpack(graph, item, model) {
-    if (item.packed === undefined) return item.value;
+    if (item.packed === undefined) return historyValue(graph, item);
     integrity(item.packed === 1 && typeof model.mapText === 'function');
     let length = 0;
     return model.mapText(item.value, ref => {
@@ -107,6 +126,11 @@ function validateGraph(graph, key, models) {
     integrity(object(graph) && graph.format === 1 && graph.key === key &&
         Number.isSafeInteger(graph.revision) && graph.revision >= 0 && object(graph.owners) &&
         [graph.nodes, graph.changes, graph.values, graph.pins].every(Array.isArray) && graph.nodes.length > 0);
+    integrity(graph.retention === undefined || retentionChoices.includes(graph.retention));
+    if (graph.autoPoints !== undefined) integrity(Array.isArray(graph.autoPoints) &&
+        graph.autoPoints.length <= (graph.retention ?? 10) && graph.autoPoints.every((v, i, all) =>
+            index(v, graph.changes.length, 0) && (!i || v < all[i - 1]) &&
+            ['edit', 'batch'].includes(graph.changes[v]?.action)));
     for (const [owner, schema] of Object.entries(graph.owners)) {
         integrity(packageId(owner) && Number.isSafeInteger(schema) && schema > 0);
         const model = models.get(owner);
@@ -133,6 +157,7 @@ function validateGraph(graph, key, models) {
             integrity(object(part) && packageId(part.owner) && own(graph.owners, part.owner) && typeof part.text === 'string');
         }
     }
+    validateBlocks(graph, integrity);
     for (const item of graph.values) {
         if (item === null) continue; // Content explicitly erased after uninstall.
         integrity(object(item) && packageId(item.owner) && own(graph.owners, item.owner));
@@ -211,7 +236,11 @@ function validateGraph(graph, key, models) {
 function receipt(graph, raw) {
     const owners = {};
     for (const [name, schema] of Object.entries(graph.owners)) owners[name] = { schema, bytes: 0 };
-    for (const item of graph.values) if (item) owners[item.owner].bytes += size(JSON.stringify(item.value));
+    for (const item of graph.values) if (item) {
+        owners[item.owner].bytes += size(JSON.stringify(item.value));
+        if (item.blocks) owners[item.owner].bytes += size(JSON.stringify(item.blocks));
+    }
+    for (const block of graph.historyBlocks ?? []) owners[block.owner].bytes += size(JSON.stringify(block.rows));
     for (const part of graph.texts ?? []) if (part) owners[part.owner].bytes += size(JSON.stringify(part.text));
     return { format: 1, revision: graph.revision, digest: sha256HexSync(raw), bytes: size(raw),
         pins: graph.pins.length, owners };
@@ -250,12 +279,13 @@ function valueRef(graph, owner, value, model) {
         known.set(text, slot);
         return slot;
     }) : value;
-    const serial = JSON.stringify(stored);
-    const ref = graph.values.findIndex(item => item?.owner === owner && !!item.packed === packed &&
-        JSON.stringify(item.value) === serial);
-    if (ref !== -1) return ref;
     const item = { owner, value: structuredClone(stored) };
     if (packed) item.packed = 1;
+    compactHistory(graph, item);
+    const serial = JSON.stringify(item.value);
+    const ref = graph.values.findIndex(row => row?.owner === owner && !!row.packed === packed &&
+        JSON.stringify(row.value) === serial && same(row.blocks, item.blocks));
+    if (ref !== -1) return ref;
     return graph.values.push(item) - 1;
 }
 
@@ -278,6 +308,12 @@ export function destination(graph, position, command) {
     if (command.type === 'undo') {
         ensure(position.own, 'PROGRESS_UNDO', '当前候选还没有可以撤销的修改。');
         return graph.changes[position.head].before;
+    }
+    if (command.type === 'rewind') {
+        const base = graph.nodes[position.node]?.base;
+        ensure(position.own && position.exact && base === command.version, 'PROGRESS_UNDO',
+            '楼层或修改前版本已变化，不能直接撤销整楼。');
+        return changed(base);
     }
     if (command.type === 'load') return changed(findPin(graph, command.pin).version);
     ensure(command.type === 'recover' && index(command.version, graph.changes.length, 0),
@@ -315,7 +351,9 @@ export function apply(previous, tokens, owner, models, command) {
         const pin = findPin(graph, command.pin);
         graph.pins.splice(graph.pins.indexOf(pin), 1);
     } else {
-        const change = { id, when, node, before: head, action: command.type };
+        // A full turn rollback is an explicit recovery of this node's base.
+        // Store it like all other recoveries so it can itself be undone.
+        const change = { id, when, node, before: head, action: command.type === 'rewind' ? 'recover' : command.type };
         if (command.type === 'edit') {
             ensure(model.validate(command.value) === true, 'PROGRESS_VALUE', '本次内容需要核对。');
             change.owner = owner;
@@ -325,6 +363,7 @@ export function apply(previous, tokens, owner, models, command) {
             change.refs = { ...parts(graph, change.source) };
         }
         graph.nodes[node].head = graph.changes.push(change) - 1;
+        if (command.type === 'edit') capture(graph);
     }
     graph.revision++;
     return graph;
@@ -356,6 +395,7 @@ export function applyBatch(previous, tokens, models, { head, values, label, clai
         owners, label, refs, claims: structuredClone(claims) };
     if (evidence.length) change.evidence = structuredClone(evidence);
     graph.nodes[current.node].head = graph.changes.push(change) - 1;
+    capture(graph);
     graph.revision++;
     return graph;
 }
@@ -365,6 +405,7 @@ export function erase(previous, owner) {
     const graph = structuredClone(previous);
     delete graph.owners[owner];
     if (!Object.keys(graph.owners).length) return null;
+    if (owner === archiveOwner) delete graph.historyBlocks;
     for (let i = 0; i < graph.values.length; i++) {
         if (graph.values[i]?.owner === owner) graph.values[i] = null;
     }
@@ -390,33 +431,42 @@ export function erase(previous, owner) {
         }
     }
     graph.revision++;
+    if (graph.autoPoints) graph.autoPoints = graph.autoPoints.filter(v => graph.changes[v].action !== 'erased');
     return graph;
 }
 
 // Import a single point, never the other file's branch pointers, app grants
 // or local revision numbers. All participant refs change in one undoable edit.
-export function restorePoint(previous, tokens, backup, version, digest, models) {
+export function restorePoint(previous, tokens, backup, version, digest, models, { statusOnly = false } = {}) {
     integrity(previous.key === backup.key && hash(digest));
-    ensure(Object.keys(previous.owners).every(id => previous.owners[id] === backup.owners[id]),
+    const status = 'amin.status';
+    if (statusOnly) ensure(own(parts(backup, version), status), 'NO_STATUS', '该版本没有已保存的状态栏，不会清空当前状态。');
+    else ensure(Object.keys(previous.owners).every(id => previous.owners[id] === backup.owners[id]),
         'INCOMPLETE', '文件缺少本聊天已有的进度应用，无法完整恢复。已有资料保持不变。');
     const graph = structuredClone(previous);
     const { node, head } = locate(graph, tokens, true);
-    const refs = {};
+    const before = parts(graph, head);
+    const refs = statusOnly ? { ...before } : {};
     for (const [owner, ref] of Object.entries(parts(backup, version))) {
+        if (statusOnly && owner !== status) continue;
         const model = models.get(owner);
         refs[owner] = valueRef(graph, owner, unpack(backup, backup.values[ref], model), model);
     }
-    const before = parts(graph, head);
-    ensure(Object.keys(refs).length !== Object.keys(before).length ||
-        Object.keys(refs).some(id => refs[id] !== before[id]) || !sameReceipts(graph, head, backup, version),
-        'UNCHANGED', '这一版本与当前资料相同，无需恢复。');
-    Object.assign(graph.owners, backup.owners);
-    const claims = Object.fromEntries([...receipts(backup, version)].filter(([id]) => own(refs, id))
+    const incoming = receipts(backup, version);
+    if (statusOnly) {
+        graph.owners[status] = backup.owners[status];
+        for (const id of incoming.keys()) if (id !== status) incoming.delete(id);
+        for (const [id, hashes] of receipts(graph, head)) if (id !== status) incoming.set(id, hashes);
+    } else Object.assign(graph.owners, backup.owners);
+    const claims = Object.fromEntries([...incoming].filter(([id]) => own(refs, id))
         .map(([id, values]) => [id, [...values]]));
     graph.nodes[node].head = graph.changes.push({
         id: uniqueId(), action: 'restoreFile', when: Date.now(), node, before: head, refs, digest, fileVersion: version,
         ...(Object.keys(claims).length ? { claims } : {}),
     }) - 1;
+    ensure(Object.keys(refs).length !== Object.keys(before).length ||
+        Object.keys(refs).some(id => refs[id] !== before[id]) || !sameReceipts(graph, head, graph, graph.nodes[node].head),
+        'UNCHANGED', '这一版本与当前资料相同，无需恢复。');
     graph.revision++;
     return graph;
 }

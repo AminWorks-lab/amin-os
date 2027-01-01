@@ -13,6 +13,17 @@ export function mountEditor(root, options) {
     let closed = false, busy = false;
     let dirty = !!options.dirty || (options.saved !== undefined && JSON.stringify(options.saved) !== JSON.stringify(value));
     let tab = sections.get(root) || 'items', owner = '', filter = '', limit = 30;
+    let focusCard;
+    if (options.focusId) {
+        if (value.items.some(it => it.id === options.focusId)) tab = 'items';
+        else if (value.accounts.some(a => a.id === options.focusId)) tab = 'accounts';
+        else notice('原物品或账户已不在此进度，已返回列表。', true);
+    }
+    function markSource(card, id) {
+        if (id !== options.focusId) return;
+        add(card, 'span', '关联来源', 'badge', 'focus');
+        focusCard = card;
+    }
     const active = () => !closed && !signal?.aborted && root.contains(page);
     function add(parent, tag, text = '', cls = '', key = '') {
         const node = doc.createElement(tag);
@@ -155,6 +166,7 @@ export function mountEditor(root, options) {
         if (owner && it.owner !== owner) return;
         const key = 'item-' + i, id = it.id;
         const card = panel(it.name + ' × ' + it.quantity, key);
+        markSource(card, id);
         add(card, 'div', it.owner + ' · ' + description(it), 'sub');
         if (it.locked) add(card, 'div', '联动已锁定', 'muted');
         if (readOnly) {
@@ -217,6 +229,7 @@ export function mountEditor(root, options) {
             if (owner && a.owner !== owner) return;
             const key = 'account-' + i, id = a.id;
             const card = panel(a.owner + ' · ' + a.name, key);
+            markSource(card, id);
             add(card, 'strong', amount(a.balance) + ' ' + a.unit);
             if (a.locked) add(card, 'div', '联动已锁定', 'muted');
             if (readOnly) return;
@@ -312,5 +325,6 @@ export function mountEditor(root, options) {
         else journal();
     }
     draw();
+    focusCard?.scrollIntoView?.({ block: 'nearest' });
     return () => { closed = true; page.remove(); };
 }

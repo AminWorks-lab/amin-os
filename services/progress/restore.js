@@ -1,5 +1,5 @@
 import { ensure, failure, object } from '../../core/guard.js';
-import { comparison, decode, locate, restorePoint } from './model.js';
+import { comparison, decode, locate, parts, restorePoint } from './model.js';
 import { branchRoute, collectPoint } from './history.js';
 
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
@@ -34,7 +34,7 @@ function optionsFor(graph, tokens) {
 }
 
 export async function restoreProgress({ file, scope, ticket, models, storage, current, name, guard, drafts,
-    loadModels, write, confirm, signal }) {
+    loadModels, write, confirm, signal, statusOnly = false }) {
     const expected = current(), destination = scope.key;
     const active = () => {
         guard();
@@ -54,9 +54,10 @@ export async function restoreProgress({ file, scope, ticket, models, storage, cu
         typeof hash === 'string' && /^[a-f0-9]{64}$/u.test(hash)), 'FILE', invalid);
     const owners = Object.keys(index.owners);
     const local = Object.keys(expected?.owners ?? {});
-    ensure(local.every(id => owners.includes(id)), 'INCOMPLETE',
+    ensure(!statusOnly || source === null, 'BRANCH_SCOPE', '分支副本只能按整份存档收纳。');
+    ensure(statusOnly || local.every(id => owners.includes(id)), 'INCOMPLETE',
         '文件缺少当前进度中已有的应用，无法完整恢复。');
-    await loadModels(owners, active);
+    await loadModels([...new Set([...owners, ...local])], active);
     active();
     const backup = decode(source ?? destination, index, incoming, models);
     ensure(JSON.stringify(backup) === incoming, 'FILE', invalid);
@@ -66,7 +67,26 @@ export async function restoreProgress({ file, scope, ticket, models, storage, cu
     const title = scope.label + ' · ' + ticket.label;
     const boundary = '仅恢复进度。保留聊天原文、酒馆原件、写作、朗读、安装状态和授权。';
     let graph, prompt, message;
-    if (fileData.point === true) {
+    if (statusOnly) {
+        const existing = decode(destination, expected, raw, models);
+        const options = optionsFor(backup, ticket.tokens).filter(item =>
+            Object.hasOwn(parts(backup, item.version), 'amin.status'));
+        ensure(options.length, 'NO_STATUS', '备份中没有匹配当前候选或命名档的已存状态栏。');
+        const selected = await confirm({ title: '仅导回状态栏', description: title + '。请选择已保存状态的来源。',
+            choices: options, single: true, accept: '核对状态差异', signal });
+        active();
+        if (selected === false) return '';
+        ensure(Array.isArray(selected) && selected.length === 1 && Number.isInteger(selected[0]) &&
+            options[selected[0]], 'DECLINED', '未选择状态来源。');
+        const option = options[selected[0]];
+        graph = restorePoint(existing, ticket.tokens, backup, option.version, index.digest, models, { statusOnly: true });
+        prompt = { title: '只恢复“' + option.title + '”中的状态栏？',
+            description: title + '。仅恢复状态栏及其联动处理记录。角色和世界副本、其他应用、聊天正文均保持不变。可以撤销。',
+            ...comparison(existing, locate(existing, ticket.tokens).head, { ...graph, owners: { 'amin.status': graph.owners['amin.status'] } },
+                locate(graph, ticket.tokens).head, models, name),
+            accept: '只恢复状态栏' };
+        message = '已导回并核对当前候选的状态栏，其他应用未改动。';
+    } else if (fileData.point === true) {
         ensure(raw !== undefined || expected === undefined, 'MISSING', '缺失原进度，单份存档无法补齐历史。请先找回完整备份。');
         ensure(!uncertain.length, 'FILE', invalid);
         const existing = decode(scope.key, expected, raw, models);

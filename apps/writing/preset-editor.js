@@ -1,4 +1,4 @@
-import { readLibrary, changePreset } from './library.js';
+import { readLibrary, changePreset, exportPresets, mergePresets } from './library.js';
 
 export function presetEditor(ui, options, quick, preferences, signal, changed) {
     const { add, field, button } = ui;
@@ -106,6 +106,9 @@ export function presetEditor(ui, options, quick, preferences, signal, changed) {
                 while (items().some(x => x.name === title));
             }
             const next = changePreset(library, key, action, { id: editing, name: title, text: text.value });
+            await persist(next, action);
+        }
+        async function persist(next, action) {
             busy = true;
             for (const control of area.querySelectorAll('button,input,textarea,select')) control.disabled = true;
             try {
@@ -127,7 +130,14 @@ export function presetEditor(ui, options, quick, preferences, signal, changed) {
                     for (const editor of editors) editor.drawState();
                 }
             }
-            choose(next.id);
+            if (action === 'import') {
+                const current = editing;
+                draw();
+                edit(current);
+                resetPreview();
+                notice.textContent = '已导入 ' + next.added.length + ' 项，原有选择不变。' +
+                    (preferences ? '' : '仅本窗口临时生效。');
+            } else choose(next.id);
         }
         button(actions, '新增', key + '-new', () => edit(''), 'quiet');
         button(actions, '保存并使用', key + '-save', () => apply('save'), 'primary');
@@ -139,6 +149,47 @@ export function presetEditor(ui, options, quick, preferences, signal, changed) {
         }, 'quiet');
         const remove = button(actions, '删除', key + '-delete', () => apply('delete'), 'quiet');
         const restore = button(actions, '恢复', key + '-restore', () => apply('restore'), 'quiet');
+        const exchange = add(box, 'details');
+        add(exchange, 'summary', '', '导入或导出' + title + '库');
+        const transfer = add(exchange, 'div', 'stack');
+        add(transfer, 'p', 'muted', '只含本库已保存的名称和要求，请先检查私密内容。同名同文跳过，内容不同自动改名。');
+        const json = field(transfer, title + '库 JSON', key + '-json', 4, '', '从另一聊天复制到这里');
+        const transferActions = add(transfer, 'div', 'row');
+        const preview = add(transfer, 'div', 'muted', '', key + '-preview');
+        preview.style.cssText = 'white-space:pre-wrap;overflow-wrap:anywhere;max-height:16rem;overflow:auto';
+        let plan;
+        function resetPreview() {
+            plan = null;
+            preview.textContent = '';
+            accept.hidden = true;
+        }
+        button(transferActions, '导出并选中', key + '-export', () => {
+            if (preferences && preferences.read().version !== version) throw Error('预设已变化，请重新打开后导出。');
+            resetPreview();
+            json.value = exportPresets(library, key);
+            json.focus();
+            json.select();
+            notice.textContent = '已选中，可用系统复制。';
+        }, 'quiet');
+        button(transferActions, '预览导入', key + '-preview-import', () => {
+            resetPreview();
+            const next = mergePresets(library, key, json.value);
+            plan = { next, source: json.value, before: library };
+            preview.textContent = ['新增 ' + next.added.length + ' 项，跳过 ' + next.skipped + ' 项。',
+                ...next.added.map(item => '「' + item.name + '」\n' + (item.text || '无额外要求'))].join('\n\n');
+            accept.hidden = !next.added.length;
+        });
+        const accept = button(transfer, '确认导入到本聊天', key + '-import', async () => {
+            if (busy) return;
+            if (!plan || plan.before !== library || plan.source !== json.value ||
+                (preferences && preferences.read().version !== version)) {
+                resetPreview();
+                throw Error('导入内容或预设库已变化，请重新核对。');
+            }
+            await persist(plan.next, 'import');
+        }, 'primary');
+        json.oninput = resetPreview;
+        resetPreview();
         name.oninput = text.oninput = changedEditor;
         select.onchange = () => choose(select.value);
         return {

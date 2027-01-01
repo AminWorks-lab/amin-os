@@ -86,7 +86,7 @@ test('拒绝字段走私、未知版本、类型错误、越界参数和原型�
         ...[{ count: 7 }, { mode: 'bad' }, { recent: 1 }, { depth: 0 }, { key: 'private' },
             { recentStyles: Array(6).fill('x') }, { recentStyles: ['x', {}] }].map(settings => [W, { text: 'x', settings }]),
         [R, { ...reading(), engine: 'cloud' }], [R, { ...reading(), cloud: { mimoKey: 'private' } }],
-        [R, { ...reading(), volume: 1.2 }], [R, { ...reading(), rate: '1' }], [R, { ...reading(), pauseMs: -1 }],
+        [R, { ...reading(), volume: 2.1 }], [R, { ...reading(), rate: '1' }], [R, { ...reading(), pauseMs: -1 }],
         [R, JSON.parse('{"text":"a","__proto__":{"bad":1}}')], [R, { text: null }],
     ]) {
         const h = setup();

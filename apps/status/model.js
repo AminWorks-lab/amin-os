@@ -1,3 +1,29 @@
+export function resolveRules(rules, mode, role, user) {
+    const phase = mode === 'update' ? 'update' : 'create';
+    return rules.filter(rule => rule.enabled && (!rule.role || rule.role === role) &&
+        (rule.mode === 'both' || rule.mode === phase))
+        .sort((a, b) => Number(!!a.role) - Number(!!b.role))
+        .map(rule => ({
+            范围: rule.role || '通用', 标题: rule.title,
+            要求: rule.body.replace(/\{\{(user|char)\}\}/gu, (key, name) => (name === 'user' ? user : role) || key),
+        }));
+}
+
+// Only return rendered update instructions. No saved values, creation-only
+// rules, other roles, templates, or authorizations leave this adapter.
+export function analysisRules(prefs, { role = '', user = '' } = {}) {
+    if (![role,user].every(text => typeof text === 'string' && text.length <= 100 && !/[\r\n\0]/u.test(text))) {
+        throw Error('角色名称和用户称呼各限 100 字。');
+    }
+    const rules = prefs?.rules ?? [];
+    if (!Array.isArray(rules) || !rules.every(row => row && typeof row.enabled === 'boolean' &&
+        ['both','update','create'].includes(row.mode) && ['role','title','body'].every(key => typeof row[key] === 'string')) ||
+        rules.reduce((count,row) => count + row.title.length + row.role.length + row.body.length, 0) > 30000) {
+        throw Error('请先在状态面板核对规则格式和长度。');
+    }
+    return resolveRules(rules, 'update', role.trim(), user.trim());
+}
+
 export const types = Object.freeze({
     text: '文本', number: '数字', boolean: '勾选', list: '列表', progress: '进度',
 });

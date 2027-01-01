@@ -1,10 +1,12 @@
 import { route, engine } from './engine.js';
 import { createArchive } from './archive.js';
 import { safeSource } from './config.js';
+import { gainChannel } from './gain.js';
 
 export function createVoiceService({
     getSettings, confirm, assertActive, signal: lifetime, scopeKey, library, session = {}, voiceEpoch, verifyVoice,
-    request = globalThis.fetch, createAudio = () => new Audio(), urls = URL,
+    request = globalThis.fetch, createAudio = () => new Audio(), urls = URL, libraryFor,
+    AudioContext = globalThis.AudioContext ?? globalThis.webkitAudioContext,
 }) {
     let current, disposed = false;
     const shutdown = new AbortController();
@@ -14,7 +16,7 @@ export function createVoiceService({
         assertActive();
     }
     const archive = createArchive({
-        session, scopeKey, voiceEpoch, verifyVoice, library, getSettings, check: ensure, stop, lifetime: active,
+        session, scopeKey, voiceEpoch, verifyVoice, library, getSettings, check: ensure, stop, lifetime: active, confirm, libraryFor,
     });
 
     function available() {
@@ -29,17 +31,19 @@ export function createVoiceService({
     function dispose() { disposed = true; shutdown.abort(); stop(); }
 
     async function run(input, { signal: caller, onStatus = () => {}, assertActive: checkFloor,
-        generateOnly = false, source, retryId } = {}, replayId, regenerateId) {
+        generateOnly = false, source, retryId } = {}, { replayId, regenerateId, probe, foreign } = {}) {
         stop();
         if (disposed || lifetime?.aborted || caller?.aborted) return;
         const controller = new AbortController();
-        const signal = AbortSignal.any([controller.signal, lifetime, caller].filter(Boolean));
+        const signal = AbortSignal.any([controller.signal, lifetime, caller, foreign && archive.other.signal()].filter(Boolean));
         const job = current = { controller };
+        const output = gainChannel(AudioContext);
         let audio, url, timer, snapshot, retryInfo, invalid = false;
         let message = '已停止朗读';
 
         function clear() {
             job.toggle = null;
+            output.detach();
             if (audio) {
                 audio.onended = audio.onerror = null;
                 audio.pause();
@@ -101,7 +105,7 @@ export function createVoiceService({
             const player = audio = createAudio();
             url = urls.createObjectURL(blob);
             player.src = url;
-            player.volume = part.volume;
+            const supported = output.attach(player, part.volume);
             player.preservesPitch = true;
             player.playbackRate = rate;
             return new Promise((resolve, reject) => {
@@ -111,7 +115,7 @@ export function createVoiceService({
                 function resume() {
                     const epoch = ++attempt;
                     paused = false;
-                    status('playing', '正在播放 ' + label);
+                    status('playing', '正在播放 ' + label + (supported ? '' : ' · 增益不可用，按 100% 播放'));
                     if (epoch !== attempt) return;
                     Promise.resolve(player.play()).then(() => {
                         if (player === audio) check();
@@ -125,14 +129,27 @@ export function createVoiceService({
                 job.toggle = () => {
                     try {
                         check();
-                        if (paused) return resume();
+                        if (paused) {
+                            if (!output.blocked()) return resume();
+                            const epoch = ++attempt;
+                            Promise.resolve(output.resume()).then(() => {
+                                if (player !== audio || signal.aborted || epoch !== attempt) return;
+                                check();
+                                if (output.blocked()) throw Error('增益通道未激活');
+                                resume();
+                            }).catch(reject);
+                            return;
+                        }
                         attempt++;
                         paused = true;
                         player.pause();
                         status('paused', '已暂停');
                     } catch (error) { reject(error); }
                 };
-                resume();
+                if (output.blocked()) {
+                    paused = true;
+                    status('paused', '请点击继续以启用本段音量增益');
+                } else resume();
             });
         }
 
@@ -142,7 +159,7 @@ export function createVoiceService({
             timer = setInterval(() => { try { check(); } catch { /* check aborts the operation */ } }, 300);
             if (replayId !== undefined) {
                 status('loading', '正在读取音频');
-                const item = await wait(() => archive.lookup(replayId, signal));
+                const item = await wait(() => foreign ? archive.other.lookup(replayId, signal) : archive.lookup(replayId, signal));
                 await wait(() => listen(item.blob, item, item.rate, '历史音频'));
                 message = '重听完成';
                 return;
@@ -167,16 +184,22 @@ export function createVoiceService({
             if (!Array.isArray(parts) || !parts.length || parts.some(p =>
                 !['dialogue', 'narration'].includes(p.type) || typeof p.text !== 'string' || !p.text.trim() ||
                 ![p.speed, p.volume, p.pauseMs].every(Number.isFinite) || p.speed < .5 || p.speed > 2 ||
-                p.volume < 0 || p.volume > 1 || p.pauseMs < 0 || p.pauseMs > 60000)) throw Error();
+                p.volume < 0 || p.volume > 2 || p.pauseMs < 0 || p.pauseMs > 60000)) throw Error();
             await wait(() => archive.begin(signal));
             const service = engine(config, parts, {
-                wait, delay, signal, confirm, generateOnly,
+                wait, delay, signal, confirm, generateOnly, retry: Boolean(retryId),
                 request: async (...args) => {
                     if (verifyVoice) await archive.verify(signal);
                     check();
                     return request(...args);
                 },
             });
+            if (probe) {
+                const result = await service.probe();
+                check();
+                message = result || '已取消检测';
+                return result;
+            }
             status('loading', '等待确认语音请求');
             const approved = await service.start();
             check();
@@ -184,37 +207,49 @@ export function createVoiceService({
                 message = '已取消朗读';
                 return;
             }
-            const failed = [];
-            let temporary = 0;
-            for (const [i, part] of parts.entries()) {
-                const label = (i + 1) + '/' + parts.length + ' 段';
-                status('loading', '正在合成 ' + label);
-                let blob;
-                try {
-                    blob = await service.synthesize(i);
+            // A retry ticket is single-use as soon as this batch can start
+            // charging. A stopped retry must not resubmit already-sent work.
+            if (retryId) archive.consume(retryId);
+            const failedIndices = new Set();
+            const limit = Math.min(parts.length, service.capacity());
+            let temporary = 0, cursor = 0, completed = 0;
+            async function worker() {
+                while (cursor < parts.length) {
                     check();
-                    if (!blob.type.startsWith('audio/') || blob.size < 44) throw Error();
-                } catch (error) {
-                    check();
-                    if (error?.code === 'VOICE_EXPIRED' || error?.code === 'STORAGE') throw error;
-                    if (!generateOnly) {
-                        retryInfo = archive.result(parts.slice(i), parts.length, temporary, source, retryId);
-                        throw Error();
+                    const i = cursor++, part = parts[i];
+                    const label = (i + 1) + '/' + parts.length + ' 段';
+                    status('loading', '正在合成 ' + label + (limit > 1 ? ' · 并行上限 ' + limit + ' · 已处理 ' + completed : ''));
+                    let blob;
+                    try {
+                        blob = await service.synthesize(i);
+                        check();
+                        if (!blob.type.startsWith('audio/') || blob.size < 44) throw Error();
+                    } catch (error) {
+                        check();
+                        if (error?.code === 'VOICE_EXPIRED' || error?.code === 'STORAGE') throw error;
+                        if (!generateOnly) {
+                            retryInfo = archive.result(parts.slice(i), parts.length, temporary, source, retryId);
+                            throw Error();
+                        }
+                        failedIndices.add(i);
+                        completed++;
+                        continue;
                     }
-                    failed.push(part);
-                    continue;
-                }
-                if (await wait(() => archive.save(blob, part, service.rate(i), config, source, signal))) temporary++;
-                if (verifyVoice) await wait(() => archive.verify(signal));
-                if (generateOnly) continue;
-                await wait(() => listen(blob, part, service.rate(i), label));
-                clear();
-                if (i + 1 < parts.length && part.pauseMs) {
-                    status('loading', '段后停顿');
-                    await delay(part.pauseMs);
+                    if (await wait(() => archive.save(blob, part, service.rate(i), config, source, signal))) temporary++;
+                    if (verifyVoice) await wait(() => archive.verify(signal));
+                    completed++;
+                    if (generateOnly) continue;
+                    await wait(() => listen(blob, part, service.rate(i), label));
+                    clear();
+                    if (i + 1 < parts.length && part.pauseMs) {
+                        status('loading', '段后停顿');
+                        await delay(part.pauseMs);
+                    }
                 }
             }
+            await Promise.all(Array.from({ length: limit }, worker));
             check();
+            const failed = parts.filter((_, index) => failedIndices.has(index));
             message = generateOnly ? '已生成 ' + (parts.length - failed.length) + '/' + parts.length + ' 段' : '朗读完成';
             if (failed.length) message += '，失败 ' + failed.length + ' 段';
             if (temporary && scopeKey) message += '，其中 ' + temporary + ' 段仅临时保留';
@@ -222,11 +257,13 @@ export function createVoiceService({
         } catch (error) {
             if (signal.aborted && !invalid) return;
             message = error?.code === 'VOICE_EXPIRED' ? '朗读应用状态已变化，请重新载入。'
-                : invalid ? '当前内容或语音设置已变化，请重新确认' : '朗读失败，请检查语音配置、连接与播放权限';
+                : invalid ? '当前内容或语音设置已变化，请重新确认'
+                : probe ? '检测失败，请核对服务地址、模型、凭据、网络及浏览器跨域设置。' : '朗读失败，请检查语音配置、连接与播放权限';
             throw Object.assign(Error(message), retryInfo);
         } finally {
             clearInterval(timer);
             controller.abort();
+            output.close();
             if (current === job) {
                 current = null;
                 onStatus({ phase: 'idle', message });
@@ -236,8 +273,15 @@ export function createVoiceService({
 
     return {
         ...archive.api, available, toggle: () => current?.toggle?.(), stop, dispose,
+        supportsGain: () => typeof AudioContext === 'function',
+        check({ signal } = {}) {
+            if (current) throw Error('请先等待当前任务结束或停止朗读。');
+            return run([{ text: '你好，语音测试。', type: 'narration', speed: 1, volume: 1, pauseMs: 0 }],
+                { signal }, { probe: true });
+        },
         play: (parts, options) => run(parts, options),
-        replay: (id, options) => run([], options, id),
-        regenerate: (id, options) => run([], options, undefined, id),
+        replay: (replayId, options) => run([], options, { replayId }),
+        replayOther: (replayId, options) => run([], options, { replayId, foreign: true }),
+        regenerate: (regenerateId, options) => run([], options, { regenerateId }),
     };
 }

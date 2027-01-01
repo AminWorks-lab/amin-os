@@ -3,6 +3,7 @@ import { createDialog } from './dialog.js';
 import { readDesktop, visual, colors } from './home.js';
 import { desktopView } from './home-view.js';
 import { editDesktop } from './home-editor.js';
+import { createMaximize, applyAppearance } from './home-window.js';
 
 const tabs = { home: '桌面', market: '应用中心', link: '联动', storage: '数据' };
 const emptyFilter = () => ({ query: '', group: '', filter: 'all' });
@@ -11,6 +12,19 @@ export function createShell({ document, directory, retry, exportRaw, getLatestFl
     const host = document.createElement('div');
     host.id = 'amin-platform';
     const root = host.attachShadow({ mode: 'open' });
+    const reminder = document.createElement('div');
+    reminder.className = 'turn-reminder';
+    reminder.dataset.testid = 'regenerate-reminder';
+    reminder.setAttribute('role', 'status');
+    reminder.hidden = true;
+    root.append(reminder);
+    let reminderTimer;
+    function remind(text) {
+        clearTimeout(reminderTimer);
+        reminder.hidden = !text;
+        reminder.textContent = text;
+        if (text) reminderTimer = setTimeout(() => remind(''), 7000);
+    }
     const link = document.createElement('link');
     link.rel = 'stylesheet';
     link.href = new URL('./ui.css', import.meta.url).href;
@@ -111,13 +125,16 @@ export function createShell({ document, directory, retry, exportRaw, getLatestFl
     const disposeDrag = dragLauncher(brand, document.defaultView);
     const height = resizeWindow(shell, header, document);
     const composer = avoidComposer(host, document);
-    const ui = { content, document, element, button, box, label, picture, openApp, getLatestFloor, install, confirm: dialog.confirm };
+    const maximize = createMaximize({ host, shell, bar, expand, close, button, align: composer.align });
+    const ui = { content, document, element, button, box, label, picture, openApp, getLatestFloor, install,
+        confirm: dialog.confirm, chatKey: () => scope?.key, openHistory };
     function appearance() {
         const prefs = editor || readDesktop(session?.appearance?.(), catalog);
         const local = prefs.overrides[page];
         const isWide = editor ? prefs.wide : wide ?? prefs.wide;
         host.dataset.theme = local?.theme || prefs.theme;
         host.dataset.zoom = String(local?.zoom || prefs.zoom);
+        applyAppearance(host, prefs, local);
         host.toggleAttribute('data-wide', isWide);
         shell.dataset.page = page;
         shell.dataset.backdrop = page === 'home' ? prefs.backdrop : 'none';
@@ -152,11 +169,29 @@ export function createShell({ document, directory, retry, exportRaw, getLatestFl
         visible();
         brand.focus({ preventScroll: true });
     }
-    function report({ text, error }) {
+    function report({ text, error, details }) {
         clearTimeout(messageTimer);
         toast.textContent = text;
         toast.hidden = !text;
         toast.classList.toggle('error', !!error);
+        if (text && Array.isArray(details) && details.length) {
+            const panel = element('details');
+            panel.dataset.testid = 'prompt-results';
+            panel.append(element('summary', '', '查看处理记录 · ' + details.length));
+            const results = { skipped: '跳过', replaced: '已替换', appended: '已追加', fallback: '已另附' };
+            for (const row of details) {
+                const status = Object.hasOwn(results, row.status) ? results[row.status] : '已处理';
+                panel.append(element('p', '', [row.title, status, row.reason].filter(Boolean).join(' · ')));
+            }
+            panel.ontoggle = () => {
+                if (!panel.isConnected) return;
+                clearTimeout(messageTimer);
+                if (!panel.open) messageTimer = setTimeout(() => report({ text: '' }), 8000);
+            };
+            toast.append(panel);
+            messageTimer = setTimeout(() => report({ text: '' }), 18000);
+            return;
+        }
         if (text) messageTimer = setTimeout(() => { toast.hidden = true; toast.textContent = ''; }, error ? 8000 : 4000);
     }
     // One parked mount per session. A switch moves both the DOM and the view
@@ -178,8 +213,8 @@ export function createShell({ document, directory, retry, exportRaw, getLatestFl
         drawSwitch();
     }
     function drawSwitch() {
-        park.hidden = !release || !!parked;
-        reload.hidden = !release;
+        park.hidden = !release || !!parked || !entry(page);
+        reload.hidden = !release || !entry(page);
         switcher.hidden = !parked || page === 'edit';
         switcher.replaceChildren();
         if (switcher.hidden) return;
@@ -226,7 +261,10 @@ export function createShell({ document, directory, retry, exportRaw, getLatestFl
         drawSwitch();
         appearance();
         heading.replaceChildren();
-        if (page === 'edit') {
+        if (page === 'turn' || page === 'saves') {
+            heading.append(button('back', '返回桌面', () => go('home'), 'glyph quiet', 'back'),
+                element('h1', '', page === 'turn' ? '本楼变更' : '存档与历史'));
+        } else if (page === 'edit') {
             heading.append(button('back', '返回桌面', () => go('home'), 'glyph quiet', 'back'),
                 element('h1', '', '桌面设置'));
         } else if (entry(page)) {
@@ -258,6 +296,58 @@ export function createShell({ document, directory, retry, exportRaw, getLatestFl
         drawHeader();
         drawSystem();
     }
+    async function openHistory(floor) {
+        const owner = session;
+        if (!owner || dialog.open || (editor && !await discardEditor()) || session !== owner) return;
+        floor?.assertActive();
+        clearView();
+        page = 'saves';
+        activeFloor = !!floor;
+        show(false);
+        drawHeader();
+        const view = mounting = new AbortController();
+        const area = box('application');
+        content.append(area);
+        try {
+            const stop = await owner.mountHistory(area, floor, view.signal);
+            if (view.signal.aborted) stop();
+        } catch (error) {
+            if (!view.signal.aborted) area.replaceChildren(element('p', 'notice error', error.message),
+                button('open-storage', '查看本聊天备份', () => go('storage')));
+        }
+    }
+    async function openSummary(floor) {
+        const owner = session;
+        if (!owner || dialog.open || (editor && !await discardEditor()) || session !== owner) return;
+        floor.assertActive();
+        clearView();
+        page = 'turn';
+        activeFloor = true;
+        currentOptions = { floor };
+        show(false);
+        drawHeader();
+        const controller = mounting = new AbortController();
+        const signal = controller.signal;
+        const live = () => !signal.aborted && owner === session && page === 'turn';
+        const area = box('stack');
+        content.append(area);
+        area.append(label('正在核对候选和保存版本…', 'muted'));
+        const refresh = () => live() && openSummary(floor);
+        try {
+            const [index, { displayTurn }] = await Promise.all([owner.turnSummaries(), import('./turns.js')]);
+            if (!live()) return;
+            const snapshot = index?.detail(floor);
+            if (!snapshot) throw Error('本楼没有可核对的修改。');
+            area.replaceChildren();
+            displayTurn(area, { floor, signal, snapshot, openApp, refresh, report: item => {
+                if (owner === session) report(item);
+            } });
+        } catch (error) {
+            if (!live()) return;
+            area.replaceChildren(element('p', 'notice', error.message || '本楼记录已变化。'),
+                button('turn-retry', '重新核对', refresh), button('turn-saves', '前往数据与备份', () => go('storage')));
+        }
+    }
     async function openApp(id, options = {}) {
         if (dialog.open || (editor && !await discardEditor())) return;
         show(false);
@@ -269,7 +359,8 @@ export function createShell({ document, directory, retry, exportRaw, getLatestFl
             return;
         }
         if (parked?.id === id) {
-            if (!options.floor && !options.action && !parked.options?.floor && !editor) {
+            if (!options.floor && !options.action && !options.focusId && options.historyVersion === undefined &&
+                !parked.options?.floor && !editor) {
                 resume(parked);
                 return;
             }
@@ -428,6 +519,14 @@ export function createShell({ document, directory, retry, exportRaw, getLatestFl
             }
             content.append(row);
         }
+        for (const source of items.filter(item => item.enabled && item.scanCount)) {
+            const row = box('panel stack');
+            row.append(element('h3', '', '世界书生成快照'),
+                element('p', 'sub', '本聊天已授权 ' + source.scanCount + ' 项条目开关。只影响生成时的扫描，原书保持不变。'),
+                button('review-scan', '查看' + source.name, () => openApp(source.id)),
+                transactionButton('revoke-scan', '撤销生成快照', target => target.revoke(source.id, 'scan')));
+            content.append(row);
+        }
         const senders = items.filter(item => item.enabled && item.promptEnabled);
         if (senders.length) {
             const box1 = box('panel stack');
@@ -488,16 +587,16 @@ export function createShell({ document, directory, retry, exportRaw, getLatestFl
                     description: '将删除“' + scope.label + '”中这款应用的已保存内容。' +
                         (item.permissions?.includes('voice') ? '包括本聊天所有已保存的合成音频。' : '') +
                         (item.progressSaves === undefined ? '' : '全部候选、历史版本和 ' + item.progressSaves +
-                        ' 份命名存档中的这款应用资料也会清除。若已无其他进度资料，存档名称也将删除。') +
+                        ' 份命名存档及近期本机备份中的这款应用资料也会清除。若已无其他进度资料，对应的存档和备份也将删除。') +
                         '此操作无法撤销，可先取消并导出。',
                     accept: '永久清除', signal: life })) await target.manage(item.id, 'clear');
             }, 'danger-text'));
             content.append(card);
         }
-        if (data.length) content.append(transactionButton('export', '导出本聊天应用资料', async target => {
+        if (session.canExport?.() ?? data.length) content.append(transactionButton('export', '导出本聊天应用资料', async target => {
             const output = await target.exportAll();
             if (session !== target) return;
-            const warning = output.warning || output.omitted?.join(' ');
+            const warning = [output.warning, ...(output.omitted ?? [])].filter(Boolean).join(' ');
             if (warning && !await dialog.confirm({
                 title: '无法生成完整备份', description: warning + ' 当前记录不会被改动。',
                 accept: '仍然导出可核实的资料', signal: life,
@@ -525,7 +624,7 @@ export function createShell({ document, directory, retry, exportRaw, getLatestFl
             };
             const panel = box('panel stack');
             panel.append(element('h3', '', '应用资料'),
-                element('p', 'muted', '只导入本聊天的写作和朗读资料，不改变候选进度。'), choose, file);
+                element('p', 'muted', '应用资料文件可恢复本聊天的写作、文风与内容风格库、朗读和已保存的剧情。导入普通应用资料不改变候选进度，剧情请在下方单独恢复。文件不含模型连接、授权、录音和桌面外观。'), choose, file);
             content.append(panel);
         }
         if (items.some(item => item.stores.includes('progress'))) {
@@ -550,12 +649,18 @@ export function createShell({ document, directory, retry, exportRaw, getLatestFl
                 element('p', 'muted', '完整备份限本聊，单份存档先收纳。同账号同角色或群组下的另一聊天可收纳专用分支副本。写作和朗读资料不变。'),
                 choose, file);
             content.append(panel);
+            if (target.protect && target.backups) {
+                const alive = () => target === session && !detached && panel.isConnected;
+                void import('./progress.js').then(({ mountRecovery }) => {
+                    if (alive()) mountRecovery(panel, { view: target, report, alive, current: () => target === session });
+                }).catch(() => { if (alive()) report({ error: true, text: '近期备份暂时无法载入，请重试。' }); });
+            }
         }
         content.append(button('reload', '重新载入本聊天', retry, 'quiet'));
     }
 
     function drawSystem() {
-        if (entry(page) || page === 'edit') return;
+        if (entry(page) || page === 'edit' || page === 'turn' || page === 'saves') return;
         desktop?.dispose();
         desktop = null;
         const scrollTop = content.scrollTop;
@@ -592,6 +697,15 @@ export function createShell({ document, directory, retry, exportRaw, getLatestFl
     }
     function changed() {
         if (!session || detached) return;
+        if (page === 'turn' && currentOptions?.floor && !dialog.open) {
+            const previous = currentOptions;
+            // Let the committing view consume its receipt before a redraw
+            // aborts the old view. Recheck identity even within this chat.
+            setTimeout(() => {
+                if (detached || page !== 'turn' || previous !== currentOptions) return;
+                void openSummary(previous.floor).catch(() => { if (page === 'turn') void go('home'); });
+            }, 0);
+        }
         const { apps, calls } = session.snapshot();
         if (parked && !apps.some(item => item.id === parked.id && item.enabled && item.compatible)) dropWindow();
         const current = apps.find(item => item.id === page);
@@ -617,7 +731,9 @@ export function createShell({ document, directory, retry, exportRaw, getLatestFl
             };
             reopen = keep ? entry(page) ? page : phase === 'loading' ? reopen : null : null;
             if (scope?.key !== next?.key) {
+                remind('');
                 wide = undefined;
+                maximize.reset();
                 height.reset();
             }
             filter = emptyFilter();
@@ -657,9 +773,10 @@ export function createShell({ document, directory, retry, exportRaw, getLatestFl
     });
     visible();
     return {
-        setScope, show, hide, openApp, report, changed, confirm: dialog.confirm,
+        setScope, show, hide, openApp, openHistory, openSummary, report, remind, changed, confirm: dialog.confirm, styleURL: link.href,
         dispose() {
             detached = true;
+            remind('');
             dropWindow();
             clearTimeout(messageTimer);
             dialog.cancel();
@@ -689,7 +806,7 @@ function avoidComposer(host, doc) {
                 current = form;
             }
             const rect = form?.getBoundingClientRect();
-            const width = host.hasAttribute('data-wide') ? 840 : 448;
+            const width = host.hasAttribute('data-maximized') ? view.innerWidth : host.hasAttribute('data-wide') ? 840 : 448;
             const left = view.innerWidth <= 540 ? 6 : Math.max(16, view.innerWidth - width - 16);
             const top = visual?.offsetTop || 0;
             const keyboard = visual ? Math.max(0, view.innerHeight - visual.height - top) : 0;

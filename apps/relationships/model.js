@@ -113,6 +113,15 @@ export function describe(value) {
 export function references(value) {
     return value.edges.map(e => ({ id: e.id, title: label(value, e), text: detail(e) || e.type }));
 }
+
+export function personOverview(value, personId, prefs) {
+    validate(value);
+    const visible = new Map(references(value, prefs).map(row => [row.id, row]));
+    return value.edges.filter(e => visible.has(e.id)).map(e => {
+        const { title, text } = visible.get(e.id);
+        return { ref: e.id, subject: JSON.stringify([e.from, e.to]), kind: 'relationship', title, text };
+    });
+}
 export function mapText(value, map) {
     // The progress codec replaces strings with slots. Evidence must survive
     // packing even when the mapped attitude and quote both become slot zero.

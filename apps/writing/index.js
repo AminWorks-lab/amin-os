@@ -3,13 +3,22 @@ import { buildPrompt, parseChoices, sources } from './candidates.js';
 import { createSettings } from './settings.js';
 import { sampleDirections } from './directions.js';
 import { combinedReference, originalPicker } from './originals.js';
+import { floorSlot, recoveryPanel } from './floor-drafts.js';
 
 const speech = 'speech.speak@1';
 
 export function activate(ctx) {
     const views = new Set();
+    const editing = new Set();
     return {
-        mount: (root, { floor } = {}) => mount(root, ctx, floor, views),
+        mount(root, { floor, inline, viewSignal } = {}) {
+            const open = identity => {
+                viewSignal?.throwIfAborted();
+                return mount(root, ctx, floor, views, inline === true, editing, identity);
+            };
+            return inline === true && floor?.draftIdentity ?
+                Promise.resolve(floor.draftIdentity()).then(open) : open();
+        },
         clearCandidates() { for (const reset of views) reset(); },
         events: {
             async 'self.saved@1'({ version, value, signal, send }) {
@@ -21,15 +30,17 @@ export function activate(ctx) {
     };
 }
 
-function mount(root, ctx, floor, views) {
+function mount(root, ctx, floor, views, inline, editing, identity) {
     function assertCurrent() {
         ctx.assertActive();
-        floor?.assertActive();
+        if (identity) identity.assertActive();
+        else floor?.assertActive();
     }
     assertCurrent();
     let saved = ctx.store.read();
     let baseline = readDraft(saved.value);
-    const pending = ctx.scratch.draft;
+    const { drafts, key, temporary } = inline ? floorSlot(ctx.scratch,floor,identity,editing) : {};
+    const pending = inline ? drafts.get(key) : ctx.scratch.draft;
     const initial = pending ? readDraft(pending) : baseline;
     let changedElsewhere = pending && pending.version !== saved.version && !sameDraft(initial, baseline);
     const windowTask = new AbortController();
@@ -78,6 +89,9 @@ function mount(root, ctx, floor, views) {
     if (floor) {
         const source = add(page, 'div', 'panel', '', 'floor');
         add(source, 'strong', '', '参考上限 · 第 ' + (floor.index + 1) + ' 楼');
+        if (inline) add(source, 'p', temporary ? 'notice' : 'muted', temporary ?
+            '暂时无法区分候选，本次不自动恢复。关闭后可从写作主窗口找回未存正文。保存会更新本聊天的共用草稿。' :
+            '未存草稿按楼层和候选暂存。保存会更新本聊天的共用草稿。');
         const excerpt = add(source, 'div', 'muted', floor.text.slice(0, 100) + (floor.text.length > 100 ? '…' : ''));
         excerpt.style.overflowWrap = 'anywhere';
     }
@@ -118,6 +132,7 @@ function mount(root, ctx, floor, views) {
     const hint = add(speechRow, 'span', 'muted');
     const notice = add(page, 'div', 'notice', '', 'notice');
     notice.setAttribute('role', 'status');
+    if (!floor) recoveryPanel(page,{add,button,replaceDraft},ctx,editing);
 
     const ai = add(page, 'div', 'panel stack');
     const references = add(ai, 'div', 'row');
@@ -194,9 +209,13 @@ function mount(root, ctx, floor, views) {
         const author = value.settings.mode === 'author';
         suggest.textContent = author ? '生成作者构想' : '生成回复候选';
         expand.textContent = author ? '展开草稿构想' : '根据草稿扩写';
-        if (dirty || saving) ctx.scratch.draft = {
+        const edit = dirty || saving ? {
             ...value, version: changedElsewhere ? pending.version : saved.version,
-        };
+        } : null;
+        if (inline) {
+            if (edit) drafts.set(key, edit);
+            else drafts.delete(key);
+        } else if (edit) ctx.scratch.draft = edit;
         else delete ctx.scratch.draft;
         state.textContent = saving ? '保存中…' : dirty && changedElsewhere ? '未保存 · 已保存版本有变化' :
             dirty ? '未保存 · 仅本次会话保留' :
@@ -419,6 +438,7 @@ function mount(root, ctx, floor, views) {
         report();
     }
     views.add(reset);
+    if (inline) editing.add(key);
     showReferences();
     invalidate();
     refresh();
@@ -427,6 +447,7 @@ function mount(root, ctx, floor, views) {
         windowTask.abort();
         generation?.abort();
         views.delete(reset);
+        if (inline) editing.delete(key);
         options.dispose();
         unsubscribe();
         ctx.signal.removeEventListener('abort', cleanup);

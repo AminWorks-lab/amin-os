@@ -40,6 +40,38 @@ export function parseShare(raw) {
     return profile(value.profile, true);
 }
 
+export function shelfProfiles(raw) {
+    if(raw===null)return [];
+    valid(typeof raw==='string' && raw.length<=1500000);
+    const data=JSON.parse(raw);
+    valid(data?.format==='amin-character-worldbooks/1' && Array.isArray(data.profiles) && data.profiles.length<=64);
+    const items=data.profiles.map(item=>profile(item,true));
+    valid(items.length===new Set(items.map(p=>p.name)).size);
+    return items;
+}
+export function updateShelf(raw,input,remove=false) {
+    const items=shelfProfiles(raw).filter(p=>p.name!==input.name);
+    if(!remove)items.unshift(profile(input,true));
+    valid(items.length<=64);
+    const next=items.length?JSON.stringify({format:'amin-character-worldbooks/1',profiles:items}):null;
+    valid(!next||next.length<=1500000);
+    return next;
+}
+
+// These switches project a separate local reading list. They never become
+// host operations, prompt injections or world-info activation decisions.
+export function readingList(value,book) {
+    const active=value.temporary??value.local;
+    if(!active || value.suspended || book.embedded)return null;
+    const cfg=active.books.find(entry=>entry.key===book.key);
+    if(!cfg)return null;
+    if(cfg.id && cfg.id!==book.id)return {stale:true};
+    const switches=new Map(cfg.entries.map(item=>[item.uid,item.enabled]));
+    const rows=book.rows.map(item=>({...item,enabled:switches.get(item.uid)??item.enabled}));
+    const ids=new Set(rows.map(item=>item.uid));
+    return {global:cfg.global??book.global,rows,missing:cfg.entries.filter(item=>!ids.has(item.uid)).length};
+}
+
 export function rules(value) {
     return profile(value).books.flatMap(({ key, id, global, entries }) => [
         ...(global === null ? [] : [{ key, id, uid: null, enabled: global }]),
@@ -80,6 +112,8 @@ export function manager(ctx) {
     value ??= empty();
     valid(Array.isArray(value.profiles) && Array.isArray(value.held) && Array.isArray(value.log) && typeof value.paused === 'boolean');
     value.profiles.forEach(p => profile(p));
+    for(const selection of [value.temporary,value.local])if(selection!=null)profile(selection);
+    valid(value.suspended===undefined||typeof value.suspended==='boolean');
     let running = false;
     async function persist(patch, detail) {
         ctx.assertActive();
@@ -97,16 +131,34 @@ export function manager(ctx) {
     }
     return {
         snapshot: () => structuredClone(value),
+        trial: input=>run(()=>{
+            const temporary=profile(input);
+            valid(temporary.books.length);
+            return persist({temporary,suspended:false},'试用本聊天阅读清单 · '+temporary.name);
+        }),
+        suspend: ()=>run(()=>persist({suspended:!value.suspended},value.suspended?'继续使用阅读清单':'暂停阅读清单')),
+        promote: ()=>run(()=>{
+            valid(value.temporary);
+            return persist({local:value.temporary,temporary:null},'固定本聊天阅读清单 · '+value.temporary.name);
+        }),
+        withdraw: ()=>run(()=>persist(value.temporary?{temporary:null}:{local:null,suspended:false},
+            value.temporary?'撤销临时阅读清单':'解除固定阅读清单')),
         save: input => run(() => {
             const next = profile(input);
             return persist({ profiles: [next, ...value.profiles.filter(p => p.name !== next.name)] }, '保存组合 · ' + next.name);
         }),
         remove: name => run(() => persist({ profiles: value.profiles.filter(p => p.name !== name) }, '删除组合 · ' + name)),
         pause: () => run(() => persist({ paused: !value.paused }, value.paused ? '允许手动应用' : '暂停手动应用')),
-        keep: index => run(() => {
+        keep: (index,view) => run(async () => {
             const record = value.held[index];
             valid(record);
-            return persist({ held: value.held.filter(item => item !== record) }, '解除接管，保留原件现状 · ' + record.label);
+            await host.verifyHeld(record,view);
+            return persist({ held: value.held.filter(item => item !== record) }, '已核对，转为永久 · ' + record.label);
+        }),
+        forget: index=>run(()=>{
+            const record=value.held[index];
+            valid(record);
+            return persist({held:value.held.filter(item=>item!==record)},'仅清除本地撤回记录 · '+record.label);
         }),
         change: (input, view, index) => run(async () => {
             const undo = input === null;

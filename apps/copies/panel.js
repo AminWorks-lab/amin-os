@@ -2,6 +2,7 @@ import { createSheet, makeNode, changes, nameValid, printTree, restoreNode, sync
 import { narrative, roles, ruleFor, unlocked } from './rules.js';
 import { settings } from './settings.js';
 import { assistant } from './assistant.js';
+import { pendingView } from './pending.js';
 
 export function panel(parent, context) {
     const { item, index, readOnly, preferences, newId, approve, active, host, redraw, update, edition } = context;
@@ -40,6 +41,7 @@ export function panel(parent, context) {
     const ui = { ...context, add, button, input, check, select, guard, rule };
     const sheet = item.sheet;
     if (!sheet) {
+        pendingView(parent, ui);
         if (readOnly) return;
         button(parent, '分区编辑 · 创建面板', 'structure', async () => {
             const parsed = createSheet(item.text, newId);
@@ -78,7 +80,7 @@ export function panel(parent, context) {
         if (structural) redraw();
         else { context.refreshText(); draw(); }
     }
-    async function changeFields(edits, sign, append, verify, verifyUse) {
+    async function changeFields(edits, sign, append, verify, verifyUse, consume) {
         verify();
         const records = edits.map(({row, before, after}) => {
             if (!fieldValid(after) || before === after || before !== row.node.value) throw Error('请核对字段新旧值。');
@@ -95,6 +97,7 @@ export function panel(parent, context) {
         if (append) host.setInput(text, draft.token);
         verify();
         for (const {row, after} of edits) row.node.value = after;
+        consume?.();
         refresh(records);
     }
 
@@ -212,6 +215,7 @@ export function panel(parent, context) {
     search.oninput = only.onchange = draw;
     if (edit) edit.onchange = draw;
     draw();
+    pendingView(parent, { ...ui, changeFields, canWrite });
     if (readOnly) return;
     settings(parent, ui);
     assistant(parent, { ...ui, actor, changeFields, canWrite });

@@ -17,7 +17,7 @@ const element = id => document.getElementById(id);
 const eventTypes = Object.fromEntries(['CHAT_CHANGED', 'MESSAGE_SENT', 'MESSAGE_SWIPED', 'APP_READY',
     'MESSAGE_EDITED', 'MESSAGE_UPDATED', 'MESSAGE_RECEIVED', 'MESSAGE_SWIPE_DELETED', 'MESSAGE_DELETED',
     'GENERATION_STARTED', 'GENERATION_STOPPED', 'GENERATION_ENDED', 'GENERATION_AFTER_COMMANDS',
-    'GENERATE_AFTER_DATA', 'WORLD_INFO_ACTIVATED']
+    'GENERATE_AFTER_DATA', 'WORLD_INFO_ACTIVATED', 'WORLDINFO_ENTRIES_LOADED']
     .map(name => [name, name]));
 const wrapped = new Map();
 const eventSource = {
@@ -50,8 +50,8 @@ const ctx = {
     getCurrentChatId: () => rooms[current].label,
     async generateRaw({ prompt }) {
         const origin = current;
-        if (prompt.startsWith('AminOS 剧情核对 v1')) {
-            const { reply, fields } = JSON.parse(prompt.split('\n').at(-1));
+        if (prompt.split('\n').some(line => line.startsWith('AminOS 剧情核对 v1'))) {
+            const { reply, fields } = JSON.parse(prompt.split('\n').find(line => line.startsWith('{"floor":')));
             const events = [], ready = fields.find(f => f.usage === '仅可购入');
             const count = fields.find(f => f.usage === '允许建议' && f.title.endsWith('行程 · 人数'));
             if (ready && reply.startsWith('我花了30元买了一张船票。')) {
@@ -66,6 +66,9 @@ const ctx = {
         }
         if (prompt.startsWith('按用户说明和所选资料为剧情应用首次建档')) {
             const list = JSON.parse(prompt.split('\n').find(row => row.startsWith('应用：')).slice(3));
+            const { fields } = JSON.parse(prompt.split('\n').at(-1).slice(3));
+            if (fields?.length) return JSON.stringify({ items: fields.map(({ owner, field, kind }) =>
+                ({ owner, field, value: kind === 'number' ? '2' : '按依据核对后更新' })) });
             return JSON.stringify({ items: list.map(row => ({ owner: row.owner, data: row.example })) });
         }
         if (!prompt.includes('草稿') && !prompt.includes('本次参考')) throw Error('本例没有模拟此类生成。');
@@ -296,6 +299,12 @@ async function preparePrompt(type) {
     await eventSource.emit('GENERATION_STARTED', type, opts, false);
     if (id !== current || seq !== roomRequest) return false;
     await eventSource.emit('GENERATION_AFTER_COMMANDS', type, opts, false);
+    const { entries } = await ctx.readPreviewWorld('旅行手册');
+    const lore = { globalLore: [], chatLore: [], personaLore: [], characterLore:
+        Object.values(entries).map(row => ({ world: '旅行手册', ...row })) };
+    await eventSource.emit('WORLDINFO_ENTRIES_LOADED', lore);
+    if (id !== current || seq !== roomRequest || rows !== ctx.chat) return false;
+    const excluded = lore.characterLore.filter(row => row.disable).map(row => row.comment);
     const prompt = rows.slice(0, type === 'swipe' ? -1 : undefined).map(row =>
         ({ role: row.is_user ? 'user' : 'assistant', content: row.mes }));
     const data = { type, prompt };
@@ -303,7 +312,8 @@ async function preparePrompt(type) {
     if (id !== current || seq !== roomRequest || rows !== ctx.chat) return false;
     const additions = data.prompt.filter(row => row.role === 'system').map(row => row.content);
     host.hidden = false;
-    host.querySelector('pre').textContent = additions.join('\n') || '本次没有附加资料。';
+    host.querySelector('pre').textContent = (additions.join('\n') || '本次没有附加资料。') +
+        (excluded.length ? '\n世界书模拟扫描已排除 ' + excluded.join('、') + '。' : '');
     return true;
 }
 element('advance').onclick = async () => {
@@ -342,3 +352,4 @@ element('rewind').onclick = () => {
 globalThis.SillyTavern = { getContext: () => ctx };
 select('a');
 await import('./index.js');
+if (globalThis.AminOSPlatform?.version) element('preview-version').textContent = globalThis.AminOSPlatform.version + ' · 本机试用';

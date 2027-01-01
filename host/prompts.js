@@ -30,18 +30,40 @@ function sections(prompt, manager) {
     return labels;
 }
 
-function cardFields(ctx, item) {
-    if (group(ctx)) return [];
-    const card = ctx.characters?.[ctx.characterId];
-    if (!present(card?.avatar) || item.sourceId !== JSON.stringify(['character', card.avatar])) return [];
-    const fields = [['description', '描述', 'charDescription'], ['personality', '性格', 'charPersonality'],
+function cardParts(card) {
+    return [['description', '描述', 'charDescription'], ['personality', '性格', 'charPersonality'],
         ['scenario', '情境', 'scenario']].map(([key, title, section]) => ({
         title, section, value: card.data?.[key] ?? card[key],
     })).filter(f => present(f.value));
+}
+
+// A character index can change during a group turn. Never use the speaker
+// name or the last message to guess the intended recipient.
+function target(ctx) {
+    return JSON.stringify([ctx.groupId, ctx.characterId, ctx.characters?.[ctx.characterId]?.avatar]);
+}
+
+function cardFields(ctx, item) {
+    const card = ctx.characters?.[ctx.characterId];
+    if (!present(card?.avatar)) return { reason: '无法确认本次回复的角色' };
+    if (item.sourceId !== JSON.stringify(['character', card.avatar]))
+        return { reason: group(ctx) ? '本次回复由其他群成员生成' : '当前角色与副本来源不一致' };
+    const fields = cardParts(card);
+    if (group(ctx)) {
+        const groups = ctx.groups?.filter?.(g => g && String(g.id) === String(ctx.groupId));
+        const current = groups?.length === 1 ? groups[0] : null;
+        const members = current?.members;
+        if (!Array.isArray(members) || members.filter(id => id === card.avatar).length !== 1 ||
+            current.disabled_members?.includes?.(card.avatar) || !Array.isArray(ctx.characters) ||
+            ctx.characters.filter(c => c?.avatar === card.avatar).length !== 1)
+            return { reason: '无法核实当前群成员或成员已停用' };
+        if (ctx.characters.some(c => c?.avatar !== card.avatar && members.includes(c?.avatar) &&
+            c && same(cardParts(c), fields))) return { reason: '多个群成员使用相同设定，无法唯一定位' };
+    }
     const expected = fields.map(f => f.title + '\n' + f.value).join('\n\n');
-    if (item.original === expected) return fields;
-    if (fields[0]?.section === 'charDescription' && fields[0].value === item.original) return [fields[0]];
-    return [];
+    if (item.original === expected) return { fields };
+    if (fields[0]?.section === 'charDescription' && fields[0].value === item.original) return { fields:[fields[0]] };
+    return { reason: '角色来源已变化，请核对并刷新匹配原文' };
 }
 
 // Never mutate a host message or a saved character/world source. Work from
@@ -61,6 +83,11 @@ export function composePrompt({ prompt, ctx, manager, activated, reminders = [],
     const additions = [], edits = new Map(), worlds = new Map(), ids = new Set(), sent = new Set();
     const compactTexts = texts.map(compact);
     let skipped = 0, replaced = 0, fallback = 0;
+    const details = [];
+    function record({ id, title }, status, reason) {
+        if (status === 'skipped') skipped++;
+        details.push({ id, title, status, reason });
+    }
     const presentInPrompt = value => {
         const part = compact(value);
         return compactTexts.some(t => t.includes(part));
@@ -73,30 +100,37 @@ export function composePrompt({ prompt, ctx, manager, activated, reminders = [],
     }
     function locate(section, value, whole) {
         const part = compact(value);
-        if (!part || !labels.length || protectedText.some(t => t.includes(part))) return -1;
+        if (!part || !labels.length) return { reason: '宿主未提供可核对的独立系统段' };
+        if (protectedText.some(t => t.includes(part))) return { reason: '原文与聊天历史或其他候选重合' };
         const matches = compactTexts.flatMap((t, i) => t.includes(part) ? [i] : []);
-        if (matches.length !== 1) return -1;
+        if (!matches.length) return { reason: '本次提示未找到对应原文，可能被裁剪或重新排版' };
+        if (matches.length !== 1) return { reason: '多处出现相同原文，无法唯一定位' };
         const index = matches[0], msg = prompt[index];
         if (edits.has(index) || labels[index] !== section || msg.role !== 'system' ||
             Object.keys(msg).some(k => !['role', 'content'].includes(k)) ||
             !once(compact(msg.content), part) || !once(msg.content, value) ||
-            (whole && msg.content.trim() !== value.trim())) return -1;
-        return index;
+            (whole && msg.content.trim() !== value.trim())) return { reason: '系统段归属、格式或匹配范围不明确' };
+        return { index };
     }
     for (const item of replacements) {
-        if (!present(item.original) || !present(item.sourceId) || !mayUse(item) ||
-            replacements.filter(r => r.sourceId === item.sourceId || r.original === item.original).length !== 1) {
-            skipped++; continue;
+        const skip = reason => record(item, 'skipped', reason);
+        if (!present(item.original) || !present(item.sourceId)) { skip('缺少来源或匹配原文'); continue; }
+        if (!mayUse(item)) { skip('本次提示已有相同内容或重复项目'); continue; }
+        if (replacements.filter(r => r.sourceId === item.sourceId || r.original === item.original).length !== 1) {
+            skip('多个副本使用同一来源或相同原文'); continue;
         }
         if (item.kind === 'character') {
-            const fields = cardFields(ctx, item);
-            const positions = fields.map(f => locate(f.section, f.value, true));
-            if (!positions.length || positions.includes(-1) || new Set(positions).size !== positions.length) {
-                skipped++; continue;
+            const {fields, reason} = cardFields(ctx, item);
+            if (reason) { skip(reason); continue; }
+            const matches = fields.map(f => locate(f.section, f.value, true));
+            const positions = matches.map(m => m.index);
+            if (!positions.length || matches.some(m => m.reason) || new Set(positions).size !== positions.length) {
+                skip(matches.find(m => m.reason)?.reason || '角色各字段无法分别定位'); continue;
             }
             positions.forEach((index, i) => edits.set(index, i === 0 ? item.text : null));
         } else if (item.kind === 'world') {
-            if (!Array.isArray(activated)) { skipped++; continue; }
+            if (!Array.isArray(activated)) { skip('宿主未提供可靠的世界书触发记录'); continue; }
+            if (!validWorldId(item.sourceId)) { skip('世界书来源缺少可核对的文件名或条目编号'); continue; }
             const matches = activated.filter(e => worldId(e) === item.sourceId);
             const sameText = activated.filter(e => present(e.content) && compact(e.content) === compact(item.original));
             if (!matches.length && !sameText.length && item.fallback === true && !presentInPrompt(item.original) &&
@@ -104,21 +138,29 @@ export function composePrompt({ prompt, ctx, manager, activated, reminders = [],
                 (plain || !chat) && validWorldId(item.sourceId)) {
                 append(item);
                 fallback++;
+                record(item, 'fallback', '世界书未触发，按设置另附一次');
                 continue;
             }
             const entry = matches[0];
-            if (matches.length !== 1 || sameText.length !== 1 || entry.content !== item.original ||
-                ![0, 1].includes(entry.position) || !validWorldId(item.sourceId)) { skipped++; continue; }
-            const index = locate(entry.position === 0 ? 'worldInfoBefore' : 'worldInfoAfter', item.original, false);
-            if (index < 0) { skipped++; continue; }
+            if (!matches.length) {
+                skip(sameText.length ? '已触发同文的其他世界书条目' : item.fallback ?
+                    '世界书未触发，存在同文或无法安全另附' : '世界书本轮未触发，未开启另附');
+                continue;
+            }
+            if (matches.length !== 1 || sameText.length > 1) { skip('触发条目编号或原文重复'); continue; }
+            if (entry.content !== item.original) { skip('世界书来源已变化，请核对并刷新匹配原文'); continue; }
+            if (![0, 1].includes(entry.position)) { skip('世界书插入位置不可核实'); continue; }
+            const { index, reason } = locate(entry.position === 0 ? 'worldInfoBefore' : 'worldInfoAfter', item.original, false);
+            if (reason) { skip(reason); continue; }
             const start = texts[index].indexOf(item.original), end = start + item.original.length;
             const changes = worlds.get(index) ?? [];
-            if (changes.some(c => c.start < end && c.end > start)) { skipped++; continue; }
+            if (changes.some(c => c.start < end && c.end > start)) { skip('世界书替换范围重叠'); continue; }
             changes.push({ start, end, text: item.text });
             worlds.set(index, changes);
-        } else { skipped++; continue; }
+        } else { skip('无法识别的替换来源'); continue; }
         mark(item);
         replaced++;
+        record(item, 'replaced', '已在本次提示替换原文');
     }
     for (const [index, changes] of worlds) {
         let text = texts[index];
@@ -128,8 +170,10 @@ export function composePrompt({ prompt, ctx, manager, activated, reminders = [],
         edits.set(index, text);
     }
     for (const item of reminders) {
-        if (mayUse(item)) append(item);
-        else skipped++;
+        if (mayUse(item)) {
+            append(item);
+            record(item, 'appended', '已附加至本次提示');
+        } else record(item, 'skipped', '本次提示已有相同内容或重复项目');
     }
     const prefix = additions.join('\n\n');
     let result = prompt;
@@ -141,7 +185,7 @@ export function composePrompt({ prompt, ctx, manager, activated, reminders = [],
             result.splice(first === -1 ? result.length : first, 0, { role: 'system', content: prefix });
         }
     } else if (prefix) result = prefix + '\n\n' + prompt;
-    return { prompt: result, appended: additions.length, replaced, fallback, skipped };
+    return { prompt: result, appended: additions.length, replaced, fallback, skipped, details };
 }
 
 function validWorldId(value) {
@@ -195,12 +239,48 @@ export async function checkBudget(ctx, data, candidate, signal, waitMs = 450) {
     return { allowed: true, available, approximate };
 }
 
+// Some hosts keep the old reply until the new one is ready. Others remove
+// it before assembling the request. Test both positions against the original
+// objects and their contents, including in-place changes of speaker or swipe.
+function regenerationBoundary(ctx) {
+    const { chat } = ctx, size = chat.length, old = chat.at(-1), parent = chat.at(-2);
+    const speaker = target(ctx);
+    function stamp(row) {
+        if (!present(row?.mes) || row.is_system || row.tt_swipe_cold) return null;
+        const selected = row.swipe_id ?? 0;
+        if (!Number.isSafeInteger(selected) || selected < 0 ||
+            row.swipes != null && !Array.isArray(row.swipes) ||
+            selected >= (row.swipes?.length || 1) ||
+            (row.swipes?.length && (row.swipes[selected] !== row.mes ||
+                row.swipes.length > 1 && row.swipe_id == null))) return null;
+        const info = row.swipe_info?.[selected];
+        return JSON.stringify([row.is_user, row.name, row.original_avatar, row.force_avatar, row.mes,
+            row.send_date, row.gen_started, selected, row.swipes?.length, row.extra?.aminCandidateV1,
+            info?.send_date, info?.gen_started, info?.extra?.aminCandidateV1]);
+    }
+    const prior = stamp(old), before = stamp(parent);
+    if (!prior || old.is_user || (size > 1 && (!before || parent === old))) return () => null;
+    return live => {
+        if (live.chat !== chat || target(live) !== speaker ||
+            (size > 1 && (chat[size - 2] !== parent || stamp(parent) !== before))) return null;
+        if (chat.length === size && chat.at(-1) === old && stamp(old) === prior) return true;
+        if (size > 1 && chat.length === size - 1 && chat.at(-1) === parent) return false;
+        return null;
+    };
+}
+
+const required = ['GENERATION_STARTED', 'GENERATION_AFTER_COMMANDS', 'GENERATE_AFTER_DATA',
+    'CHAT_CHANGED', 'GENERATION_STOPPED', 'GENERATION_ENDED'];
+export function supportsWorldScan(ctx) {
+    const events = ctx?.eventTypes ?? ctx?.event_types, bus = ctx?.eventSource;
+    return !!(bus?.on && (bus.removeListener || bus.off) && events?.WORLDINFO_ENTRIES_LOADED &&
+        required.every(k => events[k]));
+}
+
 // Generate() emits AFTER_DATA once for its request. generateRaw shares the
 // earlier prompt-ready hooks and must never consume this generation's data.
-export function watchPrompts({ getContext, current, provide, report, getManager = nativeManager, timeoutMs = 2500 }) {
+export function watchPrompts({ getContext, current, provide, provideWorld, report, getManager = nativeManager, timeoutMs = 2500 }) {
     const ctx = getContext(), bus = ctx?.eventSource, events = ctx?.eventTypes ?? ctx?.event_types;
-    const required = ['GENERATION_STARTED', 'GENERATION_AFTER_COMMANDS', 'GENERATE_AFTER_DATA',
-        'CHAT_CHANGED', 'GENERATION_STOPPED', 'GENERATION_ENDED'];
     const supported = !!(bus?.on && (bus.removeListener || bus.off) && required.every(k => events?.[k]));
     const subscriptions = [];
     let ticket, disposed = false, awaitingData = false, ambiguous = false;
@@ -228,6 +308,8 @@ export function watchPrompts({ getContext, current, provide, report, getManager 
             if (!scope?.key || !Array.isArray(live.chat)) return;
             scope.assertActive();
             const task = ticket = { key: scope.key, type, chat: live.chat, last: live.chat.at(-1), api: live.mainApi,
+                boundary: type === 'regenerate' ? regenerationBoundary(live) : null,
+                member: group(live) && present(live.characters?.[live.characterId]?.avatar) ? target(live) : null,
                 control: new AbortController(), activated: events.WORLD_INFO_ACTIVATED ? [] : null };
             if (opts?.signal) {
                 const abort = () => { if (ticket === task) stop(); };
@@ -242,6 +324,42 @@ export function watchPrompts({ getContext, current, provide, report, getManager 
         if (ticket.ready || type !== ticket.type || dryRun !== false || opts?.signal?.aborted ||
             opts?.quiet_prompt || opts?.quietToLoud || opts?.quietImage) return stop();
         ticket.ready = true;
+    });
+    // The same event also fires on chat preload. Only act once between
+    // AFTER_COMMANDS and activation for a non-quiet regular request.
+    if (provideWorld) on('WORLDINFO_ENTRIES_LOADED', async data => {
+        const task = ticket;
+        if (!task?.ready || task.scanned || task.used || task.sawWorld || disposed) return;
+        task.scanned = true;
+        const timeout = new AbortController();
+        const signal = AbortSignal.any([task.control.signal, timeout.signal]);
+        const timer = setTimeout(() => timeout.abort(), timeoutMs);
+        let scope;
+        try {
+            scope = current();
+            const live = getContext(), speaker = target(live);
+            const matches = () => {
+                const now = getContext();
+                return !signal.aborted && ticket === task && !task.used && !task.sawWorld &&
+                    scope?.key === task.key && current() === scope && now.chat === task.chat && now.mainApi === task.api &&
+                    speaker === target(now) && (!task.member || task.member === speaker) &&
+                    (!task.boundary || task.boundary(now) !== null);
+            };
+            if (!matches()) return;
+            scope.assertActive();
+            const grant = await untilAborted(provideWorld({ scope, signal }), signal);
+            if (!grant || !matches()) return;
+            const { projectWorldScan } = await untilAborted(import('./world-scan.js'), signal);
+            await untilAborted(grant.verify(), signal);
+            if (!matches()) return;
+            scope.assertActive();
+            grant.check();
+            const { skipped } = projectWorldScan(data, grant.rows);
+            if (skipped) report?.({ text: '本次世界书扫描跳过 ' + skipped + ' 项，条目未加载、原件已变化或来源不唯一。' });
+        } catch {
+            if (ticket === task && scope && current() === scope && !task.control.signal.aborted)
+                report?.({ error: true, text: '未能核对世界书生成快照，本次按酒馆原开关扫描。' });
+        } finally { clearTimeout(timer); }
     });
     on('WORLD_INFO_ACTIVATED', rows => {
         if (!ticket?.ready || ticket.used) return;
@@ -264,9 +382,14 @@ export function watchPrompts({ getContext, current, provide, report, getManager 
                 (data.type != null && data.type !== type) ||
                 !(api === 'openai' ? Array.isArray(original) : textApis.has(api) && present(original))) return;
             scope.assertActive();
-            const excludeLast = type === 'swipe';
+            const excludeLast = task.boundary ? task.boundary(live) : type === 'swipe';
+            if (excludeLast === null) return;
             if (excludeLast && (!task.last || task.last !== live.chat.at(-1) || task.last.is_user || task.last.is_system)) return;
-            const stamp = JSON.stringify(original);
+            const stamp = JSON.stringify(original), speaker = target(live);
+            if (task.member && task.member !== speaker) {
+                report?.({ error:true, text:'生成前群聊回复对象已变化，本次保留酒馆原提示。' });
+                return;
+            }
             // A blocked storage open or interrupted host import must not stall
             // the underlying generation indefinitely, even before counting.
             timeout = setTimeout(() => {
@@ -282,25 +405,35 @@ export function watchPrompts({ getContext, current, provide, report, getManager 
             const now = getContext();
             if (task !== ticket || current() !== scope || signal.aborted || now.chat !== task.chat ||
                 now.mainApi !== api || data.prompt !== original || stamp !== JSON.stringify(original)) return;
-            const result = composePrompt({ prompt: original, ctx: now, manager, activated: task.activated,
+            if (speaker !== target(now) || (task.boundary && task.boundary(now) !== excludeLast)) return;
+            const compose = ctx => composePrompt({ prompt: original, ctx, manager, activated: task.activated,
                 reminders: material.reminders, replacements: material.replacements });
+            const result = compose(now);
             let budget;
             if (result.prompt !== original) {
                 budget = await checkBudget(now, data, result.prompt, signal);
-                if (material.assertActive) await untilAborted(material.assertActive(), signal);
-                scope.assertActive();
-                const latest = getContext();
-                if (task !== ticket || current() !== scope || signal.aborted || latest.chat !== task.chat ||
-                    latest.mainApi !== api || data.prompt !== original || stamp !== JSON.stringify(original)) return;
-                if (!budget.allowed || limits(latest, data) !== budget.available) {
-                    report?.({ error: true, text: budget.reason || '上下文设置已变化，本次整组资料未加入。' });
-                    return;
-                }
+            }
+            // Diagnostic titles are protected too. Recheck authorization even
+            // when every replacement was skipped and no tokens were counted.
+            if (material.assertActive) await untilAborted(material.assertActive(), signal);
+            scope.assertActive();
+            const latest = getContext();
+            if (task !== ticket || current() !== scope || signal.aborted || latest.chat !== task.chat ||
+                latest.mainApi !== api || data.prompt !== original || stamp !== JSON.stringify(original)) return;
+            if (task.boundary && task.boundary(latest) !== excludeLast) return;
+            const fail = reason => report?.({ error: true, text: reason,
+                details: result.details.map(d => d.status === 'skipped' ? d : { ...d, status:'skipped', reason }) });
+            if (speaker !== target(latest) || !same(result, compose(latest)))
+                return fail('回复对象、来源或提示位置已变化，本次整组资料未加入。');
+            if (budget) {
+                if (!budget.allowed || limits(latest, data) !== budget.available)
+                    return fail(budget.reason || '上下文设置已变化，本次整组资料未加入。');
                 data.prompt = result.prompt;
             }
-            report?.({ text: '本次提示附加 ' + result.appended + ' 项，替换 ' + result.replaced + ' 项。' +
+            const skipped = result.details.filter(row => row.status === 'skipped');
+            report?.({ details:result.details, text: '本次提示附加 ' + result.appended + ' 项，替换 ' + result.replaced + ' 项。' +
                 (budget?.approximate ? '上下文按字节保守估算。' : '') +
-                (result.skipped ? '另有 ' + result.skipped + ' 项重复或来源无法核实，已跳过。' : '') });
+                (skipped.length ? '跳过 ' + skipped.length + ' 项。' + skipped[0].title.slice(0, 36) + ' · ' + skipped[0].reason : '') });
         } catch {
             if (!signal.aborted && scope && current() === scope) report?.({ error: true, text: '本次资料未能核对，未继续处理提示。' });
         } finally { clearTimeout(timeout); if (ticket === task) stop(); }

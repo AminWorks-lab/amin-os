@@ -64,3 +64,50 @@ export function changePreset(previous, key, action, data = {}) {
     } else throw Error('请先选择预设。');
     return { value: readLibrary(library), id };
 }
+
+const format = 'amin.writing.presets/1';
+
+function assertKind(key) {
+    if (!['writing', 'content'].includes(key)) throw Error('未知预设库。');
+}
+
+export function exportPresets(value, key) {
+    assertKind(key);
+    const items = readLibrary(value)[key].map(({ name, text }) => ({ name, text }));
+    if (!items.length) throw Error('这个库还没有已保存的预设。');
+    return JSON.stringify({ format, key, items }, null, 2);
+}
+
+export function mergePresets(previous, key, source) {
+    assertKind(key);
+    if (typeof source !== 'string' || source.length > 2_000_000) throw Error('预设 JSON 过大。');
+    let parsed;
+    try { parsed = JSON.parse(source); } catch { throw Error('请粘贴完整的预设 JSON。'); }
+    if (parsed?.format !== format || parsed.key !== key || Object.keys(parsed).length !== 3 ||
+        !Array.isArray(parsed.items) || !parsed.items.length || parsed.items.length > 1000) {
+        throw Error('请选择相同类型的预设库，每次最多导入 1000 项。');
+    }
+    const library = readLibrary(previous);
+    const normalize = name => name.trim().toLocaleLowerCase();
+    const names = new Map(library[key].map(item => [normalize(item.name), item]));
+    const added = [];
+    let skipped = 0;
+    for (const row of parsed.items) {
+        if (!row || Object.keys(row).length !== 2 || typeof row.name !== 'string' ||
+            typeof row.text !== 'string' || /[\r\n\0]/u.test(row.name) || key === 'writing' && !row.text.trim()) {
+            throw Error('预设只能包含名称和要求，文风说明不能为空。');
+        }
+        const { name, text } = row;
+        validateItem({ id: 'import', name, text });
+        let title = name.trim(), copy = 1;
+        while (names.has(normalize(title)) && names.get(normalize(title)).text !== text) {
+            title = name.trim().slice(0, 29) + ' 导入 ' + copy++;
+        }
+        if (names.has(normalize(title))) { skipped++; continue; }
+        const item = { id: 'preset-' + library.next++, name: title, text };
+        added.push(item);
+        names.set(normalize(title), item);
+        library[key].push(item);
+    }
+    return { value: readLibrary(library), added, skipped };
+}

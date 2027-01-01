@@ -111,5 +111,118 @@ export function mountHistory({ page, voice, add, button, signal, run, active, st
             await refresh();
         } catch { if (!signal.aborted) receipt.textContent = '删除未确认，请刷新音频库核对。'; }
     }
+    mountOtherHistory({ page, voice, add, button, signal, run, active, stop });
     return refresh;
+}
+
+function mountOtherHistory({ page, voice, add, button, signal, run, active, stop }) {
+    if (!voice?.otherChats) return;
+    const details = add(page, 'details', '', '', 'other-history');
+    add(details, 'summary', '', '管理其他聊天的本机录音');
+    const panel = add(details, 'div', 'stack panel');
+    add(panel, 'span', 'muted', '仅限本账号在此浏览器保存的录音。单独授权后可选聊天重听或删除，关闭本栏即撤回访问。');
+    const actions = add(panel, 'div', 'row');
+    const grant = button(actions, '申请本次访问', 'other-grant', authorize);
+    const close = button(actions, '结束访问', 'other-close', reset);
+    close.hidden = true;
+    const status = add(panel, 'div', 'muted', '', 'other-status');
+    status.setAttribute('role', 'status');
+    const content = add(panel, 'div', 'stack');
+    let controller, current, serial = 0;
+    function reset() {
+        serial++;
+        if (current) stop(current);
+        current = undefined;
+        controller?.abort();
+        controller = undefined;
+        voice.closeOther?.();
+        content.replaceChildren();
+        status.textContent = '';
+        grant.hidden = false;
+        close.hidden = true;
+    }
+    details.ontoggle = () => { if (!details.open) reset(); };
+    signal.addEventListener('abort', reset, { once: true });
+    function valid(stamp) {
+        if (stamp !== serial || signal.aborted || !details.open) return false;
+        active();
+        return true;
+    }
+    async function authorize() {
+        if (controller || !details.open) return;
+        const stamp = ++serial;
+        controller = new AbortController();
+        grant.hidden = true;
+        close.hidden = false;
+        status.textContent = '等待单独授权…';
+        try {
+            const choices = await voice.otherChats({ signal: controller.signal });
+            if (!valid(stamp)) return;
+            if (!choices?.length) {
+                reset();
+                status.textContent = choices ? '其他聊天暂无可用录音。' : '未授权。';
+                return;
+            }
+            status.textContent = '选择要查看的聊天。';
+            const select = add(add(content, 'label', 'field', '其他聊天'), 'select', '', '', 'other-chat');
+            add(select, 'option', '', '请选择').value = '';
+            for (const choice of choices) add(select, 'option', '', choice.label).value = choice.id;
+            const list = add(content, 'div', 'stack');
+            select.onchange = async () => {
+                const request = ++serial;
+                list.replaceChildren();
+                if (current) stop(current);
+                current = undefined;
+                if (!select.value) { status.textContent = '选择要查看的聊天。'; return; }
+                status.textContent = '正在读取录音…';
+                try {
+                    const rows = await voice.otherHistory(select.value);
+                    if (!valid(request)) return;
+                    status.textContent = '共 ' + rows.length + ' 段录音。';
+                    const search = add(list, 'input', '', '', 'other-search');
+                    search.type = 'search';
+                    search.placeholder = '筛选录音文字';
+                    const cards = add(list, 'div', 'stack');
+                    let limit = 15;
+                    const more = button(list, '显示更多', 'other-more', () => { limit += 15; render(); });
+                    function render() {
+                        const matches = rows.filter(row => row.text.includes(search.value.trim()));
+                        more.hidden = limit >= matches.length;
+                        cards.replaceChildren();
+                        for (const [i, item] of matches.slice(0, limit).entries()) {
+                            const card = add(cards, 'div', 'panel stack');
+                            add(card, 'div', 'muted', new Date(item.updatedAt).toLocaleString() + ' · ' + Math.ceil(item.size / 1024) + ' KB');
+                            add(card, 'div', '', item.text);
+                            const buttons = add(card, 'div', 'row');
+                            button(buttons, '重听', 'other-replay-' + i, async () => {
+                                if (!valid(request)) return;
+                                current = item.id;
+                                await run('replayOther', item.id);
+                                if (current === item.id) current = undefined;
+                            });
+                            const remove = button(buttons, '删除', 'other-remove-' + i, async () => {
+                                if (!valid(request) || remove.disabled) return;
+                                remove.disabled = true;
+                                try {
+                                    if (current === item.id) stop(item.id);
+                                    const deleted = await voice.removeOther(item.id);
+                                    if (valid(request) && deleted) await select.onchange();
+                                } catch {
+                                    if (valid(request)) status.textContent = '删除未确认，请重新选择聊天。';
+                                } finally { remove.disabled = false; }
+                            }, 'danger-text');
+                        }
+                    }
+                    search.oninput = () => { limit = 15; render(); };
+                    render();
+                } catch {
+                    if (valid(request)) status.textContent = '无法读取此聊天的录音，请重新选择。';
+                }
+            };
+        } catch {
+            if (stamp !== serial || signal.aborted) return;
+            reset();
+            status.textContent = '未能打开其他聊天的录音库。';
+        }
+    }
 }

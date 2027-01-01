@@ -144,6 +144,7 @@ export function renderLibrary(ui) {
         if (!items.length) note(list, '这里还没有能力。');
         for (const [i,s] of items.entries()) {
             const box = panel(list), index = prefs.skills.indexOf(s);
+            ui.locate(box, 'skill:' + s.id);
             ui.add(box, 'strong', s.icon + ' ' + s.name);
             note(box, (prefs.groups.find(g => g.id === s.group)?.name ?? '未分组') + ' · ' +
                 (s.mode === 'direct' ? '直接发动' : '指定对象'));

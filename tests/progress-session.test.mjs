@@ -109,6 +109,27 @@ test('启动写作不读取任何进度，朗读未获引用能力，选择时�
     assert.deepEqual(h.session.snapshot().apps.filter(a => a.running).map(a => a.id), [W,R]);
 });
 
+test('停供的副本不进入按次选择，其他应用仍可选取，同一条候选的旧引用也需重验来源偏好', async () => {
+    const hidden = {version:1,value:{privateCopies:['source-id']}};
+    const h = await harness({ initial(memory) { memory.record.preferences = { [C]:hidden }; } });
+    const writing = await h.app();
+    h.memory.confirm = async request => {
+        assert.equal(request.choices.length,2);
+        assert.ok(request.choices.every(row => row.owner === S));
+        assert.doesNotMatch(JSON.stringify(request.choices),/同行|林岚|隐藏/);
+        return [0];
+    };
+    const picked = await writing.references.pick();
+    assert.equal(picked.items[0].text,'70');
+    const second = await harness({installed:[W,C]});
+    const receiver = await second.app();
+    const ref = await receiver.references.pick();
+    assert.equal(ref.items[0].text,'同行');
+    second.memory.record.preferences = {[C]:hidden};
+    await assert.rejects(ref.verify(),{code:'EXPIRED'});
+    assert.deepEqual(second.calls,[]);
+});
+
 test('资料未启用或未安装时不提供，取消和非法选择不交付任何内容', async () => {
     const h = await harness({ installed: [W,C] });
     const writing = await h.app();
