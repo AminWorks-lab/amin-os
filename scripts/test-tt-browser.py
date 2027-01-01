@@ -67,7 +67,7 @@ function unmount(el) {
     lease.controller.abort();
     for (const dispose of lease.cleanups.reverse()) dispose();
     leases.delete(el);stats.unmounts++;
-    if (el.querySelector('.amin-platform-actions')) throw Error('mount lease did not remove controls');
+    if (el.querySelector('.amin-platform-actions,.amin-floor-stack')) throw Error('mount lease did not remove controls or panels');
 }
 function mount(el) {
     if(leases.has(el)) throw Error('duplicate host mount');
@@ -261,13 +261,27 @@ def exercise(page):
     js('tt.swipe(0)')
     value(70)
     assert js('tt.stats.saves===0 && !tt.snapshot()[2].extra.aminCandidateV1')
+    click('nav-home')
     click('minimize')
     floor(1).click()
-    expect(tid('progress-state')).to_contain_text('只读')
-    expect(tid('progress-save')).to_be_hidden()
-    click('minimize')
+    old = page.locator('#row-1 .amin-floor-stack > [data-floor-window="amin.status"]')
+    expect(old.get_by_test_id('progress-state')).to_contain_text('只读')
+    expect(old.get_by_test_id('progress-save')).to_be_hidden()
+    expect(tid('launcher')).to_have_attribute('aria-expanded', 'false')
+    floor(1).click()
+    expect(old).to_be_hidden()
+    expect(floor(1)).to_have_attribute('aria-expanded', 'false')
+    floor(1).click()
+    expect(old).to_be_visible()
     floor().click()
-    value(70)
+    latest = page.locator('#row-2 .amin-floor-stack > [data-floor-window="amin.status"]')
+    expect(latest.get_by_test_id('status-value-0-0')).to_have_value('70')
+    expect(tid('launcher')).to_have_attribute('aria-expanded', 'false')
+    js("tt.unmount(document.getElementById('row-1'))")
+    expect(old).to_have_count(0)
+    expect(latest.get_by_test_id('status-value-0-0')).to_have_value('70')
+    js("tt.mount(document.getElementById('row-1'))")
+    expect(floor(1)).to_have_attribute('aria-expanded', 'false')
     print('PASS TT03 independent candidates 70/100, no-event switch, metadata replacement, prior floor read-only')
 
     for key in ['b','other','group']:

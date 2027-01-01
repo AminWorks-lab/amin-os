@@ -1,5 +1,5 @@
 // The directory is the one registration point. Entry modules load on demand.
-const version = '0.8.0';
+const version = '0.8.1';
 function entry(id, name, description, category, color, permissions, load, loadModel, label, extra) {
     return {
         manifest: {
@@ -31,7 +31,7 @@ export const catalog = [
         manifest: {
             manifest: 1, api: 1, id: 'amin.reading', name: '朗读', kind: 'app', version, dataVersion: 1, category: '写作',
             description: '听一条消息或自己输入的文字，可分别调整旁白与对话。',
-            icon: 'wave', color: 'apricot', surfaces: ['window', 'floor'], floor: { label: '朗读本楼', action: 'play' },
+            icon: 'wave', color: 'apricot', surfaces: ['window', 'floor'], floor: { label: '朗读本楼', action: 'play', single: true },
             stores: ['chat'], shareBackup: true, permissions: ['voice', 'preferences'], provides: ['speech.speak@1'], uses: [], background: [],
         },
         load: () => import('./apps/reading/index.js'),
@@ -57,24 +57,30 @@ export const catalog = [
         loadModel: () => import('./apps/copies/model.js'),
     },
     entry('map', '地图', '查找地点、规划路线、估算行程。可以连同场景和时间一起出发。', '世界', 'aqua',
-        [...assistance, 'batch'], () => import('./apps/map/index.js'), () => import('./apps/map/model.js'), '看地图'),
+        [...assistance, 'batch'], () => import('./apps/map/index.js'), () => import('./apps/map/model.js'), '看地图',
+        { shortcutTargets: ['travel'] }),
     entry('effects', '能力面板', '整理能力，选择使用者和对象，管理生效、暂停与到期。', '资料', 'lilac',
-        ['sources', 'generate', 'preferences', 'batch'], () => import('./apps/effects/index.js'), () => import('./apps/effects/model.js'), '看能力'),
+        ['sources', 'bookLibrary', 'generate', 'preferences', 'batch'], () => import('./apps/effects/index.js'), () => import('./apps/effects/model.js'), '看能力'),
     entry('characters', '人物卡', '整理人物经历、外观和近况，按需引用已保存的设定。', '资料', 'rose',
-        [...assistance, 'batch', 'people'], () => import('./apps/characters/index.js'), () => import('./apps/characters/model.js'), '看人物'),
+        [...assistance, 'batch', 'people'], () => import('./apps/characters/index.js'), () => import('./apps/characters/model.js'), '看人物',
+        { nameSource: true, shortcutSource: 'person' }),
     entry('relationships', '人物关系', '记录谁认识谁、彼此怎么看，追踪关系的变化。', '资料', 'sky',
-        [...assistance], () => import('./apps/relationships/index.js'), () => import('./apps/relationships/model.js'), '看关系'),
+        [...assistance], () => import('./apps/relationships/index.js'), () => import('./apps/relationships/model.js'), '看关系',
+        { namePicker: true, shortcutTargets: ['relationship'] }),
     entry('scene', '场景与时间', '管理当前场景、在场人物与故事中的时钟。', '世界', 'sand',
-        [...assistance, 'timeline'], () => import('./apps/scene/index.js'), () => import('./apps/scene/model.js'), '看场景', { clock: true }),
+        [...assistance, 'timeline'], () => import('./apps/scene/index.js'), () => import('./apps/scene/model.js'), '看场景',
+        { clock: true, namePicker: true, shortcutSource: 'scene', shortcutTargets: ['plan'] }),
     entry('journal', '剧情档案', '整理关键事件、摘要、任务和线索，回到对应进度核对。', '资料', 'jade',
-        [...assistance, 'timeline'], () => import('./apps/journal/index.js'), () => import('./apps/journal/model.js'), '看档案'),
+        [...assistance, 'timeline'], () => import('./apps/journal/index.js'), () => import('./apps/journal/model.js'), '看档案',
+        { namePicker: true, shortcutTargets: ['memory'] }),
     entry('inventory', '背包与账本', '记录物品归属、数量和收支，核对余额与每笔变动。', '资料', 'apricot',
-        ['input'], () => import('./apps/inventory/index.js'), () => import('./apps/inventory/model.js'), '看背包'),
+        ['input', 'references'], () => import('./apps/inventory/index.js'), () => import('./apps/inventory/model.js'), '看背包',
+        { namePicker: true, shortcutTargets: ['item', 'account'] }),
     entry('information', '信息面板', '查询和推演信息，记录来源及可信程度。', '世界', 'sky',
-        [...assistance, 'research'], () => import('./apps/information/index.js'), () => import('./apps/information/model.js'), '看信息',
+        [...assistance, 'research', 'sources'], () => import('./apps/information/index.js'), () => import('./apps/information/model.js'), '看信息',
         { directoryLinks: true }),
     entry('organizations', '势力概览', '整理组织、成员、资源和各方往来。', '世界', 'slate',
-        [...assistance], () => import('./apps/organizations/index.js'), () => import('./apps/organizations/model.js'), '看势力'),
+        [...assistance, 'sources'], () => import('./apps/organizations/index.js'), () => import('./apps/organizations/model.js'), '看势力'),
     entry('worldbooks', '世界书管理', '浏览酒馆世界书，整理本聊天需要的条目组合。', '世界', 'jade',
         ['worldbooks'], () => import('./apps/worldbooks/index.js'), undefined, '世界书管理',
         { floor: { label: '世界书管理', single: true } }),
@@ -87,6 +93,37 @@ export const catalog = [
         () => import('./apps/dice/model.js'), '掷骰', { preservesInputs: true }),
     entry('extensions', '扩展工坊', '在当前聊天试装本地声明式小应用，管理保留的数据。', '工具', 'sand',
         [], () => import('./apps/extensions/index.js')),
+];
+
+// Keep the original Windows 10 start screen's pairings. Independent apps
+// can still be installed in any combination. Ranks leave room for the
+// system history and settings tiles, without a dependency on the shell.
+const startTiles = {
+    characters: [10, '#356099', 'wide'], inventory: [20, '#77572A'],
+    scene: [30, '#326B4D', 'wide'], journal: [40, '#825A48'],
+    map: [50, '#167271', 'wide'], status: [60, '#85459C'],
+    effects: [70, '#A32959', 'wide'], relationships: [80, '#96506D'],
+    information: [90, '#286CA3', 'wide'],
+    writing: [110, '#A04722'], reading: [120, '#824433'],
+    linkage: [140, '#2E6378', 'slimWide'], copies: [150, '#8A4B6B'],
+    organizations: [160, '#776825'], worldbooks: [170, '#4E6632'],
+    ai: [180, '#445188'], dice: [190, '#6E4FA2'], extensions: [200, '#465A64'],
+};
+const promptSources = new Set(['characters', 'copies', 'effects', 'information', 'journal',
+    'map', 'organizations', 'relationships', 'scene', 'status']);
+for (const { manifest } of catalog) {
+    const [rank, fill, size = 'medium'] = startTiles[manifest.id.slice(5)] ?? [500, '#365F83'];
+    manifest.start = { rank, fill, size };
+    if (promptSources.has(manifest.id.slice(5))) manifest.promptSource = true;
+}
+
+// Starting points for the editor only. Saving takes a fixed snapshot of
+// the selected packages, never a live subscription to future additions.
+export const presetExamples = [
+    { name: '写作与朗读', apps: ['amin.writing', 'amin.reading'] },
+    { name: '人物与世界', apps: ['amin.copies', 'amin.characters', 'amin.relationships', 'amin.organizations', 'amin.worldbooks'] },
+    { name: '剧情管理', apps: ['amin.status', 'amin.copies', 'amin.characters', 'amin.relationships', 'amin.scene',
+        'amin.map', 'amin.journal', 'amin.inventory', 'amin.effects', 'amin.linkage'] },
 ];
 
 const only = (value, key) => value !== null && typeof value === 'object' &&

@@ -175,7 +175,7 @@ export function createAI({ scope, manifest, assertActive, signal, confirm, setti
         return { stamp, label: target.label + ' · ' + preset.name + ' · 最多 ' + p.maxTokens + ' 输出' +
             (secret ? ' · 使用本页密钥' : '') };
     }
-    async function run(prompt, { signal: caller, assertActive: verifySource, verify, materials, schema } = {}, probe, automatic) {
+    async function run(prompt, { signal: caller, assertActive: verifySource, verify, materials, schema, inputOnly = false } = {}, probe, automatic) {
         const control = new AbortController(), stopped = control.signal;
         const detach = [connect(signal, control), connect(caller, control)];
         let timer, deadline, timedOut = false, task;
@@ -189,12 +189,16 @@ export function createAI({ scope, manifest, assertActive, signal, confirm, setti
             ensure(typeof prompt === 'string' && prompt.trim() && prompt.length <= 80000,
                 'PROMPT_SIZE', '提示内容为空或超过 8 万字符，请减少参考范围。');
             const initial = current(probe), { p, preset, target } = initial;
+            ensure(!inputOnly || p.mode !== 'quiet', 'UNAVAILABLE',
+                '静默生成可能附带聊天和世界书。仅提交输入内容时，请在 AI 设置中改用其他连接。');
             const stamp = JSON.stringify(initial);
             const install = identity();
             const secret = independent(p) ? forRequest(p) : undefined;
             detach.push(track(key, independent(p) ? p.id : null, control));
             if (p.mode === 'relay') ensure(secret, 'EXPIRED_KEY', 'TT 后台需要本页独立密钥，请到 AI 设置填写。');
-            const { messages, missing } = assemble(preset, prompt, materials);
+            const { messages, missing } = inputOnly
+                ? { messages: [{ role: 'user', content: prompt }], missing: [] }
+                : assemble(preset, prompt, materials);
             const body = independent(p) ? requestBody(p, messages, schema) : null;
             const text = messages.length === 1 && messages[0].role === 'user' ? messages[0].content :
                 messages.map(m => '[' + m.role + ']\n' + m.content).join('\n\n');
@@ -214,13 +218,14 @@ export function createAI({ scope, manifest, assertActive, signal, confirm, setti
                 if (verifyAI) { await untilAborted(verifyAI(stopped), stopped); guard(); }
             };
             const details = independent(p) ? (secret ? '随请求携带本页密钥。' : '本次不携带密钥。') :
-                p.mode === 'profile' ? '采用连接的采样参数，不切换主聊天。' :
+                p.mode === 'profile' ? (inputOnly ? '不附加酒馆连接的预设与指令。' : '采用连接的采样参数，不切换主聊天。') :
                 p.mode === 'quiet' ? '酒馆会按静默预设另行组装上下文，可能附带聊天和世界书。' : '宿主可能另附自身设置。';
             const ok = automatic ? automatic === routeSnapshot().stamp : await untilAborted(confirm({
                 title: independent(p) ? '交给独立模型' : '交给酒馆模型',
                 description: [manifest.name || app || '写作', '本次使用' + target.label + '，可能产生费用。', details,
                     p.mode === 'relay' ? '首次连接时 TT 可能另弹地址授权框。请核对地址，确认是你配置的服务后再决定是否信任。' : '',
-                    '预设「' + preset.name + '」 · 输出上限 ' + p.maxTokens + ' · ' + p.timeout + ' 秒',
+                    (inputOnly ? '仅提交以下内容，跳过应用提示预设' : '预设「' + preset.name + '」') +
+                        ' · 输出上限 ' + p.maxTokens + ' · ' + p.timeout + ' 秒',
                     missing.length ? '未提供，已略过 ' + missing.join('、') : ''].filter(Boolean).join('\n'),
                 preview, accept: probe ? '测试一次' : '生成候选', signal: stopped,
             }), stopped);
@@ -241,7 +246,7 @@ export function createAI({ scope, manifest, assertActive, signal, confirm, setti
                 const ctx = context();
                 if (body) return untilAborted(independentRequest(fetchImpl, p, body, secret?.value, stopped, probe?.kind === 'stream'), stopped);
                 if (p.mode === 'quiet') ensure(!scope.generating, 'UNAVAILABLE', '酒馆正在生成正文，请完成后再发起静默生成。');
-                return hostRequest(ctx, p, messages, stopped, text);
+                return hostRequest(ctx, p, messages, stopped, text, inputOnly);
             }), stopped);
             await verifyLive();
             guard();
@@ -274,11 +279,11 @@ export function createAI({ scope, manifest, assertActive, signal, confirm, setti
         }
     }
 
-    async function hostRequest(ctx, p, messages, stopped, text) {
+    async function hostRequest(ctx, p, messages, stopped, text, inputOnly) {
         try {
             if (p.mode === 'profile') {
                 const value = await ctx.ConnectionManagerRequestService.sendRequest(p.connection, messages, p.maxTokens,
-                    { stream: false, signal: stopped, extractData: true, includePreset: true, includeInstruct: true });
+                    { stream: false, signal: stopped, extractData: true, includePreset: !inputOnly, includeInstruct: !inputOnly });
                 return value?.content;
             }
             if (p.mode === 'quiet') return await ctx.generateQuietPrompt({ quietPrompt: text, responseLength: p.maxTokens });

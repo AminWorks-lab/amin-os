@@ -6,11 +6,34 @@ import argparse
 from playwright.sync_api import expect, sync_playwright
 
 base = runpy.run_path(str(Path(__file__).with_name('test-linkage-browser.py')))
-app, room, preview = base['app'], base['open_room'], base['SOURCE']
+room, preview = base['open_room'], base['SOURCE']
+
+
+def app(page, name):
+    if page.get_by_test_id('launcher').get_attribute('aria-expanded') == 'false':
+        page.get_by_test_id('launcher').click()
+    base['app'](page, name)
 
 
 def last(page):
     return page.locator('#chat .mes').last.get_by_test_id('floor-summary')
+
+
+def show_turn(page, index=-1):
+    launcher = page.get_by_test_id('launcher')
+    if launcher.get_attribute('aria-expanded') == 'true':
+        page.get_by_test_id('nav-home').click()
+        page.get_by_test_id('minimize').click()
+    row = page.locator('#chat .mes').nth(index)
+    key = row.get_by_test_id('floor-summary')
+    pane = row.locator('.amin-floor-stack > [data-floor-window="summary"]')
+    if key.get_attribute('aria-expanded') == 'true':
+        key.click()
+        expect(pane).to_be_hidden()
+    key.click()
+    expect(pane.get_by_test_id('turn-view')).to_be_visible()
+    expect(key).to_have_attribute('aria-expanded', 'true')
+    expect(launcher).to_have_attribute('aria-expanded', 'false')
 
 
 def exercise(page):
@@ -35,7 +58,7 @@ def exercise(page):
     click('link-save')
     yes()
     expect(last(page)).to_contain_text('重生成沿用楼前')
-    last(page).click()
+    show_turn(page)
     expect(tid('turn-view')).to_contain_text('我花了30元买了一张船票')
     tid('turn-view').locator('summary').first.click()
     expect(tid('turn-view')).to_contain_text('船票')
@@ -49,7 +72,7 @@ def exercise(page):
     change(7)
     click('status-refresh')
     expect(tid('progress-notice')).to_contain_text('核验')
-    last(page).click()
+    show_turn(page)
     expect(tid('turn-owners')).to_contain_text('状态面板')
     expect(tid('turn-owners')).to_contain_text('背包与账本')
     click('turn-rewind')
@@ -65,7 +88,7 @@ def exercise(page):
     expect(tid('inventory-account-0')).to_contain_text('100.00 元')
     click('inventory-tab-items')
     expect(tid('inventory-item-0')).to_have_count(0)
-    last(page).click()
+    show_turn(page)
     click('turn-undo')
     yes()
     expect(last(page)).to_contain_text('重生成')
@@ -87,14 +110,14 @@ def exercise(page):
     expect(value).to_have_value('2')
     page.locator('#chat .choice').last.click()
     expect(value).to_have_value('7')
-    last(page).click()
+    show_turn(page)
     records = tid('turn-view').locator('[data-testid^="turn-record-"]')
     expect(records).to_have_count(4)
     records.last.locator('[data-testid^="turn-history-"]').click()
     expect(tid('progress-results')).to_contain_text('符合条件的记录 · 1 ·')
     page.locator('#advance').click()
     expect(page.locator('#chat .mes')).to_have_count(3)
-    page.locator('#chat .mes').nth(1).get_by_test_id('floor-summary').click()
+    show_turn(page, 1)
     expect(tid('turn-view')).to_contain_text('历史楼层只供核对')
     expect(tid('turn-undo')).to_have_count(0)
     expect(tid('turn-rewind')).to_have_count(0)
@@ -120,7 +143,7 @@ def proposals(page):
     page.locator('.demo > summary').click()
     page.locator('#advance').click()
     expect(last(page)).to_contain_text('待核对')
-    last(page).click()
+    show_turn(page)
     expect(tid('turn-pending')).to_contain_text('核对新人数')
     click('turn-review')
     expect(tid('link-review')).to_be_visible()
@@ -130,7 +153,7 @@ def proposals(page):
     expect(tid('status-value-0-0')).to_have_value('2')
     page.locator('#advance').click()
     expect(last(page)).to_contain_text('待核对')
-    last(page).click()
+    show_turn(page)
     click('turn-review')
     click('link-save')
     click('consent-yes')
@@ -138,7 +161,7 @@ def proposals(page):
     expect(last(page)).not_to_contain_text('待核对')
     app(page, 'status')
     expect(tid('status-value-0-0')).to_have_value('3')
-    last(page).click()
+    show_turn(page)
     click('turn-undo')
     click('consent-yes')
     app(page, 'status')
@@ -156,7 +179,7 @@ def first_edit(page):
         tid('status-value-0-0').fill(amount)
         click('progress-save')
         expect(tid('progress-state')).to_contain_text('已保存')
-    last(page).click()
+    show_turn(page)
     click('turn-rewind')
     expect(page.locator('.decision')).to_contain_text('初始空白')
     click('consent-yes')

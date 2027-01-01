@@ -15,6 +15,10 @@ export function empty() {
         places: [], current: '', plans: [], events: [], log: [], shareClock: false,
     };
 }
+export function shortcutSource(value, sourceId) {
+    const p = value.places.find(place => place.id === sourceId);
+    return p?.name.trim() ? { name:p.name.trim(), mapId:p.mapId, nodeId:p.nodeId } : null;
+}
 export function place(id, name = '新场景') {
     return { id, name, description: '', people: '', weather: '', objects: '', mapId: '', nodeId: '', share: false, left: null };
 }

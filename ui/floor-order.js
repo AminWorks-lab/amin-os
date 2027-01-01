@@ -31,8 +31,9 @@ export function floorSort(node,{order,reveal,save,report}) {
         button.setAttribute('aria-keyshortcuts','Alt+ArrowLeft Alt+ArrowRight Alt+ArrowUp Alt+ArrowDown');
         const click=button.onclick;
         button.onclick=event=>{
-            if (!suppress || event?.detail===0) click(event);
+            const allowed=!suppress || event?.detail===0;
             suppress=false;
+            if (allowed) return click(event);
         };
         button.onkeydown=event=>{
             if (event.key==='Escape' && drag) {clear();event.stopPropagation();return;}

@@ -205,6 +205,16 @@ export function destinations(value) {
     const m = byId(value.maps,current.mapId);
     return m.nodes.filter(p => p.found && p.id !== current.id).map(p => location(value,m,p));
 }
+// A broken binding must never silently fall back to another place of the same name.
+export function plannedDestination(value, {mapId, nodeId, name}) {
+    const current = currentLocation(value);
+    if (!current) return '';
+    const choices = destinations(value);
+    if (mapId || nodeId)
+        return choices.find(p => p.mapId === mapId && p.id === nodeId)?.id || '';
+    const matches = [current,...choices].filter(p => p.name.trim() === name);
+    return matches.length === 1 && matches[0] !== current ? matches[0].id : '';
+}
 export function speedKmh(t) { return t.speed * units[t.unit]; }
 export function estimate(route,speed) {
     if (route.km == null) return null;

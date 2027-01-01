@@ -22,17 +22,41 @@ function describe(item) {
         version && '稿件 ' + version, item.temporary && '仅本次会话'].filter(Boolean).join(' · ');
 }
 
-export function mountHistory({ page, voice, add, button, signal, run, active, stop }) {
+export function mountHistory({ page, library = page, floor, voice, add, button, signal, run, active, stop }) {
     if (!voice?.history) return;
     const doc = page.ownerDocument;
-    const details = add(page, 'details', '', '', 'history');
-    add(details, 'summary', '', '本聊天的本机音频库');
+    // host/floors.js uses numeric swipe positions when no stable marker exists.
+    const marked = typeof floor?.candidateId === 'string' && !!floor.candidateId.trim() &&
+        typeof floor.messageId === 'string' && !!floor.messageId.trim();
+    let candidateOnly = marked;
+    const details = add(library, 'details', '', '', 'history');
+    add(details, 'summary', '', marked ? '本条候选录音与本聊天音频库' : '本聊天的本机音频库');
     const layout = add(details, 'div', 'stack');
+    if (marked) {
+        const filters = add(layout, 'div', 'row');
+        const candidate = button(filters, '本条候选', 'history-candidate', () => choose(true));
+        const chat = button(filters, '本聊天', 'history-chat', () => choose(false));
+        function indicate() {
+            candidate.setAttribute('aria-pressed', String(candidateOnly));
+            chat.setAttribute('aria-pressed', String(!candidateOnly));
+            candidate.className = candidateOnly ? 'primary' : 'quiet';
+            chat.className = candidateOnly ? 'quiet' : 'primary';
+        }
+        function choose(value) {
+            candidateOnly = value;
+            indicate();
+            limit = 15;
+            show();
+        }
+        indicate();
+    } else if (floor) {
+        add(layout, 'small', 'muted', '本楼缺少稳定候选标识，显示本聊天的录音。');
+    }
     add(layout, 'span', 'muted', '重听和下载只读取本机音频。重新生成会用当前语音服务和原段落参数，确认后另存一份。');
     const actions = add(layout, 'div', 'row');
     const search = add(actions, 'input', 'stretch', '', 'history-search');
     search.type = 'search';
-    search.placeholder = '查文字、原楼层、候选或稿件';
+    search.placeholder = '查文字、原楼层、候选、稿件或声线';
     search.setAttribute('aria-label', search.placeholder);
     button(actions, '刷新', 'history-refresh', refresh);
     const receipt = add(layout, 'span', 'muted', '', 'history-status');
@@ -63,12 +87,30 @@ export function mountHistory({ page, voice, add, button, signal, run, active, st
         else { generation++; items = []; list.replaceChildren(); }
     };
     search.oninput = () => { limit = 15; show(); };
+    function current() {
+        if (signal.aborted) return false;
+        if (!floor) return true;
+        try { floor.assertActive(); return true; }
+        catch {
+            list.replaceChildren();
+            more.hidden = true;
+            receipt.textContent = '楼层已变化，请重新打开朗读。';
+            return false;
+        }
+    }
     function show() {
+        if (!current()) return;
         list.replaceChildren();
         const term = search.value?.trim().toLowerCase();
-        const found = term ? items.filter(item => (describe(item) + ' ' + item.text).toLowerCase().includes(term)) : items;
+        const found = items.filter(item => {
+            if (candidateOnly && (item.source?.messageId !== floor.messageId ||
+                item.source?.candidateId !== floor.candidateId)) return false;
+            return !term || [describe(item), item.text, item.voiceName, PROVIDERS[item.provider], item.emotion]
+                .join(' ').toLowerCase().includes(term);
+        });
         receipt.textContent = found.length ? '共 ' + found.length + ' 段' :
-            term ? '没有匹配的音频。' : '还没有本机音频。浏览器本机朗读不生成文件。';
+            term ? '没有匹配的音频。' : candidateOnly ? '未找到本条候选的录音，可切换到「本聊天」查找。' :
+                '还没有本机音频。浏览器本机朗读不生成文件。';
         more.hidden = found.length <= limit;
         for (const [i, item] of found.slice(0, limit).entries()) {
             const card = add(list, 'div', 'stack panel');
@@ -81,10 +123,10 @@ export function mountHistory({ page, voice, add, button, signal, run, active, st
                 '停顿 ' + (item.pauseMs || 0) + ' 毫秒',
             ].filter(Boolean).join(' · '));
             const row = add(card, 'div', 'row');
-            button(row, '重听', 'replay-' + i, () => run('replay', item.id));
-            button(row, '下载', 'download-' + i, () => download(item.id));
-            button(row, '重新生成', 'regenerate-' + i, () => run('regenerate', item.id));
-            button(row, '删除', 'remove-' + i, () => remove(item));
+            button(row, '重听', 'replay-' + i, () => current() && run('replay', item.id));
+            button(row, '下载', 'download-' + i, () => current() && download(item.id));
+            button(row, '重新生成', 'regenerate-' + i, () => current() && run('regenerate', item.id));
+            button(row, '删除', 'remove-' + i, () => current() && remove(item));
         }
     }
     async function download(id) {

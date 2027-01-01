@@ -65,6 +65,8 @@ export function originalPicker({ add, button }, parent, { host, active, signal, 
     const body = add(panel, 'div', 'stack');
     add(body, 'span', 'muted', '点来源才读取当前原件。仅勾选的标题和正文用于下一次生成。原件不随楼层回退。');
     const controls = add(body, 'div', 'row');
+    const chooser = add(body, 'div', 'row');
+    const origin = new WeakMap();
     const info = add(body, 'span', 'muted', '', 'originals-status');
     info.setAttribute('role', 'status');
     const search = add(body, 'input', '', '', 'originals-filter');
@@ -113,7 +115,7 @@ export function originalPicker({ add, button }, parent, { host, active, signal, 
             text.style.whiteSpace = 'pre-wrap';
             text.style.overflowWrap = 'anywhere';
             toggle.onchange = () => {
-                if (signal.aborted) return;
+                if (signal.aborted || !list.contains(toggle)) return;
                 if (toggle.checked) chosen.set(row.id, row);
                 else chosen.delete(row.id);
                 update();
@@ -127,27 +129,63 @@ export function originalPicker({ add, button }, parent, { host, active, signal, 
         search.hidden = true;
         list.replaceChildren();
     }
-    async function load(kind) {
-        const request = ++generation;
+    function offerBooks(kind, books) {
+        chooser.hidden = false;
+        const select = add(chooser, 'select', 'stretch', '', 'book-select');
+        select.setAttribute('aria-label', '选择' + labels[kind]);
+        add(select, 'option', '', '选择一本书（共 ' + books.length + ' 本）').value = '';
+        for (const book of books) add(select, 'option', '', book.name).value = book.key;
+        select.options[0].disabled = true;
+        host.mountBookSearch?.(select);
+        select.onchange = () => {
+            const book = books.find(item => item.key === select.value);
+            if (book && chooser.contains(select)) return load(kind, book);
+        };
+        button(chooser, '读取全部', 'books-all', () => {
+            if (!chooser.contains(select)) return;
+            select.value = '';
+            return load(kind, null);
+        }, 'quiet');
+        info.textContent = '换书会保留已勾选的条目。';
+    }
+    async function load(kind, book) {
+        if (signal.aborted) return;
+        const request = ++generation, subset = !!book;
         hideList();
         info.textContent = '正在读取' + labels[kind] + '…';
         try {
-            const items = await host.listSources(kind);
+            let items;
+            if (book === undefined) {
+                chooser.replaceChildren();
+                chooser.hidden = true;
+                if (kind.startsWith('world') && host.listSourceBooks) {
+                    const books = await host.listSourceBooks(kind);
+                    if (signal.aborted || request !== generation) return;
+                    active();
+                    if (books.length > 1) return offerBooks(kind, books);
+                    if (!books.length) items = [];
+                    else book = books[0];
+                }
+            }
+            items ??= await (book ? host.listSources(kind, undefined, book.key) : host.listSources(kind));
             if (signal.aborted || request !== generation) return;
             active();
             visible = items.map(row => copyRow(kind, row));
             const ids = new Set(visible.map(row => row.id));
             if (ids.size !== visible.length) throw Error('项目编号重复，请检查原件。');
+            if (book) for (const row of visible) origin.set(row, book.key);
             const stale = [...chosen.values()].filter(row => row.kind === kind &&
+                (!subset || origin.get(row) === book.key || ids.has(row.id)) &&
                 !visible.some(v => JSON.stringify(v) === JSON.stringify(row)));
             for (const row of stale) chosen.delete(row.id);
             if (stale.length) update();
-            info.textContent = labels[kind] + ' · ' + items.length + ' 项' +
+            info.textContent = (book?.name || labels[kind]) + ' · ' + items.length + ' 项' +
                 (stale.length ? '，已移除变化的项目，请重新勾选。' : '');
             search.hidden = !items.length;
             draw();
         } catch (error) {
             if (signal.aborted || request !== generation) return;
+            try { active(); } catch { return; }
             hideList();
             info.textContent = error.message || '读取失败，请重试。';
         }
@@ -158,6 +196,8 @@ export function originalPicker({ add, button }, parent, { host, active, signal, 
     function clear() {
         generation++;
         chosen.clear();
+        chooser.replaceChildren();
+        chooser.hidden = true;
         hideList();
         info.textContent = '';
         summary();
@@ -168,6 +208,13 @@ export function originalPicker({ add, button }, parent, { host, active, signal, 
     return {
         rows: () => [...chosen.values()],
         items: () => [...chosen.values()].map(material),
+        restore(rows) {
+            if (signal.aborted || chosen.size) return;
+            active();
+            for (const row of rows) chosen.set(row.id, row);
+            update();
+            draw();
+        },
         clear,
     };
 }

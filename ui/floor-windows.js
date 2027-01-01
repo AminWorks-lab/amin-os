@@ -3,9 +3,14 @@ const widths = ['100%', '75%', '50%'];
 const heights = ['min(58vh, 560px)', 'min(80vh, 850px)', 'none'];
 const alignments = ['0 auto 0 0', '0 auto', '0 0 0 auto'];
 
-export function floorWindows(anchor, services) {
+export function floorWindows(anchor, services, reflect, openApp) {
     const doc=anchor.ownerDocument, records=new Map();
     let group;
+    const expanded=id=>records.get(id)?.expanded() ?? false;
+    function update(id) {
+        if (group) group.hidden=![...records.values()].some(r=>!r.host.hidden);
+        reflect(id, expanded(id));
+    }
     function close(record) {
         if (records.get(record.app.id)!==record) return;
         records.delete(record.app.id);
@@ -13,14 +18,14 @@ export function floorWindows(anchor, services) {
         try { record.release?.(); } finally {
             record.host.remove();
             if (!records.size) {group?.remove();group=null;}
+            update(record.app.id);
         }
     }
     async function open(app,floor,prefs) {
         floor.assertActive();
         const existing=records.get(app.id);
         if (existing) {
-            existing.expand();
-            existing.title.focus();
+            existing.toggle();
             return;
         }
         const session=services.session();
@@ -28,7 +33,6 @@ export function floorWindows(anchor, services) {
         const host=doc.createElement('div');
         host.className='amin-floor-window';
         host.dataset.floorWindow=app.id;
-        host.style.display='block';
         host.style.minWidth='0';
         const shadow=host.attachShadow({mode:'open'});
         const add=(parent,tag,cls='',text='')=>{
@@ -41,12 +45,15 @@ export function floorWindows(anchor, services) {
         const link=add(shadow,'link');
         link.rel='stylesheet';link.href=services.styleURL;
         add(shadow,'style').textContent=[
-            '.inline-pane {background:var(--paper);border:1px solid var(--line);border-radius:14px;min-width:min(100%,280px);max-width:100%;overflow:hidden}',
+            ':host {display:block;min-width:0;container-type:inline-size}',
+            ':host([hidden]) {display:none}',
+            '.inline-pane {background:var(--paper);border:1px solid var(--line);border-radius:var(--radius, 10px);min-width:min(100%,280px);max-width:100%;overflow:hidden}',
             '.inline-tools {padding:8px 10px;background:var(--card);border-bottom:1px solid var(--line);display:flex;flex-wrap:wrap;align-items:center;gap:5px}',
             '.inline-tools button {font-size:13px;padding:4px 8px;min-height:32px}',
             '.inline-title {flex:1 1 145px;overflow-wrap:anywhere}',
             '.inline-content {padding:12px;overflow:auto;overflow-wrap:anywhere;min-width:0}',
             '.inline-content:focus-visible {outline-offset:-3px}',
+            '@container (max-width: 420px) {.inline-title {flex-basis:100%} .inline-content,.inline-tools {padding:6px} .inline-tools button {padding-inline:5px}}',
         ].join('\n');
         const pane=add(shadow,'section','inline-pane');
         const bar=add(pane,'div','inline-tools');
@@ -56,7 +63,13 @@ export function floorWindows(anchor, services) {
         const content=add(pane,'div','inline-content');
         content.tabIndex=0;
         const holder=add(content,'div');
-        const record={app,host,title,control:new AbortController(),expand:()=>fold(false)};
+        const record={app,host,control:new AbortController(), check:floor.assertActive,
+            single:app.floor?.single || floor.latest && app.stores?.includes('progress'),
+            expanded:()=>!host.hidden && !content.hidden,
+            toggle(){
+                host.hidden=record.expanded();
+                fold(false);
+            }};
         const button=(key,text,fn)=>{
             const b=add(bar,'button','quiet',text);
             b.type='button';b.dataset.testid='inline-'+key;
@@ -82,8 +95,8 @@ export function floorWindows(anchor, services) {
             content.hidden=hidden;
             collapse.textContent=hidden?'展开':'折叠';
             collapse.setAttribute('aria-expanded',String(!hidden));
+            update(app.id);
         }
-        fold(false);
         button('close','关闭',()=>close(record));
         if (!group) {
             group=doc.createElement('div');
@@ -92,9 +105,42 @@ export function floorWindows(anchor, services) {
         }
         group.append(host);
         records.set(app.id,record);
+        fold(false);
         applyTheme(record,prefs);
         try {
-            const release=await session.mount(app.id,holder,{action:app.floor.action,floor,inline:true},record.control.signal);
+            const signal=record.control.signal;
+            let release;
+            if (app.id==='history') release=await session.mountHistory(holder,floor,signal);
+            else if (app.id==='summary') {
+                const notice=add(holder,'p','notice');
+                notice.hidden=true;
+                const area=add(holder,'div','stack');
+                const report=item=>{notice.hidden=false;notice.textContent=item.text;};
+                let revision=0;
+                record.refresh=async()=>{
+                    if (signal.aborted) return;
+                    const token=++revision;
+                    area.textContent='正在核对候选和保存版本…';
+                    try {
+                        const [index,{displayTurn}]=await Promise.all([session.turnSummaries(),import('./turns.js')]);
+                        if (signal.aborted || token!==revision) return;
+                        floor.assertActive();
+                        const snapshot=index?.detail(floor);
+                        if (!snapshot) throw Error('本楼没有可核对的修改。');
+                        area.replaceChildren();
+                        displayTurn(area,{floor,signal,snapshot,openApp,report,refresh:record.refresh});
+                    } catch(error) {
+                        if (signal.aborted || token!==revision) return;
+                        area.textContent=error.message || '本楼记录已变化。';
+                        const retry=add(area,'button','quiet','重新核对');
+                        retry.type='button';retry.onclick=record.refresh;
+                    }
+                };
+                await record.refresh();
+            } else {
+                const action=app.floor.action==='play' ? undefined : app.floor.action;
+                release=await session.mount(app.id,holder,{action,floor,inline:true},signal);
+            }
             if (record.control.signal.aborted) {release?.();return;}
             record.release=release;
             floor.assertActive();
@@ -108,10 +154,15 @@ export function floorWindows(anchor, services) {
         host.dataset.zoom=String(override?.zoom || prefs?.zoom || 100);
     }
     return {
-        open,
-        sync(apps,prefs) {
+        open,expanded,
+        single(id) {const record=records.get(id);return record?.single ? record : null;},
+        close,
+        refreshSummary(){void records.get('summary')?.refresh?.();},
+        sync(apps,prefs,history,summary) {
             for (const record of records.values()) {
-                if (!prefs?.floorWindows || !apps.some(a=>a.id===record.app.id)) close(record);
+                const id=record.app.id;
+                const available=id==='history'?history:id==='summary'?summary:apps.some(a=>a.id===id);
+                if (prefs?.floorWindows===false || !available) close(record);
                 else applyTheme(record,prefs);
             }
         },

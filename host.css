@@ -1,3 +1,11 @@
+/* Original local AminOS wordmark. The SIL license travels with the font. */
+@font-face {
+    font-family: "Amin Courgette";
+    src: url("./ui/fonts/Courgette-Regular.ttf") format("truetype");
+    font-weight: 400;
+    font-style: normal;
+    font-display: swap;
+}
 #chat .amin-platform-actions,
 #chat .amin-platform-actions > .amin-platform-overflow {
     display: flex;
@@ -18,7 +26,12 @@
     gap:.6rem;
     margin-block:.6rem;
     min-width:0;
+    width:100%;
+    max-width:100%;
+    box-sizing:border-box;
 }
+#chat .amin-floor-stack[hidden],
+#chat .amin-floor-stack > .amin-floor-window[hidden] {display:none!important}
 #chat .amin-platform-actions .amin-floor-quick,
 #chat .amin-platform-actions .amin-floor-result {
     display:flex;
@@ -63,7 +76,7 @@
     touch-action: manipulation;
 }
 #chat .amin-platform-actions button:hover,
-#chat .amin-platform-actions .amin-platform-more[aria-expanded=true] {
+#chat .amin-platform-actions button[aria-expanded=true] {
     background: color-mix(in srgb, currentColor 10%, transparent);
 }
 @media (pointer: coarse) {

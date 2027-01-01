@@ -17,12 +17,13 @@ export function tileSummary(mode, rows, expected) {
 
 // A tile stores a reference only. Never carry a title, value or last result to
 // another view or treat a previous successful fetch as permission for a new one.
-export function livePanel(ui, session, prefs, active) {
+export function livePanel(ui, session, prefs, active, showTiles = () => {}) {
     const { box, button, label, openApp, element } = ui;
     const panel = box('desk-live');
     const task = searchTask();
     function clear() {
         task.cancel();
+        showTiles([]);
         panel.replaceChildren();
         panel.hidden = true;
     }
@@ -35,6 +36,7 @@ export function livePanel(ui, session, prefs, active) {
             if (!active() || !panel.isConnected) return;
             const grid = box('desktop-grid');
             const visible = visibleTiles(selected, rows, session.snapshot().apps);
+            showTiles(visible);
             for (const { index, app, title, text, key } of visible) {
                 const node = button('live-' + index, title, () => openApp(app.id, {focusId:key}), 'desk-value');
                 node.prepend(label(app.name, 'muted'));

@@ -11,6 +11,7 @@ import { applyBatch, emptyGraph, encode } from '../services/progress/model.js';
 import { sha256HexSync } from '../services/progress/digest.js';
 import * as status from '../apps/status/model.js';
 import { mountWorkspace } from '../ui/progress.js';
+import { quickSaveTitle } from '../ui/checkpoints.js';
 import { selection } from '../host/selection.js';
 
 const S = 'amin.status';
@@ -286,6 +287,43 @@ test('按当前路径发言人筛选，区分同名角色和用户，保留核�
     assert.equal(info.versions[2].speaker,undefined);
     chat[2].mes='免费过河';
     assert.equal(historyDetails(graph,id=>id,meta,[a,b],chat).versions[1].quotes,undefined);
+});
+
+test('快速存档按当前楼层和候选命名，同秒重复时不覆盖，不收集聊天内容',async()=>{
+    const now = new Date(2027, 0, 2, 3, 4, 5), label = '第 1 楼 · 候选 1/2';
+    const first = quickSaveTitle({label,pins:[]},now);
+    assert.equal(first, label+' · 1月2日 03:04:05');
+    assert.equal(quickSaveTitle({label,pins:[{title:first},{title:first+' (2)'}]},now),first+' (3)');
+    const w=workspace(), v=await w.open(), root=new Node();
+    const mount=()=>mountWorkspace(root,{view:v,signal:w.signal,confirm:w.confirm,mountEditor(){},historyOnly:true});
+    let release=mount();
+    assert.ok(root.find('pin').disabled);
+    release();root.replaceChildren();
+    await edit(v,71);
+    release=mount();
+    assert.equal(root.find('pin').textContent,'快速存档');
+    root.find('note').value='站台';
+    await click(root,'pin');
+    const saved=v.read();
+    assert.equal(saved.pins.length,1);
+    assert.equal(saved.pins[0].version,saved.head);
+    assert.equal(saved.pins[0].note,'站台');
+    assert.ok(saved.pins[0].title.startsWith(label));
+    assert.ok(!saved.pins[0].title.includes('出门'));
+    root.find('name').value='另存';root.find('name').oninput();
+    assert.equal(root.find('pin').textContent,'新建存档');
+    await click(root,'pin');
+    assert.equal(v.read().pins[0].title,'另存');
+    assert.equal(v.read().versions.length,1);
+    const before=w.db.raw;
+    w.draft();
+    await click(root,'pin');
+    assert.match(root.find('notice').textContent,/未保存/);
+    assert.equal(w.db.raw,before);
+    w.swipe(1);
+    await click(root,'pin');
+    assert.equal(w.db.raw,before);
+    release();
 });
 
 test('工作台在筛选结果中前后浏览和回到最新不写进度，备注可编辑，复制需主动确认',async()=>{

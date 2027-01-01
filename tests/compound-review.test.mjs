@@ -76,11 +76,16 @@ async function open(db = initial()) {
     };
     const session = await openSession({scope,directory,storage,contracts,drafts,signal:life.signal,
         confirm:async p=>hooks.confirm ? hooks.confirm(p) : true,report(){},changed(){},committed(){}});
+    const mounted = new Map();
     const mount = async id => {
+        // Reopening a given app replaces its previous desktop window.
+        mounted.get(id)?.();
+        delete editors[id];
         const root = new Element();
-        await session.mount(id,root);
+        const dispose = await session.mount(id,root);
+        mounted.set(id,dispose);
         assert.ok(editors[id],root.find('blocked')?.textContent);
-        return {root,editor:editors[id]};
+        return {root,editor:editors[id],dispose};
     };
     const tx = async id => (await mount(id)).editor.batch.open();
     const graph = ()=>decode(key,db.record.progress,db.raw,models);
@@ -98,6 +103,22 @@ async function open(db = initial()) {
     }
     return {db,scope,hooks,tx,swipe,mount,graph,read,tokens,head,click,session,drafts,life};
 }
+test('同一候选不能从楼内和桌面开启两个可写编辑器，关闭后可接着编辑原草稿',async()=>{
+    const h=await open();
+    const first=await h.mount(S);
+    first.editor.change(money(73));
+    const other = new Element();
+    const close = await h.session.mount(S, other, { inline:true, floor:{index:0,assertActive(){}} });
+    assert.match(other.find('blocked')?.textContent ?? '',/另一处编辑/);
+    assert.ok(h.session.snapshot().apps.find(a=>a.id===S).draft);
+    assert.equal(other.find('save'),undefined);
+    close();
+    first.dispose();
+    const next=await h.mount(S);
+    assert.deepEqual(next.editor.value,money(73));
+    assert.equal(h.db.commits,0);
+    h.life.abort();
+});
 function trip(h) {
     const map=h.read(M),to=atlas.destinations(map).find(o=>o.name==='东港');
     const route=atlas.routes(map,to.id)[0],minutes=atlas.estimate(route,atlas.speedKmh(map.travel));

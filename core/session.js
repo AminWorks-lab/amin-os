@@ -1,5 +1,6 @@
 import { checkLive, connect, ensure, failure, own, unfinished, uniqueId, untilAborted } from './guard.js';
 import { validateRecord, sameBackups } from './storage.js';
+import { checkPresets, editPresets, presetPlan } from './app-presets.js';
 import { bindCompletion } from '../host/completion.js';
 import { registerBranchReceiver } from '../host/branch.js';
 
@@ -10,7 +11,7 @@ const observations = new WeakMap();
 // A session belongs to exactly one load of one chat. Even a return to the same
 // chat gets a new signal and new service instances. Only plain drafts can outlive it.
 export async function openSession({ scope, directory, contracts, storage, signal, drafts,
-    confirm, bindServices, changed, report, committed, openApp, sessions = new Map(), clearAudio }) {
+    confirm, bindServices, changed, report, committed, openApp, sessions = new Map(), clearAudio, firstLoad = true }) {
     const { key } = scope;
     const guard = () => { checkLive(signal); scope.assertActive(); };
     guard();
@@ -54,6 +55,9 @@ export async function openSession({ scope, directory, contracts, storage, signal
         if (!progress) {
             progress = import('../services/progress/index.js').then(({ createProgress }) => createProgress({
                 scope: progressScope, directory, storage, signal, confirm, drafts, report,
+                openApp, shortcutState: () => { guard(); return state; },
+                shortcutEnabled: id => !retiring.has(id) && state.apps[id]?.enabled &&
+                    directory.compatible(state, id),
                 backups() { guard(); return structuredClone(state.progressBackups ?? []); },
                 checkpoints() { guard(); return structuredClone(state.checkpoints ?? {}); },
                 setCheckpoints(config, check) {
@@ -165,7 +169,7 @@ export async function openSession({ scope, directory, contracts, storage, signal
         };
     }
 
-    function serialize(mutate, verify = guard, attachment) {
+    function serialize(mutate, verify = guard, attachment, preset) {
         const task = queue.then(async () => {
             verify();
             const previous = state, next = structuredClone(previous);
@@ -176,7 +180,7 @@ export async function openSession({ scope, directory, contracts, storage, signal
             next.token = uniqueId();
             validateRecord(next, key);
             verify();
-            try { await storage.commit(previous, next, verify, signal, attachment); }
+            try { await storage.commit(previous, next, verify, signal, attachment, preset); }
             catch (error) {
                 // Losing the acknowledgement must not cause a second restore.
                 // Reconcile only the exact proposed transaction, never just its number.
@@ -198,7 +202,7 @@ export async function openSession({ scope, directory, contracts, storage, signal
             guard();
             state = next;
             after?.();
-            notifyChange();
+            if (!preset?.automatic) notifyChange();
         });
         queue = task.catch(() => {});
         return task;
@@ -259,6 +263,18 @@ export async function openSession({ scope, directory, contracts, storage, signal
             }
         }
     }
+    function installMany(ids, ready, preset) {
+        return serialize(next => {
+            installRecords(next, ids);
+            if (ids.some(id => directory.get(id).manifest.permissions.includes('modelSettings'))) {
+                const cleared = invalidateAnalysis(next, '', true);
+                if (cleared) return cleared;
+            }
+            return () => report({ text: preset?.automatic
+                ? '已按「' + preset.name + '」安装 ' + ids.length + ' 个应用。可在应用中心单独调整。'
+                : '已为本聊天安装 ' + ids.length + ' 个应用。' });
+        }, ready, undefined, preset);
+    }
     async function installSelected(selected) {
         guard();
         ensure(selected === undefined || Array.isArray(selected) && selected.every(id => typeof id === 'string'),
@@ -282,17 +298,57 @@ export async function openSession({ scope, directory, contracts, storage, signal
         ensure(Array.isArray(chosen) && chosen.length && new Set(chosen).size === chosen.length &&
             chosen.every(n => Number.isInteger(n) && n >= 0 && n < choices.length),
             'INVALID_INPUT', '请重新选择要安装的应用。');
-        const ids = chosen.map(index => choices[index].id);
-        await serialize(next => {
-            installRecords(next, ids);
-            if (ids.some(id => directory.get(id).manifest.permissions.includes('modelSettings'))) {
-                const cleared = invalidateAnalysis(next, '', true);
-                if (cleared) return cleared;
-            }
-            return () => report({ text: '已为本聊天安装 ' + ids.length + ' 个应用。' });
-        }, ready);
+        await installMany(chosen.map(index => choices[index].id), ready);
         return true;
     }
+
+    const account = scope.accountKey;
+    async function readLibrary(caller) {
+        guard();
+        checkLive(caller);
+        const library = await storage.loadPresets(account, signal);
+        guard();
+        checkLive(caller);
+        return library;
+    }
+    async function installPreset(library, id, revision, caller, automatic = false) {
+        const ready = () => {
+            guard();
+            checkLive(caller);
+            ensure(state.revision === revision, 'CONFLICT', '本聊天的应用或资料已变化，请重新核对。');
+        };
+        ready();
+        const preset = library.entries.find(entry => entry.id === id);
+        ensure(preset, 'PRESET_CHANGED', '应用预设已变化，请重新载入。');
+        const plan = presetPlan(preset, snapshot().apps);
+        if (!plan.add.length && !plan.unavailable.length) return false;
+        ensure(plan.add.length, 'UNAVAILABLE', '预设中的应用暂时不可用，可在应用中心修改预设。');
+        await installMany(plan.add.map(item => item.id), ready, {
+            account, token: library.token, name: preset.name, automatic,
+        });
+        if (plan.unavailable.length) report({ text: '已安装 ' + plan.add.length + ' 个应用，跳过不可用的' +
+            plan.unavailable.join('、') + '。' });
+        return true;
+    }
+    const presets = account && storage.loadPresets && storage.savePresets ? Object.freeze({
+        read: readLibrary,
+        async edit(command, caller = signal) {
+            const input = structuredClone(command);
+            const ready = () => { guard(); checkLive(caller); };
+            const library = await readLibrary(caller);
+            const next = editPresets(library, input, directory);
+            await scope.ensureProfile?.();
+            ready();
+            await storage.savePresets(account, library.token, next, ready, signal);
+            ready();
+            return next;
+        },
+        async apply({ token, id, revision }, caller = signal) {
+            const library = await readLibrary(caller);
+            checkPresets(library, token);
+            return installPreset(library, id, revision, caller);
+        },
+    }) : null;
 
     function manage(id, operation) {
         guard();
@@ -570,7 +626,7 @@ export async function openSession({ scope, directory, contracts, storage, signal
             });
         };
     }
-    async function materials({ signal: caller = signal, excludeLast = false, preview } = {}) {
+    async function materials({ signal: caller = signal, excludeLast = false, preview, review = false } = {}) {
         guard();
         const base = state.token;
         const list = participants(m => (preview ? preview === m.id : state.apps[m.id]?.prompt === true && !withdrawing.has(m.id)) &&
@@ -585,7 +641,42 @@ export async function openSession({ scope, directory, contracts, storage, signal
         const clock = participants(m => m.clock && state.progress?.owners?.[m.id])[0]?.id;
         const prefs = id => structuredClone(state.preferences?.[id]?.value ?? {});
         return (await getProgress()).material({ owners: list.map(m => m.id), active, prefs, clock,
-            matches: record => record.token === base, preparing: !preview, excludeLast });
+            matches: record => record.token === base, preparing: !preview && !review, excludeLast });
+    }
+    async function configurePrompt(id, enable, caller = signal, active = guard) {
+        active();
+        const base = state.token, instance = access(id), m = directory.get(id).manifest;
+        const check = () => {
+            active();
+            access(id, instance);
+            checkLive(caller);
+            ensure(state.token === base && !retiring.has(id), 'EXPIRED', '资料或授权已经更新。');
+        };
+        check();
+        ensure(typeof enable === 'boolean' && m.stores.includes('progress'), 'DENIED', '请选择授权范围。');
+        if (!enable) {
+            if (state.apps[id].prompt) await revoke(id, 'prompt');
+            return true;
+        }
+        if (state.apps[id].prompt) return true;
+        const data = await materials({ signal: caller, preview: id });
+        check();
+        const preview = [...data.reminders, ...data.replacements].map(r => r.title + '\n' + r.text);
+        const ok = await confirm({
+            title: '允许“' + m.name + '”参与正文提示？',
+            description: '仅对“' + scope.label + '”开启。每次正式生成时，符合应用条件的已存内容（含之后新增和读档恢复的内容）' +
+                '会随正文请求发送给酒馆模型。可在这里随时关闭。原件和聊天正文保持不变。',
+            preview: preview.join('\n\n') || '当前没有符合条件的记录。请在应用内选择要提供的资料并保存。',
+            accept: '允许本聊天', signal: caller,
+        });
+        if (ok !== true) return false;
+        await data.assertActive?.();
+        await serialize(next => { next.apps[id].prompt = true; }, () => { check(); data.check?.(); });
+        return true;
+    }
+    async function enablePrompt(id, caller) {
+        ensure(directory.get(id).manifest.promptSource, 'DENIED', '这个应用没有正文提示。');
+        return configurePrompt(id, true, caller);
     }
     async function openBatch(m, runtime, options, trusted) {
         const caller = options.signal ?? runtime.control.signal;
@@ -780,7 +871,7 @@ export async function openSession({ scope, directory, contracts, storage, signal
             report({ text: '连接或参与分析的应用设置已修改。请在剧情联动中重新确认自动分析范围。' });
         };
     }
-    function sdk(id, runtime) {
+    function sdk(id, runtime, namePicker) {
         const { manifest: m } = directory.get(id);
         const { active, control } = runtime;
         const read = () => {
@@ -837,6 +928,42 @@ export async function openSession({ scope, directory, contracts, storage, signal
                 state.apps[other.id]?.enabled && state.progress?.owners?.[other.id] &&
                 directory.compatible(state, other.id) && !retiring.has(other.id)).map(other => other.id);
         }
+        const nameSources = namePicker
+            ? directory.list().filter(other => other.nameSource === true && other.id !== id && other.stores.includes('progress'))
+            : [];
+        const nameSource = nameSources.length === 1 && nameSources[0].id;
+        function canPickNames() {
+            active();
+            return !!(nameSource && !retiring.has(id) && !retiring.has(nameSource) && state.apps[nameSource]?.enabled &&
+                state.progress?.owners?.[nameSource] && directory.compatible(state, nameSource));
+        }
+        async function pickNames({ floor, signal: caller, multiple = false } = {}) {
+            ensure(typeof multiple === 'boolean', 'DENIED', '请选择单选或多选。');
+            ensure(canPickNames(), 'UNAVAILABLE', '请先在本聊天中启用人物卡并保存人物。');
+            const base = state, life = new AbortController();
+            const detach = [connect(control.signal, life), connect(caller, life)];
+            const check = () => {
+                checkLive(life.signal);
+                ensure(state === base && canPickNames(), 'EXPIRED', '人物卡或应用状态已变化，请重新选择。');
+            };
+            const matches = record => record.token === base.token && [id, nameSource].every(owner =>
+                record.apps[owner]?.enabled && record.apps[owner].instance === base.apps[owner].instance &&
+                record.preferences?.[owner]?.version === base.preferences?.[owner]?.version);
+            const stale = () => { if (state !== base) life.abort(); };
+            listeners.add(stale);
+            try {
+                check();
+                const result = await namePicker.selectNames({
+                    receiver: m.name, source: nameSource, scope: progressScope, floor, multiple, signal: life.signal, confirm,
+                    inspect: async ticket => (await getProgress()).inspect([nameSource], check, { ticket, matches }),
+                });
+                check();
+                return result;
+            } finally {
+                listeners.delete(stale);
+                for (const unbind of detach) unbind();
+            }
+        }
         return Object.freeze({
             signal: control.signal, assertActive: active, scratch: drafts.get(id).memory,
             store: Object.freeze({ read, write }),
@@ -844,48 +971,30 @@ export async function openSession({ scope, directory, contracts, storage, signal
             preferences: preferences || undefined,
             prompt: m.stores.includes('progress') ? Object.freeze({
                 enabled() { active(); return state.apps[id]?.prompt === true; },
-                async configure(enable, caller) {
-                    active();
-                    const base = state.token;
-                    const check = () => {
-                        active();
-                        checkLive(caller);
-                        ensure(state.token === base && !retiring.has(id), 'EXPIRED', '资料或授权已经更新。');
-                    };
-                    ensure(typeof enable === 'boolean', 'DENIED', '请选择授权范围。');
-                    if (!enable) {
-                        check();
-                        if (state.apps[id].prompt) await revoke(id, 'prompt');
-                        return true;
-                    }
-                    if (enable) {
-                        const data = await materials({ signal: caller, preview: id });
-                        check();
-                        const preview = [...data.reminders, ...data.replacements].map(r => r.title + '\n' + r.text);
-                        const ok = await confirm({
-                            title: '允许“' + m.name + '”参与正文提示？',
-                            description: '仅对“' + scope.label + '”开启。每次正式生成时，符合应用条件的已存内容（含之后新增和读档恢复的内容）' +
-                                '会随正文请求发送给酒馆模型。可在这里随时关闭。原件和聊天正文保持不变。',
-                            preview: preview.join('\n\n') || '当前没有符合条件的记录。请在应用内选择要提供的资料并保存。',
-                            accept: '允许本聊天', signal: caller ?? control.signal,
-                        });
-                        if (ok !== true) return false;
-                        await data.assertActive?.();
-                    }
-                    await serialize(next => {
-                        next.apps[id].prompt = true;
-                    }, check);
-                    return true;
-                },
+                configure: (enable, caller) => configurePrompt(id, enable, caller ?? control.signal, active),
             }) : undefined,
             batch: m.permissions.includes('batch') ? Object.freeze({
                 open: (options = {}) => openBatch(m, runtime, options),
             }) : undefined,
             confirm: settings => { active(); return confirm({ ...settings, signal: control.signal }); },
+            get openAISettings() {
+                if (!openApp || !m.permissions.includes('generate')) return undefined;
+                active();
+                const target = directory.list().find(other => other.permissions.includes('modelSettings') &&
+                    state.apps[other.id]?.enabled && !retiring.has(other.id) && directory.compatible(state, other.id));
+                if (!target) return undefined;
+                const installed = access(target.id);
+                return () => {
+                    active();
+                    access(target.id, installed);
+                    return openApp(target.id);
+                };
+            },
             notify: text => { active(); report({ text }); },
             host: runtime.services?.host, voice: runtime.services?.voice,
             references: m.permissions.includes('references') ? Object.freeze({
                 available: () => sources().length > 0,
+                ...(namePicker ? { canPickNames, pickNames } : {}),
                 ...(m.permissions.includes('people') ? {
                     async people({ personId, select = false, floor, signal: caller = control.signal } = {}) {
                         const base = state.token, owners = sources();
@@ -1088,7 +1197,10 @@ export async function openSession({ scope, directory, contracts, storage, signal
                 if (control.signal.aborted) services?.dispose?.();
                 active();
                 runtime.services = services;
-                const context = sdk(id, runtime);
+                const namePicker = pkg.manifest.namePicker === true && pkg.manifest.permissions.includes('references')
+                    ? await import('../services/progress/names.js') : null;
+                active();
+                const context = sdk(id, runtime, namePicker);
                 runtime.context = context;
                 runtime.quick = module.quick;
                 const app = pkg.manifest.stores.includes('progress')
@@ -1199,6 +1311,22 @@ export async function openSession({ scope, directory, contracts, storage, signal
         }
     }
 
+    // A committed record, including "later" or the last uninstall, is a
+    // permanent per-chat choice. Renewing the same session on each message
+    // must not turn a newly saved default into an unsolicited installation.
+    if (firstLoad && presets && !state.revision && directory.list().length) {
+        try {
+            const library = await readLibrary(signal);
+            if (library.defaultId) await installPreset(library, library.defaultId, 0, signal, true);
+        } catch (error) {
+            guard();
+            // If another window initialized this chat first (or the receipt
+            // was lost), open its committed data, never repeat the install.
+            state = validateRecord(await storage.load(key, signal), key);
+            guard();
+            if (!state.revision) report({ error: true, text: '已跳过自动选装。' + error.message });
+        }
+    }
     if (state.progress && !scope.generating && scope.context &&
         Object.keys(state.progress.owners ?? {}).some(id => state.apps[id]?.enabled)) {
         persistObservations();
@@ -1210,7 +1338,7 @@ export async function openSession({ scope, directory, contracts, storage, signal
     registerBranchReceiver({ scope: progressScope, signal, report, restore: async (file, check) =>
         (await getProgress()).restore(file, () => { guard(); check(); }, signal) });
     return {
-        snapshot, manage, installSelected, setFloorVisible, link, configureLink, revoke,
+        snapshot, manage, installSelected, presets, setFloorVisible, link, configureLink, revoke,
         backups() { guard(); return structuredClone(state.progressBackups ?? []); },
         async protect(action, options) {
             const result = await (await getProgress()).protect(action, options);
@@ -1255,7 +1383,7 @@ export async function openSession({ scope, directory, contracts, storage, signal
             const copy = structuredClone(value);
             return serialize(next => { next.appearance = copy; });
         },
-        search, tileData, materials, afterReply, turnSummaries, worldScan,
+        search, tileData, materials, enablePrompt, afterReply, turnSummaries, worldScan,
         canExport() {
             guard();
             return !!state.progress || directory.list().some(m => m.shareBackup &&

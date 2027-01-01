@@ -17,7 +17,7 @@ export async function verifyWorld(host, selected, check) {
     }
 }
 
-export function worldPicker(parent, ui, host, check, changed) {
+export function worldPicker(parent, ui, host, check, changed, { boundOnly = false } = {}) {
     const { add, run, flag } = ui;
     const chosen = new Map();
     if (!host.listSources) return { read: () => [], clear() {} };
@@ -25,6 +25,8 @@ export function worldPicker(parent, ui, host, check, changed) {
     const summary = add(panel,'summary');
     add(panel,'small','仅在点击来源后读取当前启用的条目。勾选后只带入标题和正文，仅供本次核对，不改原件。','muted');
     const bar = add(panel,'div','','row');
+    const chooser = add(panel,'div','','row');
+    const origin = new WeakMap();
     const status = add(panel,'small','','muted','book-status');
     const search = add(panel,'input',undefined,'','book-filter');
     search.type = 'search';
@@ -60,6 +62,7 @@ export function worldPicker(parent, ui, host, check, changed) {
             add(detail,'summary',item.source + ' · ' + item.text.length + ' 字符');
             add(detail,'div',item.text).style.whiteSpace = 'pre-wrap';
             box.onchange = () => {
+                if (!list.contains(box)) return;
                 if (box.checked) chosen.set(item.id,item);
                 else chosen.delete(item.id);
                 reflect();
@@ -69,6 +72,8 @@ export function worldPicker(parent, ui, host, check, changed) {
     }
     function clear() {
         epoch++;
+        chooser.replaceChildren();
+        chooser.hidden = true;
         rows = [];
         search.value = '';
         search.hidden = true;
@@ -77,16 +82,50 @@ export function worldPicker(parent, ui, host, check, changed) {
         reflect();
         render();
     }
-    async function load(kind) {
-        const request = ++epoch;
-        check();
-        status.textContent = '正在读取…';
-        rows = [];
-        render();
+    function offerBooks(kind, books) {
+        chooser.hidden = false;
+        const select = add(chooser,'select',undefined,'stretch','book-select');
+        select.setAttribute('aria-label', '选择' + labels[kind]);
+        add(select,'option','选择一本书（共 ' + books.length + ' 本）').value = '';
+        for (const book of books) add(select,'option',book.name).value = book.key;
+        select.options[0].disabled = true;
+        host.mountBookSearch?.(select);
+        select.onchange = () => {
+            const book = books.find(item => item.key === select.value);
+            if (book && chooser.contains(select)) return load(kind, book);
+        };
+        run(chooser,'books-all','读取全部',() => {
+            if (!chooser.contains(select)) return;
+            select.value = '';
+            return load(kind, null);
+        },'quiet');
+        status.textContent = '换书会保留已勾选的条目。';
+    }
+    async function load(kind, book) {
+        const request = ++epoch, subset = !!book;
         try {
-            const items = await host.listSources(kind);
             check();
+            status.textContent = '正在读取…';
+            rows = [];
+            search.value = '';
+            search.hidden = true;
+            render();
+            let items;
+            if (book === undefined) {
+                chooser.replaceChildren();
+                chooser.hidden = true;
+                if (host.listSourceBooks) {
+                    const books = await host.listSourceBooks(kind);
+                    if (request !== epoch) return;
+                    check();
+                    if (books.length > 1) return offerBooks(kind, books);
+                    if (!books.length) items = [];
+                    else book = books[0];
+                }
+            }
+            items ??= await (book ? host.listSources(kind, undefined, book.key) : host.listSources(kind));
             if (request !== epoch) return;
+            check();
             const seen = new Set();
             rows = items.map(({id,title,text,source}) => {
                 if (![id,title,text,source].every(v=>typeof v === 'string' && v.trim()) || seen.has(id))
@@ -94,25 +133,31 @@ export function worldPicker(parent, ui, host, check, changed) {
                 seen.add(id);
                 return {kind,id,title,text,source};
             });
+            if (book) for (const row of rows) origin.set(row, book.key);
             let stale = 0;
             for (const [id,item] of chosen) {
-                if (item.kind === kind && !rows.some(row => same(row,item))) {
+                if (item.kind === kind && (!subset || origin.get(item) === book.key || seen.has(id)) &&
+                    !rows.some(row => same(row,item))) {
                     chosen.delete(id);
                     stale++;
                 }
             }
-            search.value = '';
             search.hidden = !rows.length;
-            status.textContent = labels[kind] + ' · ' + rows.length + ' 项' +
+            status.textContent = (book?.name || labels[kind]) + ' · ' + rows.length + ' 项' +
                 (stale ? '，已移除 ' + stale + ' 个失效选择。' : '');
             reflect();
             render();
             if (stale) changed();
         } catch (error) {
-            if (request === epoch) status.textContent = error.message;
+            if (request !== epoch || panel.isConnected === false) return;
+            try { check(); } catch { return; }
+            status.textContent = error.message;
         }
     }
-    for (const [kind,label] of Object.entries(labels)) run(bar,'load-' + kind,label,() => load(kind),'quiet');
+    for (const [kind,label] of Object.entries(labels)) {
+        if (boundOnly && kind !== 'world') continue;
+        run(bar,'load-' + kind,label,() => load(kind),'quiet');
+    }
     run(bar,'books-clear','全部移除',() => { clear(); changed(); },'quiet');
     search.oninput = render;
     clear();

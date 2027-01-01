@@ -41,10 +41,11 @@ export function mountEditor(root, options) {
         const pageId = pageVersion, stamp = revision;
         return () => checkLive(pageId, stamp);
     }
-    function button(parent, label, key, action, classes = '') {
+    function button(parent, label, key, action, classes = '', available = () => true) {
         if (readOnly) return;
         const el = add(parent, 'button', label, classes, key);
         el.type = 'button';
+        el.disabled = !available();
         const pageId = pageVersion;
         el.onclick = async () => {
             if (!active() || !page.contains(el) || writing || el.disabled) return;
@@ -52,7 +53,7 @@ export function mountEditor(root, options) {
             try { await action(); }
             catch (err) {
                 if (active() && pageId === pageVersion) notice(err.message || '操作未完成。', true);
-            } finally { el.disabled = false; }
+            } finally { if (page.contains(el)) el.disabled = !available(); }
         };
         return el;
     }
@@ -70,9 +71,9 @@ export function mountEditor(root, options) {
         } else el.value = initial;
         el[choices || tick ? 'onchange' : 'oninput'] = () => {
             if (!active() || !page.contains(el) || writing || readOnly) return;
-            if (update) update(tick ? el.checked : el.value);
-            else dirty = true;
             revision++;
+            if (update) return update(tick ? el.checked : el.value);
+            else dirty = true;
         };
         return el;
     }
@@ -101,7 +102,7 @@ export function mountEditor(root, options) {
         }
         render(ui);
     }
-    async function savePrefs(next, render = renderLibrary) {
+    async function savePrefs(next, render = renderLibrary, message = '能力库与偏好已单独保存。') {
         validatePreferences(next);
         writing = true;
         page.inert = true;
@@ -111,7 +112,7 @@ export function mountEditor(root, options) {
             prefs = next;
             version = result.version;
             show(render);
-            notice(preferences ? '能力库与偏好已单独保存。' : '未提供偏好存储，能力库仅本次打开可用，请导出备份。', !preferences);
+            notice(preferences ? message : '未提供偏好存储，能力库仅本次打开可用，请导出备份。', !preferences);
         } finally {
             writing = false;
             page.inert = false;
@@ -134,7 +135,7 @@ export function mountEditor(root, options) {
         });
     }
     const ui = { page, value, host, readOnly, add, panel, line, note, details, field, button, go, show, locate,
-        ask, guard, savePrefs, commit, notice, get prefs() { return prefs; }, mark() { dirty = true; },
+        ask, guard, savePrefs, commit, notice, get prefs() { return prefs; }, mark(value = true) { dirty = value; revision++; },
         signal: controller.signal, newId: options.newId ?? (() => crypto.randomUUID()), batch: options.batch,
         launch: skill => go(current => launchForm(current, skill)), saved: options.saved };
     function close() {

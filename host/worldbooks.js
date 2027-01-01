@@ -1,4 +1,6 @@
-import { checkLive, ensure, uniqueId, untilAborted } from '../core/guard.js';
+import { checkLive, connect, ensure, uniqueId, untilAborted } from '../core/guard.js';
+import { characterLore, enabledWorlds } from './book-index.js';
+import { plainSource, readBoundBook } from './sources.js';
 import { createScanControl } from './world-scan.js';
 import { supportsWorldScan } from './prompts.js';
 
@@ -9,17 +11,19 @@ const flag = value => value ? '开' : '关';
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const grouped = ctx => ctx.groupId != null && ctx.groupId !== '';
 
-function directory(ctx, wi) {
-    const settings = wi?.world_info ?? ctx.worldInfoSettings?.world_info ?? ctx.worldInfoSettings;
-    const globals = wi?.selected_world_info ?? ctx.worldInfoSettings?.selected_world_info ?? settings?.globalSelect;
-    const names = wi?.world_names ?? ctx.worldNames;
+function directory(ctx, wi, library = false) {
+    const lore = characterLore(ctx, wi);
+    const globals = enabledWorlds(ctx, wi);
+    const names = wi?.world_names ?? ctx.worldNames ?? ctx.world_names;
     const books = new Map();
-    function add(name, source, card) {
+    function add(name, source, card, owner) {
         if (!valid(name)) return;
         const key = JSON.stringify(card ? ['card', card.avatar] : ['file', name]);
         if (!books.has(key)) books.set(key, { key, name, sources: [], embedded: !!card,
             global: !card && Array.isArray(globals) ? globals.includes(name) : null });
         const row = books.get(key);
+        if (library && owner) (row.owners ??= []).push([source, owner]);
+        if (library && card && row.original) row.ambiguous = true;
         if (source && !row.sources.includes(source)) row.sources.push(source);
         if (card) row.original = card.data.character_book;
     }
@@ -30,16 +34,143 @@ function directory(ctx, wi) {
         group.members.includes(c.avatar)) : [ctx.characters?.[ctx.characterId]];
     for (const card of cards) {
         if (!valid(card?.avatar)) continue;
-        const who = card.name || card.avatar;
+        const who = library && group && card.name && card.name !== card.avatar
+            ? card.name + ' · ' + card.avatar : card.name || card.avatar;
         const primary = card.data?.extensions?.world;
-        add(primary, '角色 · ' + who);
-        const extras = settings?.charLore?.find?.(c => c.name === card.avatar.replace(/\.[^.]+$/, ''))?.extraBooks;
-        if (Array.isArray(extras)) for (const name of extras) add(name, '附加 · ' + who);
-        if (!primary && card.data?.character_book?.entries) add(card.data.character_book.name || who, '卡内 · ' + who, card);
+        add(primary, '角色 · ' + who, null, card.avatar);
+        const extras = lore?.find?.(c => c?.name === card.avatar.replace(/\.[^.]+$/, ''))?.extraBooks;
+        if (Array.isArray(extras)) for (const name of extras) add(name, '附加 · ' + who, null, card.avatar);
+        const book = (library || !primary) && card.data?.character_book;
+        if (book && (library ? Object.hasOwn(book, 'entries') : book.entries)) {
+            add(library ? (valid(book.name) ? book.name : '内嵌世界书') : book.name || who, '卡内 · ' + who, card, card.avatar);
+        }
     }
     if (Array.isArray(globals)) for (const name of globals) add(name);
     if (Array.isArray(names)) for (const name of names) add(name);
     return { books, complete: Array.isArray(names), globalsKnown: Array.isArray(globals) };
+}
+
+function libraryRows(item, table) {
+    requireData(table && typeof table === 'object');
+    const array = Array.isArray(table);
+    const origin = item.embedded ? ['embedded', item.owners[0][1], item.name] : ['world', item.name];
+    const source = item.embedded ? item.name + ' · ' + origin[1] : '世界书 · ' + item.name;
+    const rows = [], seen = new Map();
+    const label = s => typeof s === 'string' && s.length <= 512 && plainSource(s) ? s.trim().replace(/\s+/g, ' ') : '';
+    let size = 0;
+    for (const index in table) {
+        if (!Object.hasOwn(table, index)) continue;
+        ensure(rows.length < 10000, 'WORLD_SIZE', '这本书超过一万条，请拆分后再试。');
+        const row = table[index] ?? {};
+        const raw = row.uid ?? row.id ?? (array ? undefined : index);
+        const uid = valid(raw) || (Number.isSafeInteger(raw) && raw >= 0) ? String(raw) : '';
+        const keys = [];
+        for (const value of [row.key, row.keys]) {
+            for (const key of Array.isArray(value) ? value : [value]) {
+                const word = label(key);
+                if (word) {
+                    size += word.length;
+                    ensure(size <= 10000000, 'WORLD_SIZE', '这本书超过一千万字符，请拆分后再试。');
+                    keys.push(word);
+                }
+            }
+        }
+        const comment = label(row.comment);
+        const title = comment || label(row.name) || keys[0] || (uid ? '条目 ' + uid : '');
+        let problem;
+        if (!uid && (raw !== undefined || !title)) problem = '缺少可识别的编号或标题';
+        else if (title.length > 512 || row.comment?.length > 512 || (!comment && row.name?.length > 512)) problem = '标题超过 512 字符';
+        else if (typeof row.content !== 'string' || !row.content.trim()) problem = '正文为空';
+        else if (row.content.length > 100000) problem = '正文超过 10 万字符';
+        else if (!plainSource(row.content) || !plainSource(source) || (uid && !plainSource(uid))) problem = '包含不支持的代码、命令或媒体';
+        const id = uid || (raw === undefined && title) ? JSON.stringify([...origin, ...(uid ? ['id', uid] : ['title', title])]) : '';
+        const entry = {
+            id, uid, title: title || '未命名条目', text: problem ? '' : row.content, keys,
+            source: source + (uid ? ' · ' + uid : ''), enabled: !row.disable && !row.disabled && row.enabled !== false,
+        };
+        if (problem) entry.problem = problem;
+        if (id && seen.has(id)) {
+            const first = seen.get(id);
+            first.problem = entry.problem = '编号或无编号条目的标题重复';
+            first.id = entry.id = '';
+        } else if (id) seen.set(id, entry);
+        size += entry.text.length + title.length;
+        ensure(size <= 10000000, 'WORLD_SIZE', '这本书超过一千万字符，请拆分后再试。');
+        rows.push(entry);
+    }
+    return rows;
+}
+
+let libraryRevision = 0;
+
+// Deliberately separate from the manager. No transaction bridge, automatic
+// migration or global switch is needed to copy a disabled entry.
+export function createBookLibrary({ context, assertActive, signal = new AbortController().signal }) {
+    const live = () => { checkLive(signal); assertActive(); return context(); };
+    let wi;
+    async function ready() {
+        if (!live().aminPreview && !wi && typeof window !== 'undefined') {
+            try { wi = await untilAborted(import('/scripts/world-info.js'), signal); }
+            catch { checkLive(signal); }
+        }
+    }
+    const revisions = new Map();
+    function binding(ctx, item, complete) {
+        if (!item || item.ambiguous) return null;
+        const { key, name, sources, owners, global } = item;
+        return JSON.stringify([key, name, sources, owners, global, complete, ctx.chatMetadata?.integrity,
+            ctx.groupId, ctx.characterId, sources.includes('人格') ?
+                [ctx.userAvatar ?? ctx.user_avatar ?? ctx.chatMetadata?.persona, ctx.name1] : null]);
+    }
+    function observe() {
+        const ctx = live(), { books, complete } = directory(ctx, wi, true);
+        // Retire observed changes even if the same owner returns before the next read.
+        // Only compare metadata for previously opened books, never their entries.
+        for (const [key, revision] of revisions) {
+            if (revision.stamp !== binding(ctx, books.get(key), complete)) revisions.delete(key);
+        }
+        return { ctx, books, complete };
+    }
+    async function list() {
+        await ready();
+        const { books, complete } = observe();
+        return { books: [...books.values()].map(({ key, name, sources, embedded, global }) =>
+            ({ key, name, sources, embedded, global: !!global })), complete };
+    }
+    function resolve(key) {
+        const { ctx, books, complete } = observe();
+        const item = books.get(key);
+        if (!revisions.has(key)) {
+            const stamp = binding(ctx, item, complete);
+            if (!stamp) changed();
+            revisions.set(key, { stamp, token: String(++libraryRevision) });
+        }
+        return { ctx, item, token: revisions.get(key).token };
+    }
+    async function read(key) {
+        await ready();
+        const { ctx, item, token } = resolve(key);
+        let book = item.original;
+        if (!book) {
+            const controller = new AbortController(), detach = connect(signal, controller);
+            const timeout = setTimeout(() => controller.abort(), 20000);
+            try {
+                book = await untilAborted(readBoundBook(ctx, item.name, controller.signal), controller.signal);
+            } catch {
+                live();
+                ensure(!controller.signal.aborted, 'WORLD_TIMEOUT', '读取世界书超时，请稍后重试。');
+                ensure(false, 'WORLD_READ', '读取失败，请核对世界书是否仍然存在。');
+            } finally {
+                clearTimeout(timeout);
+                detach();
+            }
+        }
+        if (resolve(key).token !== token) changed();
+        const rows = libraryRows(item, book?.entries);
+        if (resolve(key).token !== token) changed();
+        return { key, name: item.name, rows, token };
+    }
+    return Object.freeze({ list, read });
 }
 
 function control(value) {

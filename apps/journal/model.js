@@ -211,7 +211,7 @@ export function exportFile(v) {
     for(const r of records){r.source=[];r.share=false;r.tool=false;r.analysis=false;if(r.kind==='task')r.receipt='';}
     return JSON.stringify({format:'amin.journal.v2',records},null,2);
 }
-export function importFile(v,raw,newId) {
+export function readExcerpt(raw) {
     need(text(raw,2000000),'档案文件过大。');
     let file;
     try{file=JSON.parse(raw);}catch{throw Error('无法解析 JSON。');}
@@ -219,10 +219,15 @@ export function importFile(v,raw,newId) {
     need(file.format==='amin.journal.v2','只接受二代剧情档案。');
     const imported={...empty(),records:file.records};
     validate(imported);
-    const ids=new Map(imported.records.map(r=>[r.id,newId()]));
-    const next=structuredClone(v);
-    for(const r of imported.records){
+    for(const r of imported.records)
         need(!r.draft && !r.source.length && !r.share && !r.tool && !r.analysis && !r.receipt,'导入文件不能携带草稿、授权、来源楼层或领取记录。');
+    return imported.records;
+}
+export function importFile(v,raw,newId) {
+    const records=readExcerpt(raw);
+    const ids=new Map(records.map(r=>[r.id,newId()]));
+    const next=structuredClone(v);
+    for(const r of records){
         r.id=ids.get(r.id);
         if(r.taskId)r.taskId=ids.get(r.taskId);
         if(r.factId)r.factId=ids.get(r.factId);

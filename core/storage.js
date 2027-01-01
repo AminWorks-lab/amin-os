@@ -1,4 +1,5 @@
 import { ensure, checkLive, failure, object, packageId, own, untilAborted } from './guard.js';
+import { checkPresets, readPresets } from './app-presets.js';
 
 const MAX_BYTES = 2 * 1024 * 1024;
 const number = value => Number.isSafeInteger(value) && value >= 0;
@@ -148,7 +149,11 @@ export function createStorage({ factory = globalThis.indexedDB, name = 'amin-os-
             if (--slot.waiting === 0 && !slot.ready) slot.cancel?.();
         }
     }
-    async function transaction(key, change, signal, progress) {
+    function presetKey(account) {
+        ensure(typeof account === 'string' && account.trim(), 'PROFILE', '无法确认当前账号，已停用应用预设。');
+        return ['app-presets', account];
+    }
+    async function transaction(key, change, signal, progress, preset) {
         checkLive(signal);
         const db = await open(signal);
         checkLive(signal);
@@ -171,12 +176,20 @@ export function createStorage({ factory = globalThis.indexedDB, name = 'amin-os-
             const vaultKey = ['progress-backups', key];
             const vault = progress?.backups ? store.get(vaultKey) : null;
             const prior = progress ? store.get(sideKey) : null;
+            const oldProgress = preset?.automatic ? store.count(sideKey) : null;
+            const oldBackups = preset?.automatic ? store.count(vaultKey) : null;
+            // Fold the library version check into the very same write as
+            // installation. Another window may have revoked the default.
+            const library = preset ? store.get(presetKey(preset.account)) : null;
             const get = store.get(key);
             get.onsuccess = () => {
                 try {
                     checkLive(signal);
                     result = get.result;
                     if (!change) return;
+                    if (preset?.automatic) ensure(result === undefined && !oldProgress.result && !oldBackups.result,
+                        'CONFLICT', '发现原有记录，未自动安装应用。');
+                    if (library) checkPresets(readPresets(library.result), preset.token);
                     if (prior) ensure(prior.result === progress.previous, 'CONFLICT',
                         '进度内容已变化，本次修改没有覆盖原版本。请重新载入核对。');
                     if (vault) ensure(sameBackups(vault.result ?? [], progress.backups.previous), 'CONFLICT',
@@ -205,11 +218,23 @@ export function createStorage({ factory = globalThis.indexedDB, name = 'amin-os-
         raw: (key, signal) => transaction(key, null, signal),
         rawProgress: (key, signal) => transaction(['progress', key], null, signal),
         rawBackups: (key, signal) => transaction(['progress-backups', key], null, signal),
+        async loadPresets(account, signal) {
+            return readPresets(await transaction(presetKey(account), null, signal));
+        },
+        savePresets(account, token, next, guard, signal) {
+            const copy = readPresets(structuredClone(next));
+            ensure(copy.token && copy.token !== token, 'BAD_REVISION', '应用预设版本无效。');
+            return transaction(presetKey(account), current => {
+                checkPresets(readPresets(current), token);
+                guard();
+                return copy;
+            }, signal);
+        },
         async load(key, signal) {
             const stored = await transaction(key, null, signal);
             return stored === undefined ? emptyRecord(key) : validateRecord(stored, key);
         },
-        commit(previous, next, guard, signal, progress) {
+        commit(previous, next, guard, signal, progress, preset) {
             const same = (a,b) => JSON.stringify(a) === JSON.stringify(b);
             const vault = progress?.backups;
             ensure((vault ? same(next.progressBackups, vault.index) && vault.records.length === vault.index.length &&
@@ -222,7 +247,7 @@ export function createStorage({ factory = globalThis.indexedDB, name = 'amin-os-
                 checkCommit(previous, next, stored);
                 guard();
                 return next;
-            }, signal, progress);
+            }, signal, progress, preset);
         },
         async close() {
             const slot = opening;

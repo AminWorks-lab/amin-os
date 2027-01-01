@@ -197,6 +197,43 @@ details + details { border-top: 1px solid var(--line); }
     box-shadow: 0 -20px 0 var(--paper);
     border-bottom: 1px solid var(--line);
 }
+.book-import, .book-import .stack { gap: 7px; }
+.book-import-shelf, .book-import-filters { display: grid; gap: 8px; min-width: 0; }
+.book-import-shelf:has(input) { grid-template-columns: minmax(0,2fr) minmax(0,3fr); }
+.book-import-filters { grid-template-columns: minmax(0,2fr) minmax(90px,1fr); }
+.book-import .field { gap: 4px; font-size: 13px; }
+.book-import .field span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.book-import .field input, .book-import .field select { min-height: 35px; padding: 6px 8px; }
+.book-import .row button.quiet { min-height: 33px; padding: 5px 7px; }
+.book-import .sub { font-size: max(13px,calc(var(--size) - 1px)); line-height: 1.45; }
+.book-import-list { min-width: 0; scroll-padding-bottom: 45px; }
+.book-entry {
+    display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: center;
+    border-bottom: 1px solid var(--line); padding-inline: 5px; gap: 4px;
+}
+.book-entry:has(:checked) { background: color-mix(in srgb, var(--brand) 13%, transparent); }
+.book-entry .check { min-height: 44px; overflow-wrap: anywhere; }
+.book-entry details:not([open]) { max-width: min(32cqi, 128px); }
+.book-entry details[open] { grid-column: 1/-1; padding-bottom: 8px; }
+.book-entry summary { font-size: max(12px,calc(var(--size) - 2px)); }
+.book-entry details:not([open]) > summary { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.book-submit {
+    position: sticky; bottom: -4px; background: var(--paper);
+    border-top: 1px solid var(--line); padding-block: 5px; z-index: 1;
+    box-shadow: 0 22px 0 var(--paper); gap: 6px;
+}
+.book-import .book-submit button { min-height: 38px; font-size: 13px; padding: 6px; }
+.book-pager { gap: 4px; flex-wrap: nowrap; }
+.book-import .book-submit .primary { flex-basis: 120px; }
+@container (max-width: 360px) {
+    .book-import .book-submit button { font-size: 12px; padding-inline: 4px; }
+    .book-import .book-submit .primary { flex-basis: 108px; }
+}
+.progress-header:has(~ div .book-import) .row:has(> [data-testid="progress-save"]:disabled) { display: none; }
+@media (max-height: 440px) {
+    .book-import .book-submit button { min-height: 33px; padding-block: 4px; }
+    .book-submit { bottom: -5px; }
+}
 .progress-header strong { font-weight: 600; font-size: 14px; }
 .progress-records {
     border: 1px solid var(--line);
@@ -873,4 +910,50 @@ button.desk-maximize:is(:hover,[aria-pressed=true]) { background: rgb(255 255 25
 @media (pointer: coarse) {
     .desk-placement { --slot-height: 44px; }
     .desk-group-strip button.quiet { min-height: 42px; }
+}
+
+/* Match the original Start window palette in apps and in-message panes. */
+:host(:is([data-theme=auto],[data-theme=dark])) {
+    --ink: white;
+    --paper: #202020;
+    --card: #2b2b2b;
+    --sub: #d3d3d3;
+    --hint: #c2c2c2;
+    --line: #626262;
+    --brand: #87ceff;
+    --mint: #173f5e;
+    --alert: #ff99a4;
+    --alert-bg: #52242b;
+    --danger-ink: #481a1f;
+    --dark-ink: white;
+    --header: #202020;
+    --radius: 0px;
+    color-scheme: dark;
+}
+:host([data-theme=light]) {
+    --ink: #202020;
+    --paper: #f3f3f3;
+    --card: white;
+    --sub: #444;
+    --hint: #595959;
+    --line: #b6b6b6;
+    --brand: #0067b8;
+    --mint: #d8edff;
+    --alert: #c42b1c;
+    --alert-bg: #fee8e4;
+    --danger-ink: white;
+    --dark-ink: white;
+    --radius: 0px;
+    color-scheme: light;
+}
+:host(:is([data-theme=auto],[data-theme=dark],[data-theme=light])) :is(button, input, select, textarea, .panel, .badge, .notice) {
+    border-radius: var(--desk-radius,0px);
+}
+:host(:is([data-theme=auto],[data-theme=dark],[data-theme=light])) button.primary {
+    background: #0067b8;
+    color: white;
+}
+:host(:is([data-theme=auto],[data-theme=dark],[data-theme=light])) :is(input,select,textarea):focus-visible,
+:host(:is([data-theme=auto],[data-theme=dark],[data-theme=light])) button:focus-visible {
+    outline: 2px solid var(--brand);
 }

@@ -222,6 +222,42 @@ test('保存等待时换正文、换聊天和关视图，旧操作全部失效�
     }
 });
 
+test('楼内进度 · 跳过尾部系统消息，最新候选分别可写，保存中追加新楼后只读，撤回后重开可写', async () => {
+    const h=sandbox();
+    const row={mes:'A',name:'旅人',swipes:['A','B'],swipe_id:0};
+    h.ctx.chat.push(row,{mes:'提示',is_system:true});
+    const floor={index:1,assertActive(){}};
+    const open=()=>h.open(S,{floor});
+    const edit=(view,n)=>view.run({type:'edit',value:statusOf(n),head:view.read().head});
+    const amount=view=>view.read().saved.groups[0].fields[0].value;
+    const first=await open();
+    assert.equal(first.read().readOnly,false);
+    await edit(first,70);
+    assert.equal(amount(await h.open()),'70');
+    row.mes='B';row.swipe_id=1;
+    assert.throws(first.read,{code:'EXPIRED'});
+    await edit(await open(),100);
+    row.mes='A';row.swipe_id=0;
+    const current=await open();
+    assert.equal(amount(current),'70');
+    const previous=h.raw;
+    h.gate=()=>{h.ctx.chat.push({mes:'新楼'});};
+    await assert.rejects(edit(current,55),{code:'EXPIRED'});
+    h.gate=null;
+    assert.equal(h.raw,previous);
+    const historical=await open();
+    assert.equal(historical.read().readOnly,true);
+    await assert.rejects(edit(historical,77),{code:'READ_ONLY'});
+    assert.equal(h.raw,previous);
+    h.ctx.chat.pop();
+    const promoted=await open();
+    assert.equal(promoted.read().readOnly,false);
+    await edit(promoted,71);
+    assert.equal(amount(await h.open()),'71');
+    row.mes='B';row.swipe_id=1;
+    assert.equal(amount(await open()),'100');
+});
+
 test('旧楼只读，跨应用有未存编辑时禁止覆盖，未保存的草稿按候选分别保留', async () => {
     const h = sandbox();
     h.ctx.chat.push({ mes: 'A', name: '乙', swipes: ['A','B'], swipe_id: 0 });

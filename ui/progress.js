@@ -1,5 +1,5 @@
 import { branchFile, filterHistory } from '../services/progress/history.js';
-import { backupPanel, checkpointPanel } from './checkpoints.js';
+import { backupPanel, checkpointPanel, quickSaveTitle } from './checkpoints.js';
 import { branchAction } from './branch.js';
 import { sha256HexSync } from '../services/progress/digest.js';
 
@@ -198,7 +198,8 @@ export function mountWorkspace(root, { view, mountEditor, signal, confirm, host,
         input = add(line, 'input', 'stretch', '', 'name');
         input.type = 'text';
         input.maxLength = 60;
-        input.placeholder = '给此刻的进度起个名字';
+        input.value = '';
+        input.placeholder = '留空按楼层和时间命名';
         input.setAttribute('aria-label', '存档名称');
         function noteField(parent, id, text = '') {
             const node = add(parent, 'textarea', '', '', id);
@@ -210,7 +211,16 @@ export function mountWorkspace(root, { view, mountEditor, signal, confirm, host,
             return node;
         }
         const note = noteField(list, 'note');
-        button(line, 'pin', '新建存档', () => submit('pin', { title: input.value, note: note.value }), 'primary');
+        const create = button(line, 'pin', '快速存档', () => submit('pin', {
+            title: input.value.trim() || quickSaveTitle(state), note: note.value ?? '',
+        }), 'primary');
+        input.oninput = () => {
+            const named = !!input.value.trim();
+            create.textContent = named ? '新建存档' : '快速存档';
+            create.disabled = !named && state.head < 0;
+            if (create.disabled) input.placeholder = '还没有已保存的进度，可命名保存空白';
+        };
+        input.oninput();
         add(list, 'p', 'muted', '存档包含本聊天已保存的进度' +
             (state.names.length ? '（' + state.names.join('、') + '）' : '') +
             '。备注按纯文本保存，随存档导出，不生成链接或自动摘录聊天原文。读取前可以核对差异，聊天正文和应用授权保持原样。');

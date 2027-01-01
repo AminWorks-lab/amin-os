@@ -1,9 +1,10 @@
 import { definition, draftPrompt, exportSkills, importSkills, removeGroup } from './library.js';
+import { showBookPicker } from './book-view.js';
 
 export const modes = [['targeted','指定对象'], ['direct','直接发动，无指定目标']];
 const groupChoices = prefs => [['','未分组'], ...prefs.groups.map(g => [g.id, g.name])];
 
-function editor(ui, item) {
+function editor(ui, item, verifySource) {
     const { page, panel, add, field, button, note, prefs, host, savePrefs, signal, guard, mark } = ui;
     const box = panel(page);
     add(box, 'strong', '编辑能力');
@@ -46,9 +47,14 @@ function editor(ui, item) {
             mark();
         });
     } else note(box, '酒馆模型未授权或不可用，可以直接手写提醒。');
-    button(box, '保存能力', 'save-skill', () => {
+    button(box, '保存能力', 'save-skill', async () => {
+        if (verifySource) {
+            const verify = guard();
+            await verifySource(verify);
+            verify();
+        }
         const data = current();
-        const skills = prefs.skills.some(s => s.id === data.id) ?
+        const skills = !verifySource && prefs.skills.some(s => s.id === data.id) ?
             prefs.skills.map(s => s.id === data.id ? data : s) : [...prefs.skills, data];
         return savePrefs({ ...prefs, skills });
     }, 'primary');
@@ -122,7 +128,15 @@ export function renderLibrary(ui) {
     const { page, prefs, panel, line, button, field, details, note, host, guard, newId, go, ask, savePrefs } = ui;
     const tools = line(page);
     button(tools, '手写能力', 'new', () => go(next => editor(next, definition(newId()))), 'primary');
-    if (host.listSources) {
+    if (host.bookLibrary) {
+        button(tools, '从世界书导入', 'books', async () => {
+            const verify = guard();
+            const catalog = await host.bookLibrary.list();
+            verify();
+            const initial = group.value === '*' ? '' : group.value;
+            ui.show(next => showBookPicker(next, catalog, initial, editor));
+        });
+    } else if (host.listSources) {
         for (const [label,key,kind] of [['读取绑定世界书','books','world'],['读取全局启用书','global-books','world-global']]) {
             button(tools, label, key, async () => {
                 const verify = guard();

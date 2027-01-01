@@ -107,12 +107,14 @@ export function mountEditor(root, options) {
     function findCopy(row) {
         return items.find(item => item.kind === row.kind && item.origin?.id === row.id);
     }
-    async function list(kind) {
-        return sourcesOf(await host.listSources(kind), kind);
+    async function list(kind, ids, book) {
+        const rows = book ? await host.listSources(kind, undefined, book.key)
+            : await (ids ? host.listSources(kind, ids) : host.listSources(kind));
+        return sourcesOf(rows, kind);
     }
     async function refreshMatch(item) {
         const version = edition;
-        const find = async () => (await list(item.kind)).find(row => row.id === item.origin.id);
+        const find = async () => (await list(item.kind, [item.origin.id])).find(row => row.id === item.origin.id);
         const row = await find();
         if (!live() || version !== edition) return;
         if (!row) throw Error('本聊天已找不到此来源，保留原有副本。');
@@ -138,25 +140,85 @@ export function mountEditor(root, options) {
         button(bar, '取消', 'cancel-import', closeSearch, 'quiet');
         const results = add(selection, 'div', undefined, 'stack');
         const tip = add(results, 'p', '正在读取本聊天的来源…', 'muted');
-        let rows;
-        try { rows = await list(kind); }
-        catch (error) {
-            if (current()) tip.textContent = error?.message || '暂时无法读取来源。';
-            return;
-        }
-        if (!current()) return;
-        if (!rows.length) { tip.textContent = '当前聊天没有可导入的' + kinds[kind] + '。'; return; }
-        tip.textContent = '点选来源可预览全文，确认后加入草稿。';
+        const chooser = add(results, 'div', undefined, 'row');
+        chooser.hidden = true;
         const filter = add(results, 'input', undefined, undefined, 'filter');
         filter.type = 'text';
         filter.placeholder = '搜索名称或来源';
         filter.setAttribute('aria-label', filter.placeholder);
-        filter.hidden = rows.length <= 5;
-        const picks = new Set(), people = new Set();
+        filter.hidden = true;
+        const picks = new Map(), people = new Set(), origin = new WeakMap();
         const batch = kind === 'world' && button(results, '批量预览', 'batch', importBatch);
         if (batch) batch.disabled = true;
         const options = add(results, 'div', undefined, 'stack');
-        let limit = 20;
+        let limit = 20, rows = [], epoch = 0;
+        function countPicks() {
+            if (!batch) return;
+            batch.textContent = '批量预览 · ' + picks.size;
+            batch.disabled = !picks.size;
+        }
+        async function openBook(book) {
+            if (!current()) return;
+            const request = ++epoch;
+            filter.value = '';
+            filter.hidden = true;
+            rows = [];
+            limit = 20;
+            options.replaceChildren();
+            tip.textContent = '正在读取来源…';
+            let pageRows;
+            try { pageRows = await list(kind, undefined, book); }
+            catch (error) {
+                if (current() && request === epoch) tip.textContent = error?.message || '暂时无法读取来源。';
+                return;
+            }
+            if (!current() || request !== epoch) return;
+            rows = pageRows;
+            const byId = new Map(rows.map(row => [row.id, row]));
+            if (book) for (const row of rows) origin.set(row, book.key);
+            let stale = 0;
+            for (const [id, row] of picks) {
+                if (book && !byId.has(id) && origin.get(row) !== book.key) continue;
+                if (sameRow(row, byId.get(id))) continue;
+                picks.delete(id);
+                people.delete(id);
+                stale++;
+            }
+            countPicks();
+            tip.textContent = (book ? book.name + ' · ' : '') +
+                (rows.length ? '点选来源可预览全文，确认后加入草稿。' : '没有可导入的' + kinds[kind] + '。') +
+                (stale ? '已移除 ' + stale + ' 个失效选择。' : '');
+            filter.hidden = rows.length <= 5;
+            if (rows.length) fill();
+        }
+        async function start() {
+            if (kind !== 'world' || !host.listSourceBooks) return openBook();
+            let books;
+            try { books = await host.listSourceBooks(kind); }
+            catch (error) {
+                if (current()) tip.textContent = error?.message || '暂时无法读取书名。';
+                return;
+            }
+            if (!current()) return;
+            if (!books.length) { tip.textContent = '当前聊天没有绑定世界书。'; return; }
+            if (books.length === 1) return openBook(books[0]);
+            tip.textContent = '选择一本世界书。换书会保留已勾选的条目。';
+            chooser.hidden = false;
+            const select = add(chooser, 'select', undefined, 'stretch', 'book-select');
+            select.setAttribute('aria-label', '选择本聊天绑定书');
+            add(select, 'option', '选择一本书（共 ' + books.length + ' 本）').value = '';
+            for (const book of books) add(select, 'option', book.name).value = book.key;
+            select.options[0].disabled = true;
+            host.mountBookSearch?.(select);
+            select.onchange = () => {
+                const book = books.find(item => item.key === select.value);
+                if (book) return openBook(book);
+            };
+            button(chooser, '读取全部', 'books-all', () => {
+                select.value = '';
+                return openBook();
+            }, 'quiet');
+        }
         function fill() {
             if (!current()) return;
             options.replaceChildren();
@@ -175,25 +237,24 @@ export function mountEditor(root, options) {
                     const wrap = add(actions, 'label', undefined, 'check');
                     const tick = add(wrap, 'input', undefined, undefined, 'pick-source-' + index);
                     tick.type = 'checkbox';
-                    tick.checked = picks.has(row);
+                    tick.checked = picks.has(row.id);
                     add(wrap, 'span', '选入批次 · ' + row.title);
                     tick.onchange = () => {
                         if (!current() || !options.contains(tick)) return;
-                        if (tick.checked) picks.add(row);
-                        else picks.delete(row);
-                        batch.textContent = '批量预览 · ' + picks.size;
-                        batch.disabled = !picks.size;
+                        if (tick.checked) picks.set(row.id, row);
+                        else picks.delete(row.id);
+                        countPicks();
                     };
                     const mode = add(actions, 'label', undefined, 'check');
                     const person = add(mode, 'input', undefined, undefined, 'as-person-' + index);
                     person.type = 'checkbox';
                     person.setAttribute('aria-label', row.source + ' · ' + row.title + '作为人物面板');
-                    person.checked = people.has(row);
+                    person.checked = people.has(row.id);
                     add(mode, 'span', '作为人物面板');
                     person.onchange = () => {
                         if (!current() || !options.contains(person)) return;
-                        if (person.checked) people.add(row);
-                        else people.delete(row);
+                        if (person.checked) people.add(row.id);
+                        else people.delete(row.id);
                     };
                 }
                 const duplicate = known && sameSource(known, row);
@@ -208,7 +269,7 @@ export function mountEditor(root, options) {
             if (!count) add(options, 'p', '没有匹配的来源。', 'muted');
         }
         filter.oninput = () => { limit = 20; fill(); };
-        fill();
+        await start();
 
         function personSheet(row) {
             try { return createSheet(row.text, newId); }
@@ -222,17 +283,23 @@ export function mountEditor(root, options) {
             return item;
         }
         async function importBatch() {
-            const version = edition, chosen = [...picks];
-            const sheets = new Map(chosen.filter(row => people.has(row)).map(row => [row, personSheet(row)]));
+            const version = edition, request = epoch, chosen = [...picks.values()];
+            const sheets = new Map(chosen.filter(row => people.has(row.id)).map(row => [row, personSheet(row)]));
             if (!chosen.length || !await approve({ title: '导入 ' + chosen.length + ' 份世界资料？',
                 description: '全部核对无误后一起加入草稿。人物面板仍来自世界书，默认不参与联动。',
                 preview: chosen.map(row => (sheets.has(row) ? '人物面板' : '世界资料') + ' · ' +
                     row.source + '\n' + preview(row)).join('\n\n'), accept: '批量导入' })) return;
-            if (!current()) return;
-            const fresh = new Map((await list(kind)).map(row => [row.id, row]));
-            if (!current()) return;
+            if (!current() || request !== epoch) return;
+            let verified;
+            try { verified = await list(kind, chosen.map(row => row.id)); }
+            catch (error) {
+                if (current() && request === epoch) throw error;
+                return;
+            }
+            if (!current() || request !== epoch) return;
+            const fresh = new Map(verified.map(row => [row.id, row]));
             if (version !== edition || chosen.length !== picks.size ||
-                chosen.some(row => !picks.has(row) || people.has(row) !== sheets.has(row) ||
+                chosen.some(row => picks.get(row.id) !== row || people.has(row.id) !== sheets.has(row) ||
                     findCopy(row) || !sameRow(row, fresh.get(row.id))))
                 throw Error('所选资料或来源变化，整批未导入。');
             const added = chosen.map(row => asCopy(row, sheets.get(row)));
@@ -246,8 +313,8 @@ export function mountEditor(root, options) {
         }
 
         async function choose(row, known) {
-            const version = edition;
-            const person = people.has(row);
+            const version = edition, request = epoch;
+            const person = people.has(row.id);
             const sheet = person ? personSheet(row) : null;
             const allowed = await approve({
                 title: known ? '更新这份副本？' : person ? '从世界书创建人物面板？' : '导入' + kinds[kind] + '副本？',
@@ -258,15 +325,15 @@ export function mountEditor(root, options) {
                 preview: known ? '目前的副本\n' + preview(known) + '\n\n新的原文\n' + preview(row) : preview(row),
                 dangerous: !!known, accept: known ? '替换副本' : '加入草稿',
             });
-            if (!allowed || !current()) return;
-            if (people.has(row) !== person) throw Error('资料用途已变化，请重新核对。');
+            if (!allowed || !current() || request !== epoch) return;
+            if (people.has(row.id) !== person) throw Error('资料用途已变化，请重新核对。');
             // Confirmation is only valid for the exact source displayed. Reordering is harmless.
-            const check = ++searchId;
-            const valid = () => live() && check === searchId;
+            const check = ++epoch;
+            const valid = () => current() && check === epoch;
             options.replaceChildren();
             tip.textContent = '正在核对原件…';
             let fresh;
-            try { fresh = (await list(kind)).find(candidate => candidate.id === row.id); }
+            try { fresh = (await list(kind, [row.id])).find(candidate => candidate.id === row.id); }
             catch (error) {
                 if (valid()) tip.textContent = error?.message || '核对失败，未导入。';
                 return;

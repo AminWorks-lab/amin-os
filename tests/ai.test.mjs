@@ -63,6 +63,42 @@ test('静默预设只在宿主支持时使用，展示可能附加的信息，�
     assert.deepEqual(f.calls,[{quietPrompt:'乙',responseLength:1400}]);
 });
 
+test('仅输入请求不带预设及其他材料，保留生成确认，拒绝自动拼装上下文的静默连接', async () => {
+    const quiet = fixture('quiet');
+    quiet.ctx.generateQuietPrompt = async () => { quiet.calls.push('静默'); return '完成'; };
+    await assert.rejects(quiet.ai.generate('原文', {inputOnly:true}), /静默生成可能附带/);
+    assert.deepEqual(quiet.calls, []);
+    for (const mode of ['direct', 'relay', 'profile', 'current']) {
+        const f = fixture(mode);
+        f.tt = true;
+        if (mode === 'relay') f.admin.setKey('host', 'fake-only');
+        f.ctx.generateRaw = async request => { f.calls.push(request); return '完成'; };
+        f.ctx.ConnectionManagerRequestService = {
+            getSupportedProfiles: () => [{id:'connection',name:'测试',api:'demo',model:'A'}],
+            sendRequest: async (...args) => { f.calls.push(args); return {content:'完成'}; },
+        };
+        f.config.presets[0].blocks.unshift(
+            {type:'text',enabled:true,role:'system',text:'额外规则'},
+            {type:'chat',enabled:true,role:'user',text:''});
+        const options = {inputOnly:true, materials:{chat:'额外聊天'}};
+        f.onConfirm = () => false;
+        await assert.rejects(f.ai.generate('测试', options), {code:'DECLINED'});
+        assert.deepEqual(f.calls, []);
+        f.onConfirm = () => true;
+        await f.ai.generate('原文', options);
+        assert.doesNotMatch(f.previews.at(-1).preview, /额外/);
+        assert.match(f.previews.at(-1).description, /跳过应用提示预设/);
+        const [call] = f.calls;
+        const expected = [{role:'user',content:'原文'}];
+        if (mode === 'current') assert.equal(call.prompt, '原文');
+        else if (mode === 'profile') {
+            assert.deepEqual(call[1], expected);
+            assert.equal(call[3].includePreset, false);
+            assert.equal(call[3].includeInstruct, false);
+        } else assert.deepEqual(JSON.parse(call[1].body).messages, expected);
+    }
+});
+
 test('按应用指定连接不切主模型，缺连接、排队时切换或预设失效均拒绝',async()=>{
     const f=fixture();
     const item={id:'connection',name:'测试',api:'demo',preset:'预设',model:'A'};

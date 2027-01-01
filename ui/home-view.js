@@ -5,6 +5,7 @@ import { collectionStrip } from './home-groups.js';
 import { showMedia, tilePictures } from './home-media.js';
 import { paintTile } from './home-tile-style.js';
 import { quickPanel, quickChoices } from './quick-actions.js';
+import { mountStart } from './start-grid.js';
 import { arrangeApps, category, findApps, groupResults, searchTask, visual } from './home.js';
 
 // Only the explicit data button is allowed to call session.search. Typing or
@@ -19,23 +20,31 @@ export function desktopView(ui, options) {
     const deferred = canDefer && prefs.deferSetup;
     const search = searchTask();
     const gridCleanup = [];
-    let installIds, installButton;
-    const live = livePanel(ui, session, prefs, active);
+    let installIds, installButton, startButton, history, settings, start, restore = options.restore;
+    const live = livePanel(ui, session, prefs, active, rows => start?.summarize(rows));
     const pictures = tilePictures(document,ui.chatKey?.());
     const strip = box(catalog && !market ? 'desk-strip first-run' : 'desk-strip');
-    const headline = market ? '应用中心' : deferred ? '我的桌面' : firstRun ? '选择第一个应用' : '我的应用';
+    const headline = market ? '应用中心' : firstRun && !deferred ? '选择第一个应用' : '开始';
     strip.append(element('h2', 'stretch', headline));
-    if (market) strip.append(label('已安装 ' + items.filter(item => item.installed).length + ' / ' + items.length, 'badge'));
+    const presets = session.presets && ui.openPresets && button('app-presets', '应用预设',
+        () => active() && ui.openPresets(), 'quiet preset-launch', 'presets');
+    if (market) {
+        if (presets) strip.append(presets);
+        else strip.append(label('已安装 ' + items.filter(item => item.installed).length + ' / ' + items.length, 'badge'));
+    }
     else {
         if (typeof ui.openHistory === 'function' && apps.some(app => app.stores?.includes('progress'))) {
-            strip.classList.add('has-history');
-            strip.append(button('desktop-history', '存档与历史', () => {
+            history = button('desktop-history', '存档与历史', () => {
                 if (active()) return ui.openHistory();
-            }, 'quiet desk-history', 'storage'));
+            });
         }
-        const settings = button('desktop-edit', '整理桌面', edit, 'quiet arrange', 'tune');
+        settings = button('desktop-edit', '整理桌面', edit, catalog ? 'quiet arrange' : '', catalog ? 'tune' : '');
         settings.title = '整理桌面';
-        strip.append(settings);
+        if (catalog) strip.append(settings);
+        else {
+            startButton = button('start-edit', '编辑布局', () => start?.enter(), 'start-edit');
+            strip.append(startButton);
+        }
     }
     function setupPreference(value) {
         return button(value ? 'desktop-later' : 'desktop-reselect', value ? '稍后再选' : '恢复选装列表', async node => {
@@ -72,7 +81,7 @@ export function desktopView(ui, options) {
     input.enterKeyHint = 'search';
     input.maxLength = 120;
     input.dataset.testid = market ? 'market-search' : 'desktop-search';
-    input.placeholder = catalog ? '查找应用或用途' : session.search ? '查应用或本聊资料' : '查找已启用的应用';
+    input.placeholder = catalog ? '查找应用或用途' : session.search ? '搜索应用、人物、物品、任务、地点…' : '查找已启用的应用';
     input.setAttribute('aria-label', input.placeholder);
     input.value = filter.query;
     const clear = button('clear-search', '清除搜索', () => {
@@ -85,7 +94,7 @@ export function desktopView(ui, options) {
     groups.dataset.testid = market ? 'market-category' : 'desktop-category';
     groups.setAttribute('aria-label', '按类别筛选');
     for (const name of ['', ...new Set(source.map(category))]) {
-        const option = element('option', '', name || '全部分类');
+        const option = element('option', '', name || (market ? '全部分类' : '全部'));
         option.value = name;
         groups.append(option);
     }
@@ -114,6 +123,7 @@ export function desktopView(ui, options) {
     }
     if (canDefer) {
         const actions = box('row desk-start-actions');
+        if (presets) actions.append(presets);
         if (installButton) actions.append(installButton);
         actions.append(box('spacer'), setupPreference(true));
         content.append(actions);
@@ -125,7 +135,8 @@ export function desktopView(ui, options) {
     hits.setAttribute('aria-label', '本聊天资料搜索结果');
     const buckets = box('desk-data-results');
     buckets.setAttribute('aria-live', 'polite');
-    const filters = { all: '全部', installed: '已安装', new: '可安装', disabled: '已停用' };
+    const filters = { all: '全部', installed: presets ? '已安装 ' + items.filter(item => item.installed).length : '已安装',
+        new: '可安装', disabled: '已停用' };
     const marked = new Map();
     if (market) {
         for (const [key, text] of Object.entries(filters)) {
@@ -175,8 +186,8 @@ export function desktopView(ui, options) {
         hits.append(query, buckets);
         content.append(hits);
     }
-    if (!catalog) content.append(live.panel);
     content.append(list);
+    if (!catalog) content.append(live.panel);
     function tile(item, key, style, custom = {}) {
         const title = custom.label || item.name;
         const node = button(key, title, () => openApp(item.id), 'desk-app ' + style);
@@ -217,6 +228,42 @@ export function desktopView(ui, options) {
             button('manage-' + visual(app.id), '管理', () => browse({ query: app.name })) : install(app, true));
         return card;
     }
+    function systemTile(id, node, name, icon, fill, rank) {
+        node.className = 'desk-app';
+        const copy = label(name);
+        node.replaceChildren(copy);
+        const badge = picture({ icon });
+        paintTile(node, {}, prefs, copy, badge, pictures);
+        node.prepend(badge);
+        return { id, node, name, start: { fill, rank } };
+    }
+    function startMenu(display) {
+        const entries = display.map(app => {
+            if (!catalog) return { ...app, node: tile(app, 'open-' + visual(app.id), 'start-app') };
+            const manage = app.installed || !app.compatible;
+            const node = manage ? button('manage-' + visual(app.id), app.name, () => browse({query:app.name})) :
+                install(app, true);
+            const entry = systemTile(app.id, node, app.name, app.icon, app.start?.fill, app.start?.rank);
+            node.title = app.name + ' · ' + app.description;
+            const action = manage ? '管理' : app.hasData ? '重装' : '安装';
+            node.setAttribute('aria-label', action + (manage ? '' : '并打开') + app.name);
+            node.append(label(action, 'start-install'));
+            return { ...entry, start: app.start };
+        });
+        if (!catalog) {
+            if (history) entries.push(systemTile('@history', history, '存档与历史', 'saves', '#526079', 100));
+            entries.push(systemTile('@settings', settings, '整理桌面', 'tune', '#565B63', 130));
+            entries.push(systemTile('@market', button('add-app', '添加应用', () => browse({})),
+                '添加应用', 'add', '#3D5268', 1000));
+        }
+        // An explicit app order wins over the factory order.
+        if (catalog || prefs.order.every((id, i) => id === items[i]?.id)) {
+            entries.sort((a, b) => (a.start?.rank ?? 500) - (b.start?.rank ?? 500));
+        }
+        start = mountStart(ui, options, entries, list, startButton, restore);
+        restore = null;
+        gridCleanup.push(() => { start?.dispose(); start = null; });
+    }
     let detachQuick;
     function update() {
         detachQuick?.();
@@ -240,13 +287,14 @@ export function desktopView(ui, options) {
             installButton.textContent = installIds ? '选装这组 · ' + installIds.length : '批量选装';
         }
         const selected = !!(term || filter.group || Number.isInteger(filter.collection));
+        if (startButton) startButton.hidden = selected;
         live.update(!catalog && !selected && options.visible());
         list.replaceChildren();
         if (!catalog && !selected) {
             const quick = quickChoices(items,prefs.quickActions);
             if (quick.length && session.quick) {
-                const panel=box('stack');
-                list.append(element('h3','desk-subtitle','快捷动作 · 当前进度'),panel);
+                const panel=box('stack start-quick');
+                list.append(panel);
                 detachQuick=quickPanel(panel,session,quick);
             }
             if (ui.getLatestFloor) showSection('从最新楼层打开', latest.map(app =>
@@ -264,15 +312,17 @@ export function desktopView(ui, options) {
         }
         if (market) {
             showSection('', display.map(marketCard), 'market-cards');
+        } else if (!selected && display.length) {
+            if (catalog) list.append(element('p', 'muted start-hint', '点磁贴安装并打开，也可用应用预设一次选好。'));
+            else if (favorites.length || tiles.length || latest.length) list.append(element('h3', 'desk-subtitle', '全部应用'));
+            startMenu(display);
         } else if (catalog) {
             showSection('', display.map(intro), 'market-cards');
         } else {
-            const layout = selected ? 'list' : prefs.layout;
-            const style = { tiles: 'desk-card', compact: 'desk-square', list: 'desk-line' }[layout];
-            const nodes = display.map(app => tile(app, 'open-' + visual(app.id), style));
+            const nodes = display.map(app => tile(app, 'open-' + visual(app.id), 'desk-line'));
             nodes.push(button('add-app', term ? '在应用中心查找' : '添加应用',
-                () => browse({ query: term }), 'desk-app desk-add ' + style, selected ? 'search' : 'add'));
-            showSection((favorites.length || tiles.length || latest.length) && !selected ? '全部应用' : '', nodes, 'desktop-grid mode-' + layout);
+                () => browse({ query: term }), 'desk-app desk-add desk-line', selected ? 'search' : 'add'));
+            showSection('', nodes, 'desktop-grid mode-list');
         }
         if (!market && items.some(item => item.installed && !item.enabled)) {
             list.append(button('manage-disabled', '管理已停用的应用', () => browse({ filter: 'disabled' }), 'quiet', 'market'));
@@ -296,7 +346,11 @@ export function desktopView(ui, options) {
     };
     update();
     return {
+        editing: () => start?.editing(),
+        capture: () => start?.capture(),
+        leave: () => start?.leave(),
         visible(show) {
+            if (show) start?.measure();
             if (background) background.visible(show);
             pictures.visible(show);
             live.update(show && !catalog && !filter.query.trim() && !filter.group && !Number.isInteger(filter.collection));

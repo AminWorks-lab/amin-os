@@ -47,9 +47,26 @@ export function createFloors(document, surface, openApp, onError, services = {})
     const view = document.defaultView;
     const managed = surface?.isManagedOwnershipRequired?.() === true;
     const owned = new Set(), controls = new Map(), previous = new WeakMap();
+    const pendingRender = new Map();
     const originalRows = new WeakMap();
+    const switching = new Map();
     let active, frame, disposed, observer;
+    function singleOwner(id) {
+        for (const {windows} of controls.values()) if (windows.single(id)) return windows;
+    }
+    function getSingle(id) { return singleOwner(id)?.single(id); }
+    function closeSingle(id, expected) {
+        const owner=singleOwner(id);
+        if (expected && owner?.single(id)!==expected) return false;
+        switching.get(id)?.abort();
+        if (!owner) return false;
+        if (expected) expected.check();
+        owner.close(owner.single(id));
+        return true;
+    }
     function drop(element) {
+        pendingRender.get(element)?.disconnect();
+        pendingRender.delete(element);
         const info=controls.get(element);
         controls.delete(element);
         info?.dispose();
@@ -64,9 +81,9 @@ export function createFloors(document, surface, openApp, onError, services = {})
         didMount({ element }) {
             if (disposed) return;
             owned.add(element);
-            previous.delete(element);
             schedule();
-            return () => { owned.delete(element); drop(element); };
+            // Removing the tail can promote another mounted row without a chat event.
+            return () => { owned.delete(element); drop(element); schedule(); };
         },
     });
     function summaryLabel(bound,index) {
@@ -77,29 +94,66 @@ export function createFloors(document, surface, openApp, onError, services = {})
         const bound = active;
         const area = element.querySelector('.mes_text');
         if (!area || message.is_system || (!bound.apps.length && !summaryLabel(bound,index))) return;
-        const before = previous.get(element);
-        // A context may already have changed while the old DOM is still visible.
-        if (before && before.key !== bound.scope.key && before.area === area &&
-            before.first === area.firstChild && before.raw === area.textContent) return;
-        previous.set(element, { key: bound.scope.key, area, first: area.firstChild, raw: area.textContent });
         const body = message.mes, swipe = message.swipe_id, stamp = generationStamp(message);
+        const before = previous.get(element);
+        function firstLeaf() {
+            let leaf=area.firstChild;
+            while (leaf?.firstChild) leaf=leaf.firstChild;
+            return leaf;
+        }
+        // The host can publish a new candidate before updating the same DOM row.
+        // Compare source with source and rendered DOM with rendered DOM. Filters
+        // can make two different candidates render to exactly the same text.
+        if (before && (before.key!==bound.scope.key || before.index!==index ||
+            before.body!==body || before.swipe!==(swipe ?? 0)) &&
+            before.area===area && before.first===area.firstChild &&
+            before.leaf===firstLeaf() && before.rendered===area.textContent) {
+            // Managed rows can be patched in place without another mount event.
+            if (view.MutationObserver && !pendingRender.has(element)) {
+                const watcher=new view.MutationObserver(schedule);
+                watcher.observe(element,{subtree:true,childList:true,characterData:true,attributes:true,attributeFilter:['mesid']});
+                pendingRender.set(element,watcher);
+            }
+            return;
+        }
+        pendingRender.get(element)?.disconnect();
+        pendingRender.delete(element);
+        function rememberRender() {
+            previous.set(element,{key:bound.scope.key,index,body,swipe:swipe ?? 0,
+                area,first:area.firstChild,leaf:firstLeaf(),rendered:area.textContent});
+        }
+        rememberRender();
         const node = document.createElement('div');
         node.className = 'amin-platform-actions';
         node.dataset.align = bound.align;
         node.setAttribute('role', 'group');
         node.setAttribute('aria-label', '第 ' + (index + 1) + ' 楼应用');
+        let problem;
+        function showProblem(error) {
+            if (bound!==active || !node.isConnected) return;
+            if (!inline()) return onError(error);
+            problem??=document.createElement('div');
+            problem.className='amin-floor-result';
+            problem.setAttribute('role','alert');
+            problem.textContent=error.message || '面板打开失败，请重新打开。';
+            problem.hidden=false;
+            if (!node.contains(problem)) node.append(problem);
+        }
         function validate() {
             const ctx = bound.scope.context();
-            ensure(bound === active && controls.get(element)?.node === node && element.isConnected &&
+            const current=bound === active && controls.get(element)?.node === node && element.isConnected &&
                 node.isConnected && element.getAttribute('mesid') === String(index) && ctx.chat[index] === message &&
                 message.mes === body && message.swipe_id === swipe && generationStamp(message) === stamp &&
-                area === element.querySelector('.mes_text'),
-                'EXPIRED', '这条消息已经变化，请从当前楼层重新打开。');
+                area === element.querySelector('.mes_text');
+            if (!current && bound===active) schedule();
+            ensure(current,'EXPIRED', '这条消息已经变化，请从当前楼层重新打开。');
         }
         function readFloor() {
             validate();
+            if (problem) problem.hidden=true;
             const text = readRenderedMessage(element);
             ensure(text, 'EMPTY', '本楼没有可见正文。');
+            rememberRender();
             function assertActive() {
                 validate();
                 ensure(readRenderedMessage(element) === text, 'EXPIRED', '本楼可见内容已变化，请重新打开。');
@@ -133,11 +187,51 @@ export function createFloors(document, surface, openApp, onError, services = {})
                 }
                 return { key, assertActive: ticket.assertActive };
             }
-            return { index, text, ...floorLabels(index, message), assertActive, draftIdentity };
+            return { index, text, latest: index === latestIndex(bound.scope.context().chat),
+                ...floorLabels(index, message), assertActive, draftIdentity };
         }
-        const windows=floorWindows(node,services);
+        const buttons=new Map();
+        function reflect(id,expanded) {
+            buttons.get(id)?.setAttribute('aria-expanded',String(expanded));
+        }
+        const windows=floorWindows(node,services,reflect,openApp);
+        const inline=()=>bound.prefs.floorWindows!==false && !!services.session && !!services.styleURL;
+        function bindToggle(button,id) {
+            buttons.set(id,button);
+            reflect(id,windows.expanded(id));
+        }
+        async function openSingle(app,floor) {
+            const {id}=app;
+            if (switching.has(id)) return;
+            if (windows.single(id)) return windows.open(app,floor,bound.prefs);
+            const controller=new AbortController();
+            controller.owner=windows;
+            switching.set(id,controller);
+            try {
+                const owner=singleOwner(id), previous=owner?.single(id);
+                if (previous && !await services.confirm?.({
+                    title:'在这一楼打开「'+app.name+'」？',
+                    description:'切换会关闭另一楼的同一应用，未保存的勾选和编辑可能丢失。',
+                    accept:'切换到这里',signal:controller.signal,
+                })) return;
+                const valid=()=>!controller.signal.aborted && inline() && bound.apps.some(a=>a.id===id &&
+                    (a.floor.single || a.stores?.includes('progress') && index===latestIndex(bound.scope.context().chat)));
+                function recheck() {
+                    floor.assertActive();
+                    ensure(valid(), 'EXPIRED', '楼层已变化，请从当前消息重新打开。');
+                }
+                if (!valid()) return;
+                floor.assertActive();
+                if (services.beforeSingle && await services.beforeSingle(id,controller.signal,recheck)===false) return;
+                if (!valid()) return;
+                floor.assertActive();
+                if (previous && owner.single(id)===previous) owner.close(previous);
+                return windows.open(app,floor,bound.prefs);
+            } finally {switching.delete(id);}
+        }
         let sorter, detachQuick, more, overflow;
-        const info={ node,index,message,body,swipe,generation:stamp,area,readFloor,render,dispose(){
+        const info={ node,index,message,body,swipe,generation:stamp,area,readFloor,render,windows,latest:last,dispose(){
+            for (const pending of switching.values()) if (pending.owner===windows) pending.abort();
             detachQuick?.();sorter?.dispose();windows.dispose();
         }};
         function makeButton(app) {
@@ -146,15 +240,19 @@ export function createFloors(document, surface, openApp, onError, services = {})
             button.textContent = app.floor.label;
             button.dataset.aminApp = app.id;
             button.setAttribute('aria-label', '第 ' + (index + 1) + ' 楼 · ' + app.floor.label);
-            button.onclick = () => {
+            if (inline()) bindToggle(button,app.id);
+            button.onclick = async () => {
                 try {
                     if (!node.contains(button)) return;
                     const floor=readFloor();
-                    Promise.resolve(!app.floor.single && bound.prefs.floorWindows && services.session && services.styleURL
-                        ? windows.open(app,floor,bound.prefs)
-                        : openApp(app.id, { action: app.floor.action, floor }))
-                        .catch(error => { if (bound === active) onError(error); });
-                } catch (error) { onError(error); }
+                    if (app.stores?.includes('progress')) {
+                        const latest=index===latestIndex(bound.scope.context().chat);
+                        if (info.latest!==latest) render(latest);
+                    }
+                    if (!inline()) await openApp(app.id,{action:app.floor.action,floor});
+                    else if (app.floor.single || floor.latest && app.stores?.includes('progress')) await openSingle(app,floor);
+                    else await windows.open(app,floor,bound.prefs);
+                } catch (error) { showProblem(error); }
             };
             sorter?.bind(button,app.id);
             return button;
@@ -168,13 +266,60 @@ export function createFloors(document, surface, openApp, onError, services = {})
             more.setAttribute('aria-expanded', String(show));
             more.textContent = show ? '收起' : '更多 · ' + (bound.apps.length - bound.limit);
         }
+        let summaryButton, summaryAnchor;
+        function updateSummary(summary) {
+            if (!summary) {
+                summaryButton?.remove();
+                summaryButton=null;
+                buttons.delete('summary');
+                return;
+            }
+            if (!summaryButton) {
+                const session=services.session?.();
+                const button=summaryButton=document.createElement('button');
+                button.type='button';button.dataset.testid='floor-summary';
+                if (inline() && session?.turnSummaries) bindToggle(button,'summary');
+                button.onclick=async()=>{
+                    try {
+                        if (!node.contains(button)) return;
+                        const floor=readFloor();
+                        if (inline() && session?.turnSummaries) await windows.open({id:'summary',name:'本楼变更'},floor,bound.prefs);
+                        else await services.openSummary(floor);
+                    }
+                    catch (error) {showProblem(error);}
+                };
+                if (summaryAnchor) summaryAnchor.after(button);
+                else node.append(button);
+            }
+            summaryButton.title=summaryButton.textContent=summary;
+        }
         function render(isLast) {
             const summary=summaryLabel(bound,index);
-            const stamp=JSON.stringify([bound.signature,isLast,summary]);
-            if (info.stamp===stamp) return;
+            const stamp=JSON.stringify([bound.signature,isLast]);
+            const version=services.summaryVersion?.();
+            const changedRole=info.latest!==isLast;
+            const summaryChanged=info.summary!==summary;
+            if (summary && (changedRole || info.version!==version || summaryChanged)) windows.refreshSummary();
+            info.version=version;
+            info.summary=summary;
+            // The async history scan can finish between pointerdown and click.
+            // Keep other buttons, focus, expanded tools and in-flight actions alive.
+            if (info.stamp===stamp) {
+                if (summaryChanged) {
+                    windows.sync(bound.apps,bound.prefs,isLast && bound.history,summary);
+                    updateSummary(summary);
+                    node.hidden=!node.childElementCount;
+                }
+                return;
+            }
             info.stamp=stamp;
             detachQuick?.();sorter?.dispose();
-            windows.sync(bound.apps.filter(app=>!app.floor.single),bound.prefs);
+            // A progress editor captures its read-only role at mount. Keep independent
+            // tools and their drafts alive, but reopen progress from a fresh selection.
+            info.latest=isLast;
+            const retained=changedRole ? bound.apps.filter(app=>!app.stores?.includes('progress')) : bound.apps;
+            windows.sync(retained,bound.prefs,isLast && bound.history,summary);
+            buttons.clear();
             node.replaceChildren();
             node.dataset.align=bound.align;
             node.dataset.latest=String(isLast);
@@ -183,7 +328,7 @@ export function createFloors(document, surface, openApp, onError, services = {})
             const session=services.session?.();
             if (session?.setAppearance && bound.apps.length>1) {
                 sorter=floorSort(node,{
-                    order:bound.apps.map(app=>app.id),reveal:()=>reveal(true),report:onError,
+                    order:bound.apps.map(app=>app.id),reveal:()=>reveal(true),report:showProblem,
                     async save(order,source) {
                         validate();
                         const prefs=session.appearance();
@@ -213,22 +358,17 @@ export function createFloors(document, surface, openApp, onError, services = {})
                 reveal(false);
                 node.append(more, rest);
             }
-            if (summary) {
-                const button=document.createElement('button');
-                button.type='button';button.dataset.testid='floor-summary';
-                button.title=button.textContent=summary;
-                button.onclick=async()=>{
-                    try {await services.openSummary(readFloor());}
-                    catch (error) {if (bound===active) onError(error);}
-                };
-                node.append(button);
-            }
+            summaryButton=null;
+            summaryAnchor=node.lastElementChild;
+            updateSummary(summary);
             if (isLast && bound.history) {
                 const button=document.createElement('button');
                 button.type='button';button.dataset.testid='floor-history';
                 button.textContent='存档与历史';
+                if (inline() && session?.mountHistory) bindToggle(button,'history');
                 button.onclick=async()=>{
                     try {
+                        if (!node.contains(button)) return;
                         const floor=readFloor();
                         const assertActive=()=>{
                             floor.assertActive();
@@ -236,8 +376,10 @@ export function createFloors(document, surface, openApp, onError, services = {})
                                 'EXPIRED','最新楼层或存档入口已改变，请重新打开。');
                         };
                         assertActive();
-                        await services.openHistory({...floor,assertActive});
-                    } catch (error) {if (bound===active) onError(error);}
+                        if (inline() && session?.mountHistory) {
+                            await windows.open({id:'history',name:'存档与历史'},{...floor,assertActive},bound.prefs);
+                        } else await services.openHistory({...floor,assertActive});
+                    } catch (error) {showProblem(error);}
                 };
                 node.append(button);
             }
@@ -275,6 +417,7 @@ export function createFloors(document, surface, openApp, onError, services = {})
         try { chat = active.scope.context().chat; } catch { return; }
         const latest = latestIndex(chat);
         const elements = managed ? owned : document.querySelectorAll('#chat .mes[mesid]');
+        for (const element of pendingRender.keys()) if (!element.isConnected) drop(element);
         for (const [element, info] of controls) {
             if ((active.latest && info.index !== latest) || !element.isConnected || !info.node.isConnected || info.message !== chat[info.index] ||
                 info.index !== Number(element.getAttribute('mesid')) || info.body !== info.message.mes ||
@@ -304,6 +447,7 @@ export function createFloors(document, surface, openApp, onError, services = {})
             schedule();return;
         }
         observer?.disconnect();
+        for (const element of pendingRender.keys()) drop(element);
         for (const element of controls.keys()) drop(element);
         active = scope && visible ?
             { scope, ...layout, signature,prefs,quick } : null;
@@ -319,7 +463,7 @@ export function createFloors(document, surface, openApp, onError, services = {})
         }
         schedule();
     }
-    return { reset, latest, dispose() {
+    return { reset, latest, closeSingle, getSingle, hasSingle:id=>!!singleOwner(id), dispose() {
         disposed = true;
         reset(null);
         owned.clear();

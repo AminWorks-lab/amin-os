@@ -38,7 +38,7 @@ export const windowChoices = {
     blur: { 0: '关闭', 6: '轻微', 12: '柔和', 20: '强' },
     spacing: { regular: '标准', snug: '紧凑', airy: '宽松' },
 };
-export const baseStyle = { radius: 15, opacity: 100, blur: 0, spacing: 'regular' };
+export const baseStyle = { radius: 0, opacity: 100, blur: 0, spacing: 'regular' };
 export const finishes = { gradient: '渐变', flat: '纯色', outline: '描边', shadow: '浮起' };
 export const masks = { 40:'浅遮罩', 65:'中遮罩', 82:'深遮罩' };
 export const tileOpacity = { 75:'75%', 88:'88%', 100:'不透明' };

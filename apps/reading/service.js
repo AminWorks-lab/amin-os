@@ -19,8 +19,8 @@ export function mountService({ panel, voice, add, button, signal, applied }) {
     info.setAttribute('role', 'status');
     const form = add(body, 'div', 'stack');
     let loaded = false, loading = false, pending = false;
-    let clear = () => {};
-    signal.addEventListener('abort', () => clear(), { once: true });
+    let dispose = () => {};
+    signal.addEventListener('abort', () => dispose(), { once: true });
     details.ontoggle = () => { if (details.open && !loaded) load(); };
     async function load(notice = '') {
         if (loading || signal.aborted) return;
@@ -29,7 +29,7 @@ export function mountService({ panel, voice, add, button, signal, applied }) {
         try {
             const config = await voice.settings();
             if (signal.aborted) return;
-            clear();
+            dispose();
             form.replaceChildren();
             fields(config);
             loaded = true;
@@ -40,7 +40,7 @@ export function mountService({ panel, voice, add, button, signal, applied }) {
     }
     function fields(config) {
         const secrets = [];
-        clear = () => { for (const control of secrets) control.value = ''; };
+        const clear = () => { for (const control of secrets) control.value = ''; };
         const row = (label, parent = form) => add(parent, 'label', 'field', label);
         function input(parent, id, value = '', type = 'text') {
             const el = add(parent, type === 'textarea' ? 'textarea' : 'input', '', '', id);
@@ -138,20 +138,36 @@ export function mountService({ panel, voice, add, button, signal, applied }) {
                 volcengine: '直连火山引擎，可能计费。情绪代码须与音色匹配，不支持自定义演绎说明。',
             }[p];
         }
-        provider.onchange = () => {
+        // These drafts exist only until this form is replaced. Never retain
+        // userinfo, query strings, paths, or the password controls.
+        const addresses = new Map();
+        let slot = remote.checked ? 'remote' : provider.value;
+        function switchAddress(next) {
             clear();
+            const raw = url.value.trim();
+            addresses.delete(slot);
+            try {
+                const parsed = new URL(raw);
+                const allowed = slot === 'remote' ? parsed.protocol === 'https:' :
+                    ['azuma', 'mimo'].includes(slot) && ['http:', 'https:'].includes(parsed.protocol) &&
+                    ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname);
+                if (allowed && !parsed.username && !parsed.password && parsed.href === parsed.origin + '/') {
+                    addresses.set(slot, parsed.origin);
+                }
+            } catch { /* An incomplete address is not reusable. */ }
+            slot = next;
+            url.value = addresses.get(slot) ?? (['azuma', 'mimo'].includes(slot) ? localURL(slot) : '');
+            reflect();
+        }
+        dispose = () => { clear(); addresses.clear(); url.value = ''; };
+        provider.onchange = () => {
             remote.checked = false;
-            url.value = localURL(provider.value);
-            reflect();
+            switchAddress(provider.value);
         };
-        remote.onchange = () => {
-            key.value = '';
-            url.value = remote.checked ? '' : localURL('mimo');
-            reflect();
-        };
-        url.oninput = () => { key.value = ''; reflect(); };
+        remote.onchange = () => switchAddress(remote.checked ? 'remote' : provider.value);
+        url.oninput = () => { clear(); reflect(); };
         reflect();
-        add(form, 'span', 'muted', '仅应用到当前会话。密钥不回显，每次应用须重填。切换服务会清空凭据。');
+        add(form, 'span', 'muted', '仅应用到当前会话。切换服务或模式会暂存各自的有效根地址。切换或改址会清空凭据，应用时须重填。');
         const actions = add(form, 'div', 'row');
         const save = button(actions, '检查并应用', 'configure', () => apply(false), 'primary');
         const reset = button(actions, '恢复已有配置', 'clear-config', () => apply(true));

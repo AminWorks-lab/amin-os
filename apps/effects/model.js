@@ -323,6 +323,7 @@ export function mapText(value, map) {
         // A packed string can be stored at reference 0.
         for (const k of ['user','target','scope','condition','command','rule']) r[k] = map(r[k]);
         for (const k of ['name','original','source','scope','condition','command','rule']) r.skill[k] = map(r.skill[k]);
+        if (Object.hasOwn(r.skill, 'sourceId')) r.skill.sourceId = map(r.skill.sourceId);
         r.history = r.history.map(line => map(line));
     }
     return next;

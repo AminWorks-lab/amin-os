@@ -4,8 +4,8 @@ import { readStyle, finishes, masks, tileOpacity, tones } from './home-window.js
 import { columnChoices, readAnchor, maxCollections } from './home-layout.js';
 import { mediaPreference } from './home-media.js';
 import { tileLook, validScale } from './home-tile-style.js';
-export const themes = { auto: '自动', light: '松绿', dark: '夜色', indigo: '靛蓝', paper: '纸页' };
-export const layouts = { tiles: '磁贴', compact: '紧凑', list: '列表' };
+import { readStart } from './start-layout.js';
+export const themes = { auto: 'Windows 10', light: '浅色', dark: '深色', indigo: '靛蓝', paper: '纸页' };
 export const backdrops = { none: '纯色', paper: '方格', aurora: '晨雾', petals: '落樱' };
 export const colors = { jade: '玉绿', apricot: '杏橙', sky: '天蓝', lilac: '丁香', rose: '蔷薇', sand: '麦穗', aqua: '湖水', slate: '石青' };
 export const scales = [90, 100, 110, 120];
@@ -67,9 +67,9 @@ export function readDesktop(source, items) {
         if (selected || scale || Object.keys(style).length) overrides[id] = { theme: selected, zoom: scale, ...style };
     }
     return {
-        theme: choice(themes, value.theme, 'auto'), layout: choice(layouts, value.layout, 'tiles'),
+        theme: choice(themes, value.theme, 'auto'), start: readStart(value.start, items),
         tileLooks, tileScale:validScale(value.tileScale) ? value.tileScale : 100,
-        ...readStyle(value), finish:choice(finishes,value.finish,'gradient'),
+        ...readStyle(value), finish:choice(finishes,value.finish,'flat'),
         mask:typeof value.mask==='number' && Object.hasOwn(masks,value.mask) ? value.mask : 65,
         tileOpacity:typeof value.tileOpacity==='number' && Object.hasOwn(tileOpacity,value.tileOpacity) ? value.tileOpacity : 100,
         columns:typeof value.columns==='number' && Object.hasOwn(columnChoices,value.columns) ? value.columns : 0,
@@ -82,7 +82,8 @@ export function readDesktop(source, items) {
         latestOnly: value.latestOnly === true,
         floorSaves: value.floorSaves !== false,
         deferSetup: value.deferSetup === true,
-        floorWindows: value.floorWindows === true, floorOrder: unique(value.floorOrder),
+        floorMode: value.floorMode === 'window' ? 'window' : 'inline',
+        floorWindows: value.floorMode !== 'window', floorOrder: unique(value.floorOrder),
         quickActions: quickPreferences(value.quickActions),
         order, pins: unique(value.pins), tiles, overrides, live: liveSelection(value.live, items),
         latest: unique(value.latest).filter(id => items.some(item => item.id === id && item.floor)),

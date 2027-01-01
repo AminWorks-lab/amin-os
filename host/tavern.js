@@ -33,8 +33,31 @@ export function describeChat(ctx, expected) {
     return { key, chat: String(chat), label: who + ' · ' + String(chat), user, messages: ctx.chat };
 }
 
-export function watchTavern(getContext, onScope, { interval = 350, beforeRegenerate } = {}) {
+export function watchTavern(getContext, onScope, { interval = 350, beforeRegenerate,
+    profileLocks = typeof window === 'undefined' ? null : globalThis.navigator?.locks } = {}) {
     let current, disposed = false, generating = false, attempt;
+    // Without an account handle two fresh tabs cannot prove that they
+    // represent the same user. Never copy one tab's provisional ID into
+    // another. A tab which loaded before the first save must reload before
+    // registering. Existing handles / persisted profiles need no lock.
+    let enrollment, releaseProfile;
+    function firstWrite(id, write) {
+        if (!profileLocks?.request) return write();
+        if (enrollment?.id === id) return enrollment.task;
+        const task = new Promise((resolve, reject) => {
+            profileLocks.request('amin-platform/first-profile', { ifAvailable: true }, async lock => {
+                ensure(lock, 'PROFILE', '另一个窗口正在首次登记本机账号。请等它保存设置后刷新本窗口再试。');
+                await write();
+                if (disposed) return reject(failure('EXPIRED', '本机账号已切换。'));
+                const held = new Promise(done => { releaseProfile = done; });
+                resolve();
+                await held;
+            }).catch(reject);
+        });
+        const record = enrollment = { id, task };
+        task.catch(() => { if (enrollment === record) enrollment = null; });
+        return task;
+    }
     const ctx = getContext();
     const events = ctx?.eventTypes ?? ctx?.event_types ?? {}, bus = ctx?.eventSource;
     const subscriptions = [];
@@ -79,14 +102,29 @@ export function watchTavern(getContext, onScope, { interval = 350, beforeRegener
         const ensureProfile = async () => {
             assertActive();
             const live = getContext();
-            if (ticket.user[0] !== 'profile' || live.extensionSettings[profileKey]) return;
-            ensure(typeof live.saveSettingsDebounced === 'function', 'PROFILE', '当前酒馆无法保存用户标识。');
-            live.extensionSettings[profileKey] = ticket.user[1];
-            try { await live.saveSettingsDebounced(); }
-            catch {
-                if (live.extensionSettings[profileKey] === ticket.user[1]) delete live.extensionSettings[profileKey];
-                throw failure('PROFILE', '本机用户标识尚未保存，请稍后重试。');
+            if (ticket.user[0] !== 'profile') return;
+            if (enrollment?.id === ticket.user[1]) {
+                await enrollment.task;
+                assertActive();
+                if (live.extensionSettings[profileKey] === ticket.user[1]) return;
+                throw failure('PROFILE', '本机用户标识已变化，请重新载入设置。');
             }
+            const existing = live.extensionSettings[profileKey];
+            if (existing === ticket.user[1]) return;
+            ensure(existing == null || existing === '', 'PROFILE', '本机用户标识异常，未覆盖原配置。请先核对酒馆账号。');
+            ensure(typeof live.saveSettingsDebounced === 'function', 'PROFILE', '当前酒馆无法保存用户标识。');
+            await firstWrite(ticket.user[1], async () => {
+                assertActive();
+                const settings = getContext().extensionSettings;
+                ensure(settings === live.extensionSettings && (settings[profileKey] == null || settings[profileKey] === ''),
+                    'PROFILE', '本机用户标识已变化，请重新载入设置。');
+                settings[profileKey] = ticket.user[1];
+                try { await live.saveSettingsDebounced(); }
+                catch {
+                    if (settings[profileKey] === ticket.user[1]) delete settings[profileKey];
+                    throw failure('PROFILE', '本机用户标识尚未保存，请稍后重试。');
+                }
+            });
             assertActive();
         };
         onScope({ key: ticket.key, chatLoad: ticket.chatLoad, accountKey: JSON.stringify(ticket.user), label: ticket.label, assertActive, ensureProfile, reason, generating, completed,
@@ -191,6 +229,7 @@ export function watchTavern(getContext, onScope, { interval = 350, beforeRegener
         check,
         dispose() {
             disposed = true;
+            releaseProfile?.();
             if (timer) clearInterval(timer);
             for (const unsubscribe of subscriptions) unsubscribe();
             clear();
@@ -270,10 +309,21 @@ export async function bindServices(manifest, scope, { assertActive, signal, conf
         assertActive();
         host.research = bindResearch({ assertActive, signal, confirm });
     }
-    if (allows('sources')) {
-        const { listSources } = await import('./sources.js');
+    if (allows('bookLibrary') || allows('sources')) {
+        const { mountBookSearch } = await import('../ui/source-picker.js');
         assertActive();
-        host.listSources = (kind, ids) => listSources(kind, { context, assertActive, signal, ids });
+        host.mountBookSearch = mountBookSearch;
+    }
+    if (allows('bookLibrary')) {
+        const { createBookLibrary } = await import('./worldbooks.js');
+        assertActive();
+        host.bookLibrary = createBookLibrary({ context, assertActive, signal });
+    }
+    if (allows('sources')) {
+        const { listSources, listSourceBooks } = await import('./sources.js');
+        assertActive();
+        host.listSources = (kind, ids, bookKey) => listSources(kind, { context, assertActive, signal, ids, bookKey });
+        host.listSourceBooks = kind => listSourceBooks(kind, { context, assertActive, signal });
     }
     if (allows('generate') || allows('modelSettings')) {
         const { createAI } = await import('../services/ai/index.js');

@@ -14,6 +14,12 @@ export function mountEditor(root, options) {
     if (options.focusId && !selected) notice('原关系已不在此进度，已返回关系列表。', true);
     let active = selected?.id ?? value.edges[0]?.id, focus = '', disposed = false, epoch = 0, frame, invalidate = () => {};
     let creating = {};
+    let revealForm;
+    if (!readOnly && !options.focusId && options.shortcut?.id === 'relationship') {
+        options.assertActive?.();
+        creating.from = options.shortcut.name;
+        expanded.add('new');
+    }
     function add(parent, tag, text, id, css) {
         const node = doc.createElement(tag);
         if (id) node.dataset.testid = 'relationships-' + id;
@@ -135,8 +141,30 @@ export function mountEditor(root, options) {
             show();
         };
     }
+    function pickName(parent, id, input) {
+        const refs = options.references;
+        if (options.readOnly || !refs?.canPickNames?.()) return;
+        const current = () => live() && !input.parentNode.hidden && !root.inert && page.contains(input) && !input.disabled &&
+            !input.closest?.('details:not([open]), [hidden]');
+        const pick = button(parent, '从人物卡选姓名', 'pick-' + id, async () => {
+            const before = input.value;
+            if (before.trim() && !await options.confirm({
+                title: '替换已填姓名？', description: '当前为「' + before + '」。选定人物后才替换，取消选择保留原文。', accept: '继续选人'
+            })) return;
+            if (!current() || input.value !== before) return;
+            const names = await refs.pickNames({floor: options.floor, signal: options.signal, multiple: false});
+            if (!names?.length || !current() || input.value !== before) return;
+            const next = names[0];
+            if (names.length !== 1 || !next.trim() || next.length > 160 || /[\r\n]/u.test(next) || next === before) return;
+            options.assertActive?.();
+            input.value = next;
+            input.oninput?.();
+        });
+        return pick;
+    }
     function create() {
         const body = value.edges.length ? open('new', '添加其他关系') : add(page, 'section', '', '', 'panel stack');
+        if (creating.from && options.shortcut?.id === 'relationship') revealForm = body;
         add(body, 'p', '输入同名会新建另一人，已有的人请从列表选择。点击“添加这个方向”后再保存修改。', '', 'muted');
         const pair = add(body, 'div', '', '', 'pair');
         const menus = [];
@@ -147,9 +175,12 @@ export function mountEditor(root, options) {
             if (value.nodes.length) menus.push(select(box, title, id + '-id', [['', '新建人物'], ...people()], creating[key], v => {
                 creating[key] = v;
                 name.parentNode.hidden = !!v;
+                if (pick) pick.hidden = !!v;
             }));
             const name = field(box, title + '的姓名', id, creating[id] ?? '', v => { creating[id] = v; });
+            const pick = pickName(box, id, name);
             name.parentNode.hidden = !!creating[key];
+            if (pick) pick.hidden = !!creating[key];
         }
         field(body, '关系维度（如信任、合作）', 'type', creating.type ?? '', v => { creating.type = v; });
         field(body, '态度（可选）', 'attitude', creating.attitude ?? '', v => { creating.attitude = v; }, 2);
@@ -395,5 +426,6 @@ export function mountEditor(root, options) {
     }
     signal.addEventListener('abort', dispose, { once: true });
     draw();
+    revealForm?.scrollIntoView?.({ block: 'nearest' });
     return dispose;
 }

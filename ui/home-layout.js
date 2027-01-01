@@ -69,7 +69,7 @@ export function placementEditor(ui, draft, select, target, refresh) {
     const status = element('p','muted'), board = box('desk-placement'), actions = box('row');
     status.setAttribute('role','status');
     status.dataset.testid = 'shortcut-status';
-    const columns = select('磁贴列数', 'desktop-columns', columnChoices, draft.columns, value => {
+    const columns = select('快捷方式列数', 'desktop-columns', columnChoices, draft.columns, value => {
         draft.columns = Number(value);
         draw();
     });

@@ -58,7 +58,7 @@ export function mountEditor(root,options) {
     const {value:v,newId,notice,readOnly}=options;
     const jump = options.focusId;
     if (jump) options.assertActive?.();
-    const {page,add,clear,mark,field,button,ask,note,row,card,dispose,timeline,source,generateDraft}=controls(root,options);
+    const {page,add,clear,mark,field,button,ask,note,row,card,dispose,timeline,source,generateDraft,active}=controls(root,options);
     if(readOnly && options.hasOwnRecord===false){
         note(page,'这条候选没有单独保存的场景与时刻。请在历史中核对之前的记录。','missing');
         return dispose;
@@ -81,6 +81,12 @@ export function mountEditor(root,options) {
     if (focusPlace) chosen=focusPlace.id;
     if (focusPlan) tab='plans';
     if (focusClock) tab='clock';
+    let planFor='';
+    if(!readOnly && !jump && options.shortcut?.id==='plan'){
+        options.assertActive?.();
+        planFor=options.shortcut.name;
+        tab='plans';
+    }
     let focusBox;
     function apply(next,message='已更新草稿，请保存。'){
         validate(next);Object.assign(v,next);last=null;mark();draw();notice(message);
@@ -118,11 +124,24 @@ export function mountEditor(root,options) {
         const p=v.places.find(x=>x.id===chosen)||v.places[0];chosen=p.id;
         field(page,'选择场景','place',p.id,x=>{chosen=x;draw();},names(),true);
         const box=card(page,p.id===v.current?'当前场景':'已存场景');
-        for(const [k,title] of Object.entries({name:'场景名称',description:'地点与描述',people:'已确认在场的人物',weather:'天气与环境',objects:'场景物件'}))
-            field(box,title,k,p[k],change(x=>p[k]=x),k==='description'?'textarea':'input');
+        for(const [k,title] of Object.entries({name:'场景名称',description:'地点与描述',people:'已确认在场的人物',weather:'天气与环境',objects:'场景物件'})) {
+            const input=field(box,title,k,p[k],change(x=>p[k]=x),k==='description'?'textarea':'input');
+            if(k==='people')pickName(box,k,input,true);
+        }
         if(p.nodeId)note(box,'已关联地图地点 '+p.nodeId+'。单独切换场景不会移动地图。');
         field(box,'为正文提供该场景的已确认资料（仅当前场景）','share',p.share,change(x=>p.share=x),'checkbox');
         const actions=row(box);
+        const route=!readOnly && options.shortcuts?.list('scene').find(r=>r.id==='travel');
+        if(route)button(actions,route.label,'shortcut-travel',async()=>{
+            const check=()=>{
+                if(!active() || !page.contains(actions) || chosen!==p.id)throw Error('已切换场景，请重新选择。');
+                const prior=options.saved?.places.find(x=>x.id===p.id);
+                if(!prior || prior.name!==p.name || prior.nodeId!==p.nodeId || prior.mapId!==p.mapId)
+                    throw Error('请先保存此场景的名称和地图关联。');
+            };
+            check();
+            await options.shortcuts.open(route.id,p.id,check);
+        },'quiet');
         const leaving=p.id===v.current;
         button(actions,leaving?'离开当前场景':'进入此场景','enter',async()=>{
             if(!leaving && due(v).some(e=>e.place===p.id) && !await ask('仍有到期的离场变化','重访将结束本次离场。未确认的变化不会写入。','继续进入'))return;
@@ -186,11 +205,47 @@ export function mountEditor(root,options) {
             if(await ask('确认历法与活动',stamp(v)+' → '+stamp(next)+'\n保留累计分钟，星期按原序号对应。已有日程请重新核对。\n'+periods.value+'\n'+activities.value))apply(next);
         },'primary');
     }
+    function pickName(parent, id, input, multiple = false) {
+        const refs = options.references;
+        if (options.readOnly || !refs?.canPickNames?.()) return;
+        const current = () => active() && !root.inert && page.contains(input) && !input.disabled &&
+            !input.closest?.('details:not([open]), [hidden]');
+        button(parent, '从人物卡选姓名', 'pick-' + id, async () => {
+            const before = input.value;
+            if (!multiple && before !== '待填人物' && before.trim() && !await options.confirm({
+                title: '替换已填姓名？', description: '当前为「' + before + '」。选定人物后才替换，取消选择保留原文。', accept: '继续选人'
+            })) return;
+            if (!current() || input.value !== before) return;
+            const names = await refs.pickNames({floor: options.floor, signal: options.signal, multiple});
+            if (!names?.length || !current() || input.value !== before) return;
+            let next = names[0];
+            if (multiple) {
+                const existing = new Set(before.split(/[、,，;；\n]/u).map(s => s.trim()));
+                const added = [...new Set(names.map(s => s.trim()))].filter(s => s && !existing.has(s));
+                if (!added.length) return;
+                next = [before.trimEnd(), ...added].filter(Boolean).join('、');
+                if (next.length > 8000) throw Error('在场人物过长，请减少选择。');
+            } else {
+                if (next.length > 120) throw Error('姓名超过 120 个字符，请手写简称。');
+                if (names.length !== 1 || !next.trim() || /[\r\n]/u.test(next) || next === before) return;
+            }
+            options.assertActive?.();
+            input.value = next;
+            input.oninput?.();
+        });
+    }
     function plans(){
-        if(!v.places.length){note(page,'先建立场景，再添加人物日程。');return;}
+        if(!v.places.length){
+            note(page,'先建立场景，再添加人物日程。');
+            if(planFor)button(page,'去建立场景','plan-place-new',()=>{tab='places';draw();});
+            return;
+        }
         note(page,'日程仅为预计，不会把人物写入已确认在场名单。同一姓名的时段重叠时提示检查。');
-        button(page,'新增日程','plan-add',()=>{
-            v.plans.push({id:newId(),person:'待填人物',place:v.current||v.places[0].id,start:540,end:1020,days:[],enabled:true});
+        button(page,planFor?'为「'+planFor+'」新增日程':'新增日程','plan-add',()=>{
+            options.assertActive?.();
+            const plan={id:newId(),person:planFor||'待填人物',place:v.current||v.places[0].id,start:540,end:1020,days:[],enabled:true};
+            if(planFor)v.plans.unshift(plan);else v.plans.push(plan);
+            planFor='';
             last=null;mark();draw();
         });
         const hints=[];
@@ -207,7 +262,8 @@ export function mountEditor(root,options) {
                 add(box,'strong','已定位 · '+p.person+' · '+v.places.find(x=>x.id===p.place)?.name,'','focus-plan');
             }
             const edit=fn=>change(x=>{fn(x);refresh();});
-            field(box,'人物','person-'+i,p.person,edit(x=>p.person=x));
+            const person=field(box,'人物','person-'+i,p.person,edit(x=>p.person=x));
+            pickName(box,'person-'+i,person);
             field(box,'预计地点','plan-place-'+i,p.place,edit(x=>p.place=x),names());
             for(const k of ['start','end'])field(box,k==='start'?'开始时间':'结束时间（较早则跨日）',k+i,timeText(p[k]),edit(x=>p[k]=hm(x)));
             const days=row(box);

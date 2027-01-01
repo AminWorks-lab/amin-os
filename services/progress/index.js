@@ -5,6 +5,14 @@ import { apply, applyBatch, comparison, content, decode, destination, encode, er
 import * as history from './history.js';
 import { sha256HexSync } from './digest.js';
 import { startBranch } from './branch.js';
+import { createShortcuts } from './shortcuts.js';
+
+// Bind only the current editor's scoped host. No directory or selections are shared.
+export async function bindSourcePicker(host) {
+    if (typeof host?.listSourceBooks !== 'function' || typeof host.listSources !== 'function') return;
+    const { sourcePicker } = await import('../../ui/source-picker.js');
+    return (ui, invalidate) => sourcePicker(host, ui, invalidate);
+}
 
 const verbs = { undo: '撤销上次修改', rewind: '撤销本楼全部变化', recover: '恢复历史版本', load: '读取存档' };
 const actionLabels = { ...verbs, edit: '保存', erased: '已清除', restoreFile: '恢复文件中的进度' };
@@ -13,8 +21,10 @@ const conflict = '其他操作已更新这份资料，请重新打开并核对�
 // This service can see all retained participants for verification and atomic
 // restores. Each editor is given only its own copied fragment and host methods.
 export function createProgress({ scope, directory, storage, signal, confirm, drafts, current, commit,
-    checkpoints = () => ({}), setCheckpoints, backups = () => [] }) {
+    checkpoints = () => ({}), setCheckpoints, backups = () => [], openApp, shortcutState, shortcutEnabled }) {
     const models = new Map();
+    const shortcuts = createShortcuts({ directory, scope, drafts, inspect, confirm, openApp,
+        current: shortcutState, enabled: shortcutEnabled });
     const name = id => directory.get(id).manifest.name;
     const guard = () => { checkLive(signal); scope.assertActive(); };
     const assertMeta = meta => {
@@ -186,7 +196,7 @@ export function createProgress({ scope, directory, storage, signal, confirm, dra
             add(model.replacements?.(value, prefs(owner)), replacements);
         }
         await frame.verify();
-        return { reminders, replacements, assertActive: frame.verify };
+        return { reminders, replacements, assertActive: frame.verify, check: frame.check };
     }
 
     // No data (including the list of field names) reaches the requesting app
@@ -374,7 +384,7 @@ export function createProgress({ scope, directory, storage, signal, confirm, dra
                 return true;
             } finally { busy = false; }
         }
-        return { read: readView, keep, run, check, verifySelection: ticket.assertActive,
+        return { read: readView, keep, run, check, verifySelection: ticket.assertActive, writable: !ticket.readOnly,
             async reload() {
                 check();
                 ensure(!busy, 'BUSY', '请等待上一次保存结束。');
@@ -427,6 +437,10 @@ export function createProgress({ scope, directory, storage, signal, confirm, dra
         };
     }
 
+    // A floor and the desktop share a single draft bucket for the current
+    // candidate. Do not let an asynchronous second mount overwrite its owner.
+    // Historical comparisons and the history browser have no editable draft.
+    const writers = new Map();
     function activate(owner, module, ctx) {
         ensure(typeof module.mountEditor === 'function', 'BAD_ENTRY', '应用缺少编辑器。');
         return { mount: async (root, options = {}) => {
@@ -435,6 +449,7 @@ export function createProgress({ scope, directory, storage, signal, confirm, dra
             const life = controller.signal;
             let release, unwatch, timer, retries = 0;
             const stop = () => {
+                if (writers.get(owner) === life) writers.delete(owner);
                 unwatch?.();
                 clearTimeout(timer);
                 release?.();
@@ -453,6 +468,11 @@ export function createProgress({ scope, directory, storage, signal, confirm, dra
                 try {
                     const view = await open(owner, ctx, { ...options, viewSignal: life });
                     checkLive(life);
+                    if (view.writable && !options.historyOnly) {
+                        ensure(!writers.has(owner) || writers.get(owner) === life,
+                            'BUSY', '这份资料正在另一处编辑。请先关闭原面板，再在这里重试。');
+                        writers.set(owner, life);
+                    }
                     const batch = ctx.batch && {
                         open: request => ctx.batch.open({ ...request, floor: options.floor,
                             assertActive: view.check, refresh: show }),
@@ -469,6 +489,18 @@ export function createProgress({ scope, directory, storage, signal, confirm, dra
                             return fn(...args);
                         }])));
                     const refs = ctx.references && { ...ctx.references,
+                        ...(ctx.references.pickNames ? { async pickNames(opts) {
+                            view.check();
+                            const task = new AbortController();
+                            const detach = [connect(life, task), connect(opts?.signal, task)];
+                            try {
+                                const result = await ctx.references.pickNames({
+                                    multiple: opts?.multiple, floor: options.floor, signal: task.signal,
+                                });
+                                view.check();
+                                return result;
+                            } finally { for (const unbind of detach) unbind(); }
+                        } } : {}),
                         ...(ctx.references.people ? { people: opts => {
                             view.check(); return ctx.references.people({ ...opts, floor: options.floor });
                         } } : {}),
@@ -476,7 +508,26 @@ export function createProgress({ scope, directory, storage, signal, confirm, dra
                             view.check(); return ctx.references.resolve(items, { ...opts, floor: options.floor });
                         } } : {}),
                         pick: opts => { view.check(); return ctx.references.pick({ ...opts, floor: options.floor }); } };
-                    release = mountWorkspace(root, { view, mountEditor: module.mountEditor, focusId: options.focusId,
+                    const picker = view.writable && !options.historyOnly && options.historyVersion === undefined
+                        ? await bindSourcePicker(host) : undefined;
+                    view.check();
+                    let shortcut;
+                    if (options.shortcutTicket) {
+                        ensure(!options.floor && !options.historyOnly && options.historyVersion === undefined,
+                            'READ_ONLY', '请从当前候选打开新草稿。');
+                        shortcut = await shortcuts.take(owner, options.shortcutTicket);
+                        view.check();
+                    }
+                    const mountEditor = (editor, fields) => {
+                        const first = shortcut?.();
+                        shortcut = undefined;
+                        const routes = !fields.readOnly && !options.historyOnly && options.historyVersion === undefined &&
+                            shortcuts.bind(owner, view.check, life);
+                        return module.mountEditor(editor, { ...fields, ...(routes ? { shortcuts: routes } : {}),
+                            ...(picker && !fields.readOnly ? { sourcePicker: picker } : {}),
+                            ...(first ? { shortcut: first } : {}) });
+                    };
+                    release = mountWorkspace(root, { view, mountEditor, focusId: options.focusId,
                         historyVersion: options.historyVersion, historyOnly: options.historyOnly,
                         signal: life, confirm: ask, host, newId: uniqueId, name: name(owner),
                         preferences: ctx.preferences, references: refs, batch, floor: options.floor,

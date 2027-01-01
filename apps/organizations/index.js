@@ -13,12 +13,16 @@ export function mountEditor(root,options) {
     const jump=options.focusId;
     if(jump) options.assertActive?.();
     const hit=jump && (options.saved??value).entries.some(e=>e.id===jump) && value.entries.find(e=>e.id===jump);
-    const { page,el,section,row,note,body,button,input,ask,writePrefs,prefs,draw,changed,stop,fresh }=controls(root,options,renderPage);
+    const ui=controls(root,options,renderPage);
+    const { page,el,section,row,note,body,button,input,ask,writePrefs,prefs,draw,changed,stop,fresh }=ui;
     let chosen=jump?hit?.id:value.entries[0]?.id, comparison='', relation='member', other='', selection=null;
     let locating=!!jump, focusBox;
     let mode='update', instruction='', pending=null, privateText='', privateBasis='';
+    let assessmentSource=null;
+    const books=options.sourcePicker?.(ui,()=>{pending=null;});
     const locked=(e,key)=>prefs().locked?.includes(targetId(e,key));
     function select(id) {
+        books?.reset();assessmentSource=null;
         locating=false;
         chosen=id;relation='member';other='';selection=null;instruction='';pending=null;
         privateText='';privateBasis='';mode='update';
@@ -140,11 +144,14 @@ export function mountEditor(root,options) {
             });
         }
         if(readOnly)return;
-        input(box,'private','新的评估',privateText,v=>{privateText=v;privateBasis=basis(value,e);},true);
+        input(box,'private','新的评估',privateText,v=>{privateText=v;privateBasis=basis(value,e);if(!v)assessmentSource=null;},true);
         button(box,'assess','核对并采用评估',async()=>{
             if(!privateText.trim()||privateText.length>8000)throw Error('请填写 1 至 8000 字评估。');
             if(privateBasis!==basis(value,e))throw Error('来源或资料已改变，请重新核对后编辑评估。');
             if(await ask('保存独立评估',describeEntry(value,e)+'\n依据 '+e.source+'\n\n'+privateText,'采用')) {
+                const check=fresh();
+                await assessmentSource?.verify?.(check);assessmentSource?.assertActive?.();check();
+                assessmentSource=null;
                 e.assessment={text:privateText,basis:privateBasis};privateText='';update();
             }
         });
@@ -165,6 +172,7 @@ export function mountEditor(root,options) {
             selection=picked;e.source=source;update();
         });
         if(!host?.generate||host.canGenerate?.()===false){note(box,'未启用模型，可手填依据与评估。');return;}
+        books?.render(box);
         input(box,'mode','任务',mode,s=>{mode=s;pending=null;draw();},tasks);
         input(box,'instruction','补充要求',instruction,s=>{instruction=s;pending=null;},true);
         note(box,'模型只建议修改已有内容。未知数值请先手动选择形式。');
@@ -174,11 +182,12 @@ export function mountEditor(root,options) {
                 guard();
                 if(prefVersion!==preferences?.read()?.version)throw Error('锁定策略发生变化，旧建议已作废。');
             };
-            const result=await generate({mode,instruction,entry:e,value,prefs:prefs(),selection,host,signal,check});
+            const sources=books?.capture(selection)??selection;
+            const result=await generate({mode,instruction,entry:e,value,prefs:prefs(),selection:sources,host,signal,check});
             check();
             if(result.assessment) {
-                privateText=result.assessment;privateBasis=basis(value,e);pending=null;
-            } else pending={rows:result.rows,before:JSON.stringify(value),prefVersion};
+                privateText=result.assessment;privateBasis=basis(value,e);pending=null;assessmentSource=sources;
+            } else pending={rows:result.rows,before:JSON.stringify(value),prefVersion,sources};
             draw();notice?.(mode==='assess'?'已填入评估草稿，请核对。':'请核对每项建议。');
         });
         if(!pending)return;
@@ -188,7 +197,8 @@ export function mountEditor(root,options) {
             body(group,r.title+'\n'+r.before+' → '+r.after+'\n依据 '+r.reason);
             button(group,'take-'+r.id,'采用此项',async()=>{
                 const check=fresh();
-                await selection?.verify?.();selection?.assertActive?.();check();
+                const sources=pending?.sources;
+                await sources?.verify?.(check);sources?.assertActive?.();check();
                 if(!pending||pending.before!==JSON.stringify(value)||pending.prefVersion!==preferences?.read()?.version)
                     throw Error('资料或偏好已变化，请重新生成。');
                 value.entries=applyTarget(value,r,prefs()).entries;

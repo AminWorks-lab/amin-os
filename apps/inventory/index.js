@@ -2,6 +2,9 @@ import { amount, description, entryText, modes, transact, units } from './model.
 
 // Keep the active section through a save of the same editor, never the contents.
 const sections = new WeakMap();
+// Saving may replace the editor before save() resolves. Only the same live
+// progress view may finish appending the action the user just approved.
+const mounted = new WeakMap();
 const labels = { items: '物品', accounts: '账户', journal: '流水', templates: '模板' };
 const modeOptions = Object.entries(modes);
 const fresh = { name: '', mode: 'reusable', charges: 0, slot: '', layer: '', action: '', appearance: '' };
@@ -54,6 +57,28 @@ export function mountEditor(root, options) {
         node.value = String(initial);
         return node;
     }
+    const refs = options.references;
+    const canPick = !readOnly && refs?.canPickNames?.();
+    function pickName(parent, id, input) {
+        if (!canPick) return;
+        const current = () => active() && !root.inert && page.contains(input) && !input.disabled &&
+            !input.closest?.('details:not([open]), [hidden]');
+        button(parent, 'pick-' + id, '从人物卡选姓名', async () => {
+            const before = input.value;
+            if (before.trim() && !await options.confirm({
+                title: '替换已填姓名？', description: '当前为「' + before + '」。选定人物后才替换，取消选择保留原文。', accept: '继续选人'
+            })) return;
+            if (!current() || input.value !== before) return;
+            const names = await refs.pickNames({floor: options.floor, signal: options.signal, multiple: false});
+            if (!names?.length || !current() || input.value !== before) return;
+            const next = names[0];
+            if (next.length > 120) throw Error('姓名超过 120 个字符，请手写简称。');
+            if (names.length !== 1 || !next.trim() || /[\r\n]/u.test(next) || next === before) return;
+            options.assertActive?.();
+            input.value = next;
+            input.oninput?.();
+        });
+    }
     function details(parent, title, key) {
         const panel = add(parent, 'details', '', 'stack');
         add(panel, 'summary', title, '', key);
@@ -101,11 +126,12 @@ export function mountEditor(root, options) {
             action: action.value, appearance: appearance.value, ...template ? {} :
                 { condition: condition.value.trim(), damage: damage.value.trim() } });
     }
-    function create(item, template = false, editing = false) {
+    function create(item, template = false, editing = false, person = owner) {
         page.replaceChildren();
         const form = panel(editing ? '编辑道具模板' : template ? '新建道具模板' : '登记物品', 'create');
         if (editing) add(form, 'p', '修改仅对今后登记的物品生效。', 'muted');
-        const holder = !template && field(form, 'owner', '持有人', owner);
+        const holder = !template && field(form, 'owner', '持有人', person);
+        if (holder) pickName(form, 'owner', holder);
         const count = !template && field(form, 'quantity', '数量', '1');
         let payment, price;
         if (!template && value.accounts.length) {
@@ -150,17 +176,49 @@ export function mountEditor(root, options) {
                 { type: 'removeTemplate', id: it.id }), 'danger-text');
         });
     }
-    async function use(it, target, intent) {
+    function duplicate(row, previous, report) {
+        if (previous === row.draft || previous.endsWith('\n' + row.draft)) {
+            report('输入框末尾已有这次行动，没有重复追加。');
+            return true;
+        }
+        return false;
+    }
+    function writeDraft(row, input, report) {
+        const { value: previous, token } = input;
+        host.setInput(previous + (previous && !previous.endsWith('\n') ? '\n' : '') + row.draft, token);
+        report('已追加到输入框，尚未发送。');
+    }
+    async function use(it, target, intent, autoAppend) {
         const next = transact(value, { type: 'use', id: it.id, target, intent });
         const row = next.journal.at(-1);
+        const input = autoAppend ? host.input() : null;
         const allowed = await confirm({ title: '使用「' + it.name + '」？',
             description: row.reason + (save ? '。同时保存当前背包的修改。' : '。请随后保存。') +
-                '保存后可在流水中单独追加行动。', preview: row.draft, accept: save ? '使用并保存' : '记录使用' });
+                (input ? '保存成功后将以下行动追加到聊天输入框，保留原文，不发送。' : '保存后可在流水中单独追加行动。'),
+            preview: row.draft, accept: input ? '使用、保存并追加' : save ? '使用并保存' : '记录使用' });
         if (!allowed || !active()) return;
+        options.assertActive?.();
         commit(next, 'journal');
         if (!save || !active()) return;
-        // A successful save can unmount this editor. The new journal owns any later append.
-        if (!await save() && active()) notice('消耗已记入待保存内容，请重试保存，不要再次使用道具。', true);
+        if (!await save()) {
+            if (active()) notice('消耗已记入待保存内容，请重试保存，不要再次使用道具。', true);
+            return;
+        }
+        if (!input || signal?.aborted) return;
+        const current = mounted.get(root);
+        if (!current || current.signal !== signal || !current.active() || current.readOnly) return;
+        const entries = current.journal();
+        if (entries.length !== next.journal.length || Object.keys(row).some(key => entries.at(-1)?.[key] !== row[key])) {
+            current.notice('已保存，但当前流水与预览不一致。请核对记录后手动追加。', true);
+            return;
+        }
+        try {
+            current.check?.();
+            if (host.input().value !== input.value) throw Error('聊天输入框已经改动，已保留手动输入。');
+            if (!duplicate(row, input.value, current.notice)) writeDraft(row, input, current.notice);
+        } catch (error) {
+            current.notice('已保存使用记录。请核对输入框，需要时从流水重试追加，不要再次使用。' + error.message, true);
+        }
     }
     function itemCard(it, i) {
         if (owner && it.owner !== owner) return;
@@ -182,12 +240,21 @@ export function mountEditor(root, options) {
         if (it.quantity && (it.mode !== 'charges' || it.charges)) {
             const action = details(card, '使用与行动草稿', key + '-action-open');
             const target = field(action, key + '-target', '对象（可空）');
+            pickName(action, key + '-target', target);
             const intent = field(action, key + '-intent', '意图（可空）');
-            button(action, key + '-use', '预览使用', () => use(it, target.value.trim(), intent.value.trim()), 'primary');
+            let append;
+            if (save && host?.input && host?.setInput) {
+                const label = add(action, 'label', '', 'check');
+                append = add(label, 'input', '', '', key + '-append');
+                append.type = 'checkbox';
+                add(label, 'span', '保存成功后追加行动到聊天输入框（不发送）');
+            }
+            button(action, key + '-use', '预览使用', () => use(it, target.value.trim(), intent.value.trim(), append?.checked), 'primary');
         }
         if (it.quantity) {
             const transfer = details(card, '转交物品', key + '-give-open');
             const to = field(transfer, key + '-to', '交给');
+            pickName(transfer, key + '-to', to);
             const count = field(transfer, key + '-count', '件数', '1');
             button(transfer, key + '-give', it.worn ? '卸下并转交' : '转交', () => {
                 const next = transact(value, { type: 'give', id, count: count.value, to: to.value.trim(), newId: newId() });
@@ -210,10 +277,12 @@ export function mountEditor(root, options) {
         button(edit, key + '-remove', '移除物品', () => destructive('移除「' + it.name + '」？',
             '将从 ' + it.owner + ' 的背包移除 ' + it.quantity + ' 件。既有流水保留。', { type: 'remove', id }), 'danger-text');
     }
-    function accounts() {
+    function accounts(person) {
         if (!readOnly) {
             const form = details(page, '开设账户', 'add-account');
-            const holder = field(form, 'account-owner', '持有人', owner);
+            if (person) form.parentNode.open = true;
+            const holder = field(form, 'account-owner', '持有人', person || owner);
+            pickName(form, 'account-owner', holder);
             const name = field(form, 'account-name', '账户名称');
             const unit = field(form, 'account-unit', '资源单位', '元');
             const initial = field(form, 'account-initial', '期初余额', '0');
@@ -256,16 +325,12 @@ export function mountEditor(root, options) {
     async function append(row) {
         if (dirty || !active()) return;
         try {
-            const { value: previous, token } = host.input();
-            if (previous === row.draft || previous.endsWith('\n' + row.draft)) {
-                notice('输入框末尾已有这次行动，没有重复追加。');
-                return;
-            }
+            const input = host.input();
+            if (duplicate(row, input.value, notice)) return;
             if (!await confirm({ title: '追加到当前聊天输入框？',
                 description: '保留已有内容，另起一行。不会发送或再次扣除。', preview: row.draft, accept: '追加草稿' })) return;
             if (!active() || dirty) return;
-            host.setInput(previous + (previous && !previous.endsWith('\n') ? '\n' : '') + row.draft, token);
-            if (active()) notice('已追加到输入框，尚未发送。');
+            writeDraft(row, input, notice);
         } catch (error) {
             if (active()) notice('使用已记账。追加未确认，请先核对输入框，再从此处重试，勿重复使用。' + error.message, true);
         }
@@ -300,7 +365,7 @@ export function mountEditor(root, options) {
         }
         if (!shown) add(page, 'p', '当前没有流水。', 'muted');
     }
-    function draw() {
+    function draw(accountFor) {
         if (!active()) return;
         page.replaceChildren();
         const nav = add(page, 'div', '', 'row');
@@ -320,11 +385,24 @@ export function mountEditor(root, options) {
             if (!readOnly) button(page, 'add-item', '登记物品', () => create(fresh));
             if (!value.items.length) add(page, 'p', '登记随身物品，或在模板中选择常用道具。', 'muted');
             value.items.forEach(itemCard);
-        } else if (tab === 'accounts') accounts();
+        } else if (tab === 'accounts') accounts(accountFor);
         else if (tab === 'templates') templates();
         else journal();
     }
-    draw();
+    const request = !readOnly && !options.focusId && options.shortcut;
+    if (request) options.assertActive?.();
+    if (request?.id === 'item') {
+        tab = 'items';
+        create(fresh, false, false, request.name);
+    } else if (request?.id === 'account') {
+        tab = 'accounts';
+        draw(request.name);
+    } else draw();
+    mounted.set(root, { signal, active, readOnly, check: options.assertActive, notice, journal: () => value.journal });
     focusCard?.scrollIntoView?.({ block: 'nearest' });
-    return () => { closed = true; page.remove(); };
+    return () => {
+        if (mounted.get(root)?.active === active) mounted.delete(root);
+        closed = true;
+        page.remove();
+    };
 }

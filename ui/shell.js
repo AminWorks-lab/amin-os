@@ -1,4 +1,5 @@
 import { icon } from './icons.js';
+import { createBrandMark } from './brand.js';
 import { createDialog } from './dialog.js';
 import { readDesktop, visual, colors } from './home.js';
 import { desktopView } from './home-view.js';
@@ -8,7 +9,8 @@ import { createMaximize, applyAppearance } from './home-window.js';
 const tabs = { home: '桌面', market: '应用中心', link: '联动', storage: '数据' };
 const emptyFilter = () => ({ query: '', group: '', filter: 'all' });
 
-export function createShell({ document, directory, retry, exportRaw, getLatestFloor, preview = false }) {
+export function createShell({ document, directory, retry, exportRaw, getLatestFloor, hasFloorSingle, closeFloorSingle,
+    presetExamples = [], preview = false }) {
     const host = document.createElement('div');
     host.id = 'amin-platform';
     const root = host.attachShadow({ mode: 'open' });
@@ -29,10 +31,14 @@ export function createShell({ document, directory, retry, exportRaw, getLatestFl
     link.rel = 'stylesheet';
     link.href = new URL('./ui.css', import.meta.url).href;
     root.append(link);
+    const startStyle = document.createElement('link');
+    startStyle.rel = 'stylesheet';
+    startStyle.href = new URL('./start.css', import.meta.url).href;
+    root.append(startStyle);
     const dialog = createDialog(root, document);
     let session, scope, phase = 'loading', problem = '', page = 'home', mounting, release, life;
     let open = preview, messageTimer, detached = false, activeFloor = false;
-    let desktop, editor, editBase, wide, saving = false, filter = emptyFilter();
+    let desktop, editor, editBase, presetView, wide, saving = false, filter = emptyFilter();
     const catalog = directory.list();
     const entry = id => catalog.find(item => item.id === id);
     const element = (tag, className, text) => {
@@ -65,6 +71,7 @@ export function createShell({ document, directory, retry, exportRaw, getLatestFl
         return badge;
     };
     const brand = button('launcher', 'Amin', () => show(), 'launcher', 'orbit');
+    brand.firstChild.replaceWith(createBrandMark(document, {compact:true}));
     brand.setAttribute('aria-label', '打开 AminOS');
     const shell = element('aside', 'window');
     shell.setAttribute('aria-label', 'AminOS 应用工作台');
@@ -127,7 +134,7 @@ export function createShell({ document, directory, retry, exportRaw, getLatestFl
     const composer = avoidComposer(host, document);
     const maximize = createMaximize({ host, shell, bar, expand, close, button, align: composer.align });
     const ui = { content, document, element, button, box, label, picture, openApp, getLatestFloor, install,
-        confirm: dialog.confirm, chatKey: () => scope?.key, openHistory };
+        confirm: dialog.confirm, chatKey: () => scope?.key, openHistory, openPresets };
     function appearance() {
         const prefs = editor || readDesktop(session?.appearance?.(), catalog);
         const local = prefs.overrides[page];
@@ -220,7 +227,11 @@ export function createShell({ document, directory, retry, exportRaw, getLatestFl
         if (switcher.hidden) return;
         const target = parked, name = entry(target.id).name;
         const suffix = target.options?.floor ? ' · 第 ' + (target.options.floor.index + 1) + ' 楼' : '';
-        switcher.append(button('switch-app', '切换到' + name + suffix, () => resume(target),
+        switcher.append(button('switch-app', '切换到' + name + suffix, async () => {
+            if (desktop?.editing?.() && !await desktop.leave()) return;
+            if (presetView && !await presetView.leave()) return;
+            if (parked === target) resume(target);
+        },
             'quiet stretch', 'copies'), button('close-parked', '关闭暂放窗口', async () => {
                 if (await dialog.confirm({ title: '关闭暂放的' + name + '？',
                     description: '未保存的编辑可能丢失。', accept: '关闭窗口', signal: life }) && parked === target) dropWindow();
@@ -248,6 +259,7 @@ export function createShell({ document, directory, retry, exportRaw, getLatestFl
     function clearView() {
         desktop?.dispose();
         desktop = editor = editBase = null;
+        presetView = null;
         mounting?.abort();
         mounting = null;
         try { release?.(); } catch { /* an app cannot prevent navigation */ }
@@ -261,7 +273,13 @@ export function createShell({ document, directory, retry, exportRaw, getLatestFl
         drawSwitch();
         appearance();
         heading.replaceChildren();
-        if (page === 'turn' || page === 'saves') {
+        if (page === 'presets') {
+            heading.append(button('back', '返回', async () => {
+                const view = presetView;
+                if (view && await view.back()) return;
+                if (view === presetView) await go(currentOptions?.from || 'market');
+            }, 'glyph quiet', 'back'), element('h1', '', '应用预设'));
+        } else if (page === 'turn' || page === 'saves') {
             heading.append(button('back', '返回桌面', () => go('home'), 'glyph quiet', 'back'),
                 element('h1', '', page === 'turn' ? '本楼变更' : '存档与历史'));
         } else if (page === 'edit') {
@@ -271,13 +289,13 @@ export function createShell({ document, directory, retry, exportRaw, getLatestFl
             heading.append(button('back', '返回桌面', () => go('home'), 'glyph quiet', 'back'),
                 element('h1', '', entry(page).name));
         } else {
-            heading.append(icon(document, 'orbit', 26), element('h1', 'wordmark', 'AminOS'));
+            heading.append(createBrandMark(document), element('h1', 'wordmark', 'Amin os'));
         }
         if (preview) heading.append(label('预览', 'badge'));
         context.replaceChildren(icon(document, 'chat', 15), label(scope?.label || '请先打开一段聊天'));
         context.title = scope?.label || '';
         for (const [key, btn] of Object.entries(buttons)) {
-            btn.setAttribute('aria-current', page === key ? 'page' : 'false');
+            btn.setAttribute('aria-current', page === key || page === 'presets' && key === 'market' ? 'page' : 'false');
         }
     }
     async function discardEditor() {
@@ -288,7 +306,9 @@ export function createShell({ document, directory, retry, exportRaw, getLatestFl
             accept: '放弃调整', signal: life }) && original === editor;
     }
     async function go(key, options = {}) {
+        if (desktop?.editing?.() && !await desktop.leave()) return;
         if (dialog.open || (editor && !await discardEditor())) return;
+        if (presetView && !await presetView.leave()) return;
         reopen = null;
         clearView();
         filter = { ...emptyFilter(), ...options };
@@ -296,8 +316,33 @@ export function createShell({ document, directory, retry, exportRaw, getLatestFl
         drawHeader();
         drawSystem();
     }
+    async function openPresets(restore) {
+        const owner = session, from = restore?.from ?? page;
+        if (!owner?.presets || dialog.open) return;
+        clearView();
+        page = 'presets';
+        currentOptions = { from };
+        drawHeader();
+        const view = mounting = new AbortController();
+        const area = box('application preset-page');
+        content.append(area);
+        area.append(element('p', 'muted', '正在读取应用预设…'));
+        try {
+            const { mountPresets } = await import('./app-presets.js');
+            if (view.signal.aborted || session !== owner) return;
+            presetView = mountPresets(ui, area, {
+                owner, examples: presetExamples, report, signal: view.signal, draft: restore?.draft,
+                home: () => { if (session === owner && !view.signal.aborted) void go('home'); },
+            });
+        } catch (error) {
+            if (!view.signal.aborted) area.replaceChildren(label('暂时无法打开预设。' + error.message, 'error'),
+                button('preset-retry', '重试', () => openPresets({ from })));
+        }
+    }
     async function openHistory(floor) {
         const owner = session;
+        if (desktop?.editing?.() && !await desktop.leave()) return;
+        if (presetView && !await presetView.leave()) return;
         if (!owner || dialog.open || (editor && !await discardEditor()) || session !== owner) return;
         floor?.assertActive();
         clearView();
@@ -318,6 +363,8 @@ export function createShell({ document, directory, retry, exportRaw, getLatestFl
     }
     async function openSummary(floor) {
         const owner = session;
+        if (desktop?.editing?.() && !await desktop.leave()) return;
+        if (presetView && !await presetView.leave()) return;
         if (!owner || dialog.open || (editor && !await discardEditor()) || session !== owner) return;
         floor.assertActive();
         clearView();
@@ -348,16 +395,50 @@ export function createShell({ document, directory, retry, exportRaw, getLatestFl
                 button('turn-retry', '重新核对', refresh), button('turn-saves', '前往数据与备份', () => go('storage')));
         }
     }
+    async function closeSingle(id, signal, check) {
+        const writable = opts => entry(id)?.floor?.single || opts?.floor?.latest !== false;
+        const owner = session, view = page === id && writable(currentOptions) && mounting;
+        const stored = parked?.id === id && writable(parked.options) && parked;
+        if (!view && !stored) return true;
+        if (!await dialog.confirm({ title: '在这条消息里打开' + entry(id).name + '？',
+            description: '桌面上的同一窗口将关闭。未保存的编辑可能丢失。', accept: '移到消息里', signal }) ||
+            signal?.aborted || owner !== session || (stored && parked !== stored) ||
+            (view && (view !== mounting || page !== id))) return false;
+        check?.();
+        if (stored) dropWindow();
+        if (view) {
+            await go('home');
+            if (session !== owner || page !== 'home' || signal?.aborted) return false;
+            if (open) hide();
+        }
+        return true;
+    }
     async function openApp(id, options = {}) {
+        const owner = session;
+        if (desktop?.editing?.() && !await desktop.leave()) return;
         if (dialog.open || (editor && !await discardEditor())) return;
-        show(false);
-        if (!session) { go('home'); return; }
+        if (presetView && !await presetView.leave()) return;
+        if (owner !== session) return;
+        if (!session) { show(false); go('home'); return; }
         const target = session.snapshot().apps.find(a => a.id === id);
         if (!target?.enabled || !target.compatible) {
+            show(false);
             go('market');
             report({ text: '请先在本聊天中安装并启用应用。' });
             return;
         }
+        const source = hasFloorSingle?.(id);
+        if (options.shortcutTicket && (parked?.id === id || source || page === id)) {
+            throw Error('请先处理已经打开的' + target.name + '窗口，再从来源发起。');
+        }
+        if ((target.floor?.single || target.stores?.includes('progress') && options.floor?.latest !== false) && source) {
+            if (!await dialog.confirm({ title: '在桌面打开' + target.name + '？',
+                description: '消息内的同一面板将关闭。未保存的编辑可能丢失。', accept: '移到桌面', signal: life }) ||
+                session !== owner || source !== hasFloorSingle(id)) return;
+            options.floor?.assertActive();
+            if (closeFloorSingle(id, source) === false) return;
+        }
+        show(false);
         if (parked?.id === id) {
             if (!options.floor && !options.action && !options.focusId && options.historyVersion === undefined &&
                 !parked.options?.floor && !editor) {
@@ -370,6 +451,7 @@ export function createShell({ document, directory, retry, exportRaw, getLatestFl
                 old !== parked) return;
             dropWindow();
         }
+        options.shortcutTicket?.check();
         clearView();
         filter = emptyFilter();
         page = id;
@@ -501,10 +583,12 @@ export function createShell({ document, directory, retry, exportRaw, getLatestFl
     function drawDesktop(items) {
         const owner = session, key = page;
         desktop = desktopView(ui, {
+            report, signal: life, redraw: drawSystem, restore: pendingStart,
             prefs: appearance(), items, session, market: page === 'market', filter, edit: () => edit(), marketCard,
             browse: options => go('market', options), visible: () => open,
             active: () => owner === session && key === page && !detached && !life?.aborted,
         });
+        pendingStart = null;
     }
     function links(items) {
         title('应用联动', '单次分享逐次确认。自动规则只在当前聊天生效。');
@@ -527,16 +611,46 @@ export function createShell({ document, directory, retry, exportRaw, getLatestFl
                 transactionButton('revoke-scan', '撤销生成快照', target => target.revoke(source.id, 'scan')));
             content.append(row);
         }
-        const senders = items.filter(item => item.enabled && item.promptEnabled);
-        if (senders.length) {
+        const eligible = items.filter(item => item.enabled && item.compatible && (item.promptSource || item.promptEnabled));
+        const senders = eligible.filter(item => item.promptEnabled);
+        if (eligible.length) {
             const box1 = box('panel stack');
             box1.append(element('h3', '', '随正文发送的资料'),
-                element('p', 'sub', '仅提供当前候选已保存且符合条件的内容。可分别撤销。'));
-            for (const source of senders) {
+                element('p', 'sub', '先在各应用选好资料，再按本聊天授权。只有当前候选已保存且符合条件的内容可以参与。'));
+            const showSource = source => {
                 const row = box('row');
-                row.append(picture(source), label(source.name, 'stretch'),
-                    transactionButton('revoke-prompt-' + visual(source.id), '关闭正文提示', target => target.revoke(source.id, 'prompt')));
-                box1.append(row);
+                row.append(picture(source),
+                    button('prompt-app-' + visual(source.id), source.name, () => openApp(source.id), 'quiet stretch'),
+                    source.promptEnabled
+                        ? transactionButton('revoke-prompt-' + visual(source.id), '关闭正文提示', target => target.revoke(source.id, 'prompt'))
+                        : transactionButton('allow-prompt-' + visual(source.id), '预览并开启', target => target.enablePrompt(source.id, life)));
+                return row;
+            };
+            if (senders.length) {
+                box1.append(transactionButton('review-prompts', '预览本次正文资料', async target => {
+                    const signal = life;
+                    const data = await target.materials({ signal, review: true });
+                    await data.assertActive?.();
+                    if (!open || signal.aborted || session !== target || page !== 'link' || !box1.isConnected) return;
+                    const lines = [
+                        ...data.reminders.map(r => '【提示 · ' + r.title + '】\n' + r.text),
+                        ...data.replacements.map(r => '【替换 · ' + r.title + '】\n' + r.text),
+                    ];
+                    data.check?.();
+                    await dialog.confirm({ title: '本次正文资料 · ' + lines.length + ' 条',
+                        description: '这是本机预览。实际生成还会检查原文、去重和长度限制。不会在这里请求模型。',
+                        preview: lines.join('\n\n') || '还没有可发送的资料。请在应用内选择提示内容并保存。',
+                        accept: '看完了', signal });
+                }, 'quiet'));
+                box1.append(...senders.map(showSource));
+            }
+            const remaining = eligible.filter(item => !item.promptEnabled);
+            if (remaining.length) {
+                const more = element('details');
+                more.dataset.testid = 'prompt-apps';
+                more.append(element('summary', '', '选择参与应用 · ' + remaining.length + ' 个未开启'),
+                    ...remaining.map(showSource));
+                box1.append(more);
             }
             content.append(box1);
         }
@@ -660,7 +774,8 @@ export function createShell({ document, directory, retry, exportRaw, getLatestFl
     }
 
     function drawSystem() {
-        if (entry(page) || page === 'edit' || page === 'turn' || page === 'saves') return;
+        if (desktop?.editing?.()) return;
+        if (entry(page) || page === 'edit' || page === 'turn' || page === 'saves' || page === 'presets') return;
         desktop?.dispose();
         desktop = null;
         const scrollTop = content.scrollTop;
@@ -716,7 +831,7 @@ export function createShell({ document, directory, retry, exportRaw, getLatestFl
         if (calls.length) jobBar.append(label('联动中 · ' + entry(calls.at(-1).target)?.name, 'stretch'),
             button('stop-calls', '停止', () => session?.stopCalls(), 'quiet'));
     }
-    let reopen, pendingEdit;
+    let reopen, pendingEdit, pendingPresets, pendingStart;
     function setScope(next, active, nextLife, error) {
         composer.align();
         dialog.cancel();
@@ -725,6 +840,10 @@ export function createShell({ document, directory, retry, exportRaw, getLatestFl
             // A single generation may emit several events before IndexedDB
             // returns. Keep the user's application across that whole burst.
             const keep = next?.reason === 'message' && scope?.key === next?.key && !activeFloor;
+            if (!keep || error) pendingStart = null;
+            else if (desktop?.editing?.()) pendingStart = desktop.capture();
+            if (!keep || error) pendingPresets = null;
+            else if (page === 'presets') pendingPresets = { from: currentOptions?.from, draft: presetView?.draft() };
             if (!keep || error) pendingEdit = null;
             else if (editor && !saving) pendingEdit = {
                 draft: editor, base: editBase, top: content.scrollTop,
@@ -751,6 +870,11 @@ export function createShell({ document, directory, retry, exportRaw, getLatestFl
         problem = error?.message || '';
         drawHeader();
         drawSystem();
+        if (pendingPresets && active) {
+            const restore = pendingPresets;
+            pendingPresets = null;
+            void openPresets(restore);
+        }
         if (pendingEdit && active) {
             const { draft, base, top } = pendingEdit;
             pendingEdit = null;
@@ -773,7 +897,7 @@ export function createShell({ document, directory, retry, exportRaw, getLatestFl
     });
     visible();
     return {
-        setScope, show, hide, openApp, openHistory, openSummary, report, remind, changed, confirm: dialog.confirm, styleURL: link.href,
+        setScope, show, hide, openApp, openHistory, openSummary, closeSingle, report, remind, changed, confirm: dialog.confirm, styleURL: link.href,
         dispose() {
             detached = true;
             remind('');

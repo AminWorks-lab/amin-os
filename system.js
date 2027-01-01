@@ -1,4 +1,4 @@
-import { catalog, contracts } from './catalog.js';
+import { catalog, contracts, presetExamples } from './catalog.js';
 import { createDirectory } from './core/directory.js';
 import { openSession } from './core/session.js';
 import { createStorage } from './core/storage.js';
@@ -9,13 +9,15 @@ import { createShell } from './ui/shell.js';
 
 export function startPlatform({ document, getContext, surface, preview = false,
     storage = createStorage(), directory = createDirectory(catalog, contracts), channel } = {}) {
-    let disposed = false, session, active, life, pending;
+    let disposed = false, session, active, life, pending, initializedLoad;
     let turns, stopWatching, serial = 0;
     const drafts = new Map();
     const sessions = new Map();
-    const shell = createShell({ document, directory, preview,
+    const shell = createShell({ document, directory, preview, presetExamples,
         retry: () => watcher.reload(),
         getLatestFloor: id => floors.latest(id),
+        hasFloorSingle: id => floors.getSingle(id),
+        closeFloorSingle: (id, record) => floors.closeSingle(id, record),
         exportRaw: () => storage.raw(active.key, life.signal),
     });
     const floors = createFloors(document, surface, shell.openApp, error => {
@@ -23,7 +25,15 @@ export function startPlatform({ document, getContext, surface, preview = false,
         shell.report({ text: error.message, error: true });
     }, { session: () => session, styleURL: shell.styleURL,
         summary: ({ index, scope }) => scope === active && turns?.labels.get(index),
+        summaryVersion: () => turns, beforeSingle: (id, signal, check) => shell.closeSingle(id, signal, check),
+        confirm: shell.confirm,
         openSummary: shell.openSummary, openHistory: shell.openHistory });
+    function floorPrefs(owner) {
+        const prefs = owner.appearance?.() || {};
+        // 0.8.0 persisted false on unrelated desktop edits. Only an explicit
+        // new preference should move future launches out of the message.
+        return { ...prefs, floorWindows: prefs.floorMode !== 'window' };
+    }
     function clearTurns() {
         serial++;
         stopWatching?.();
@@ -36,7 +46,7 @@ export function startPlatform({ document, getContext, surface, preview = false,
             stopWatching?.();
             turns = result;
             stopWatching = result?.labels.size ? active.observeSelection?.(result.verifySelection) : null;
-            floors.reset(active, target.snapshot().apps, target.appearance());
+            floors.reset(active, target.snapshot().apps, floorPrefs(target));
         };
         // Expired/ambiguous candidates do not display badges from another
         // path. Opening a progress app still offers the normal recovery UI.
@@ -46,7 +56,7 @@ export function startPlatform({ document, getContext, surface, preview = false,
         if (!session || disposed) return;
         try {
             const { apps } = session.snapshot();
-            floors.reset(active, apps, session.appearance?.());
+            floors.reset(active, apps, floorPrefs(session));
             shell.changed();
             syncTurns();
         } catch (error) {
@@ -67,6 +77,7 @@ export function startPlatform({ document, getContext, surface, preview = false,
         if (!drafts.has(next.key)) drafts.set(next.key, new Map());
         pending = openSession({
             scope: next, storage, directory, contracts, signal: task.signal, drafts: drafts.get(next.key),
+            firstLoad: next.chatLoad !== initializedLoad,
             confirm: shell.confirm, bindServices, changed, openApp: shell.openApp, sessions,
             report: notice => { if (!task.signal.aborted) shell.report(notice); },
             committed(key, token) {
@@ -75,6 +86,7 @@ export function startPlatform({ document, getContext, surface, preview = false,
         }).then(ready => {
             if (task.signal.aborted) return;
             next.assertActive();
+            initializedLoad = next.chatLoad;
             session = ready;
             shell.setScope(next, session, task.signal);
             changed();

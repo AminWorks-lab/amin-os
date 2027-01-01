@@ -39,6 +39,10 @@ async () => {
     await ready('result-status');
     await click('clear-search');
     await click('desktop-edit');
+    // This case exercises the desktop's park/switch controls, not the embedded toolbar.
+    assert((await ready('desktop-inline')).checked, '默认在消息内展开');
+    await click('desktop-inline');
+    assert(!find('desktop-inline').checked, '改用桌面窗口');
     find('latest-writing').closest('details').open = true;
     await click('latest-writing');
     await click('latest-reading');
@@ -68,6 +72,7 @@ async () => {
     const floor = await wait(() => document.querySelector('#chat .mes[mesid="1"] [data-amin-app="amin.writing"]'), '楼层写作');
     floor.click();
     await change('writing-draft', '暂放的示例草稿');
+    assert(!document.querySelector('#chat [data-floor-window="amin.writing"]'), '主窗模式不重复嵌入面板');
     await click('park-app');
     assert(!find('writing-draft').getClientRects().length, '暂放时隐藏写作');
     await click('live-0');

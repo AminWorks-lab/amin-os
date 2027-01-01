@@ -1,5 +1,5 @@
 import {controls} from './controls.js';
-import {generationSpec,applyGeneration,hookDue,references} from './model.js';
+import {generationSpec,applyGeneration,hookDue,references,readExcerpt} from './model.js';
 import {record,validate,kinds,statuses,knowledge,summary,reminders,sourceOf,sameSource,stillCurrent,nextRange,importFile,exportFile} from './model.js';
 
 const tabs={task:'任务与线索',memory:'事实与记忆',hook:'伏笔',chronicle:'编年史',prior:'前作背景',files:'导入导出'};
@@ -17,6 +17,12 @@ export function mountEditor(root,options) {
     if(jump) options.assertActive?.();
     const {page,add,clear,mark,field,button,ask,note,row,card,dispose,timeline,source,generateDraft,active}=controls(root,options);
     let selected='',tab='task',query='',drafting=false;
+    let memoryFor='';
+    if(!readOnly && !jump && options.shortcut?.id==='memory'){
+        options.assertActive?.();
+        memoryFor=options.shortcut.name;
+        tab='memory';
+    }
     let locating=!!jump, focusBox;
     if(jump){
         // Both the desktop and person overview use the tool projection.
@@ -72,7 +78,15 @@ export function mountEditor(root,options) {
             for(const [i,r] of due.entries())button(list,r.title,'due-'+i,()=>select(r));
         }
         const bar=row(page);
-        for(const kind of groups[tab])button(bar,'新增'+kinds[kind],'add-'+kind,()=>put(record(newId(),kind)),'primary');
+        for(const kind of groups[tab]){
+            const person=kind==='memory' && memoryFor;
+            button(bar,person?'为「'+person+'」新增记忆':'新增'+kinds[kind],'add-'+kind,()=>{
+                options.assertActive?.();
+                const item=record(newId(),kind);
+                if(person){item.person=person;memoryFor='';}
+                put(item);
+            },'primary');
+        }
         if(tab==='chronicle' && !readOnly){
             button(bar,drafting?'收起整理':'选段整理','organize',()=>{drafting=!drafting;draw();});
             if(drafting)organize(rows);
@@ -112,6 +126,26 @@ export function mountEditor(root,options) {
         filter(locating?Math.floor(records.indexOf(current)/12)*12:0);
         details(current,rows,filter,floor);
     }
+    function pickName(parent, id, input) {
+        const refs = options.references;
+        if (options.readOnly || !refs?.canPickNames?.()) return;
+        const current = () => active() && !root.inert && page.contains(input) && !input.disabled &&
+            !input.closest?.('details:not([open]), [hidden]');
+        button(parent, '从人物卡选姓名', 'pick-' + id, async () => {
+            const before = input.value;
+            if (before.trim() && !await options.confirm({
+                title: '替换已填姓名？', description: '当前为「' + before + '」。选定人物后才替换，取消选择保留原文。', accept: '继续选人'
+            })) return;
+            if (!current() || input.value !== before) return;
+            const names = await refs.pickNames({floor: options.floor, signal: options.signal, multiple: false});
+            if (!names?.length || !current() || input.value !== before) return;
+            const next = names[0];
+            if (names.length !== 1 || !next.trim() || next.length > 160 || /[\r\n]/u.test(next) || next === before) return;
+            options.assertActive?.();
+            input.value = next;
+            input.oninput?.();
+        });
+    }
     function details(r,rows,filter,floor){
         const box=card(page,r.draft?'编年史 · 待审核':kinds[r.kind]);
         if(locating)focusBox=add(box,'span','已定位','badge','focus');
@@ -139,7 +173,8 @@ export function mountEditor(root,options) {
                 button(box,'为此事实新增人物记忆','new-memory',()=>put({...record(newId(),'memory'),factId:r.id}));
                 break;
             case 'memory':
-                set('person','人物');set('factId','关联事实（只供查找）',links('fact'));
+                pickName(box,'person',set('person','人物'));
+                set('factId','关联事实（只供查找）',links('fact'));
                 set('knowledge','认知状态',Object.entries(knowledge));
                 set('confidence','可信程度（0–100）','input',numeric);set('learnedFrom','获知来源');set('learnedAt','获知时间');
                 note(box,'只引用这条记忆自己的文字，不展开关联事实。已遗忘的记忆不参与提醒和选段分享。');break;
@@ -253,9 +288,9 @@ export function mountEditor(root,options) {
     function files(){
         const box=card(page,'二代档案摘录');
         note(box,'仅导出已确认的条目。不会携带楼层绑定、正文提醒许可、忽略记录和奖励回执。导入时作为新条目追加，请勿用作进度恢复。');
-        const raw=field(box,'档案 JSON','file-text','',()=>{},'textarea');
+        const raw=field(box,'档案 JSON','file-text','',()=>choices.replaceChildren(),'textarea');
         raw.rows=7;
-        button(box,'导出到文本框','export',()=>{raw.value=exportFile(v);raw.select?.();});
+        button(box,'导出到文本框','export',()=>{raw.value=exportFile(v);raw.oninput();raw.select?.();});
         button(box,'下载档案摘录','download',async()=>{
             const data=exportFile(v);
             if(!await ask('下载本页档案摘录','包含未开启正文提醒的私人记录，请妥善保存文件。','下载',false,'导出当前编辑内容，不会保存到进度。'))return;
@@ -281,12 +316,46 @@ export function mountEditor(root,options) {
                 notice('文件内容已载入文本框，尚未导入。');
             }catch(e){if(active()&&page.contains(pick))notice(e.message,true);}
         };
-        button(box,'预览并追加','import',async()=>{
+        button(box,'按原类型预览并追加全部','import',async()=>{
             const next=importFile(v,raw.value,newId);
             const incoming=next.records.slice(v.records.length);
             if(!incoming.length)throw Error('没有可导入的条目。');
             if(await ask('追加 '+incoming.length+' 条档案',incoming.map(r=>kinds[r.kind]+' · '+r.title+'\n'+r.body).join('\n\n'),'追加'))apply(next);
         });
+        note(box,'只想沿用背景？可从上面的二代摘录勾选条目，仅复制标题、内容和剧情时间。不会建立任务、发奖、绑定楼层或开启引用。');
+        const work=field(box,'前作名称或出处','prior-work','',()=>{});
+        work.maxLength=160;
+        button(box,'选择前作条目','prior-preview',()=>{
+            choices.replaceChildren();
+            const snapshot=raw.value;
+            const records=readExcerpt(snapshot);
+            if(!records.length)throw Error('没有可选择的条目。');
+            const checks=records.map((r,i)=>{
+                const item=add(choices,'div','','stack');
+                const check=field(item,kinds[r.kind]+' · '+r.title,'prior-row-'+i,false,()=>{},'checkbox');
+                note(item,[r.work,r.person,r.time,r.body].filter(Boolean).join('\n'));
+                return check;
+            });
+            button(choices,'勾选项存为前作背景','prior-add',async()=>{
+                if(raw.value!==snapshot || !choices.contains(checks[0]))throw Error('摘录已变化，请重新选择。');
+                const source=work.value.trim();
+                if(!source)throw Error('请填写前作名称或出处。');
+                const incoming=records.filter((_,i)=>checks[i].checked).map(r=>({
+                    ...record(newId(),'prior',r.title),work:source,body:r.body,time:r.time
+                }));
+                if(!incoming.length)throw Error('请至少勾选一条前作档案。');
+                const next={...v,records:[...incoming,...v.records]};
+                validate(next);
+                if(!await ask('将 '+incoming.length+' 条存为前作背景？',
+                    incoming.map(r=>[r.work,r.title,r.time,r.body].filter(Boolean).join('\n')).join('\n\n'),
+                    '加入草稿',false,'仅作背景，正文、工具和剧情分析引用均关闭。保存后生效。'))return;
+                if(raw.value!==snapshot || work.value.trim()!==source || !choices.contains(checks[0]))return;
+                options.assertActive?.();
+                tab='prior';selected=incoming[0].id;query='';
+                apply(next);
+            },'primary');
+        });
+        const choices=add(box,'div','','stack');
     }
     draw();
     locating=false;

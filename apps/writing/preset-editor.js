@@ -206,6 +206,18 @@ export function presetEditor(ui, options, quick, preferences, signal, changed) {
     const content = make('content', '内容风格');
     editors.push(writing, content);
     return {
+        async remember(value) {
+            if (!preferences) throw Error('本聊天无法保存创作设置。');
+            if (busy) throw Error('预设正在保存，请稍后再试。');
+            const next = { ...library, creative: value };
+            busy = true;
+            try {
+                const result = await preferences.write(next, version);
+                if (signal.aborted) return;
+                version = result.version;
+                library = next;
+            } finally { busy = false; }
+        },
         read: () => ({ writingId: writing.id(), contentId: content.id(), recentStyles: [...recent] }),
         load(settings) {
             recent = [...settings.recentStyles];

@@ -21,8 +21,8 @@ export function editFloorTools(ui, parent, draft, items) {
         input.onchange=()=>change(input.checked);
         row.append(input,label(title));return row;
     }
-    parent.append(checkbox('在楼层下分别打开应用窗口','desktop-inline',draft.floorWindows,
-        value=>{draft.floorWindows=value;}));
+    parent.append(checkbox('在消息内展开面板，再点一次收起','desktop-inline',draft.floorWindows,
+        value=>{draft.floorWindows=value;draft.floorMode=value?'inline':'window';}));
     parent.append(element('p','muted','楼层按钮可长按拖动，或按 Alt + 方向键调整顺序。未单独排序时，常用优先，其余按桌面排列。'));
     const reset=button('desktop-reset-floor','恢复跟随桌面排序',()=>{
         draft.floorOrder=[];reset.disabled=true;

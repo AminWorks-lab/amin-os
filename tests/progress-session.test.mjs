@@ -61,6 +61,37 @@ async function harness({ installed = [W,R,S,C], ack, initial } = {}) {
     return { session, storage, memory, life, ctx, app, calls, reports, events, tokens };
 }
 
+test('联动页只预览已选和已授权字段，开启、取消、切候选和撤销均不调用模型', async () => {
+    const h = await harness({ initial({record}) {
+        record.preferences = { [S]: { version: 1, value: { remind: ['balance'] } } };
+    } });
+    const { session, memory } = h;
+    assert.deepEqual((await session.materials({review:true})).reminders, []);
+    await assert.rejects(session.enablePrompt(W), {code:'DENIED'});
+    let preview;
+    memory.confirm = async p => { preview=p.preview; return false; };
+    assert.equal(await session.enablePrompt(S),false);
+    assert.match(preview,/余额.*70/);
+    assert.doesNotMatch(preview,/不分享|隐藏的旧原文/);
+    assert.equal(memory.attempts,0);
+    memory.confirm=async () => { h.ctx.chat[0].mes='更换候选'; return true; };
+    await assert.rejects(session.enablePrompt(S),{code:'EXPIRED'});
+    assert.equal(memory.attempts,0);
+    h.ctx.chat[0].mes='车站';
+    memory.confirm=async () => true;
+    assert.equal(await session.enablePrompt(S),true);
+    const shown=await session.materials({review:true});
+    assert.equal(shown.reminders.length,1);
+    assert.match(shown.reminders[0].text,/余额.*70/);
+    assert.equal(shown.replacements.length,0);
+    assert.equal(memory.attempts,1);
+    assert.equal(h.calls.length,0);
+    await session.revoke(S,'prompt');
+    assert.throws(shown.check,{code:'EXPIRED'});
+    assert.deepEqual((await session.materials({review:true})).reminders,[]);
+    h.life.abort();
+});
+
 test('丢失提交回执后，两份记录与本次提案都完全一致才确认成功，绝不重复提交', async () => {
     const h = await harness({ installed: [W,S], ack: async () => { throw Error('ack lost'); } });
     await h.session.manage(C, 'clear');

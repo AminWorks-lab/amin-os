@@ -20,7 +20,9 @@ def files():
         rel = file.relative_to(ROOT)
         if not file.is_file() or any(part in ('dist', 'tests') for part in rel.parts):
             continue
-        if file.name.startswith('preview.') or (file.name != 'manifest.json' and file.suffix not in {'.css', '.js'}):
+        brand_assets = ('ui/fonts/Courgette-Regular.ttf', 'ui/fonts/Courgette-OFL.txt')
+        if file.name.startswith('preview.') or (file.name != 'manifest.json' and file.suffix not in {'.css', '.js'}
+                                                and rel.as_posix() not in brand_assets):
             continue
         if not file.resolve().is_relative_to(ROOT):
             raise ValueError(rel)
@@ -58,18 +60,23 @@ def preview(entries):
 
         source = re.sub(r"""((?:\bfrom\s+|\bimport\s*\(\s*)['"])(\.[^'"]+)(['"])""", rewrite, raw.decode('utf-8'))
         if name == 'ui/shell.js':
-            source = source.replace("new URL('./ui.css', import.meta.url).href",
-                                    json.dumps(data_url('text/css', entries['ui/ui.css'])))
+            for sheet in ['ui.css', 'start.css']:
+                source = source.replace(f"new URL('./{sheet}', import.meta.url).href",
+                                        json.dumps(data_url('text/css', entries['ui/' + sheet])))
         urls['amin-preview/' + name] = data_url('text/javascript', source.encode('utf-8'))
     page = (ROOT / 'preview.html').read_text(encoding='utf-8')
     for name in ('host.css', 'preview.css'):
         css = (ROOT / name).read_text(encoding='utf-8')
+        if name == 'host.css':
+            font = 'ui/fonts/Courgette-Regular.ttf'
+            css = css.replace('./' + font, data_url('font/ttf', entries[font]))
+            css += '\n/* ' + entries['ui/fonts/Courgette-OFL.txt'].decode('utf-8') + ' */\n'
         page = page.replace(f'<link rel="stylesheet" href="{name}">', '<style>' + css + '</style>')
     page = page.replace('<script type="module" src="preview.js"></script>',
                         '<script type="importmap">' + json.dumps({'imports': urls}) +
                         '</script><script type="module">import "amin-preview/preview.js";</script>')
     page = page.replace('<head>', """<head>
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' data:; style-src 'unsafe-inline' data:; img-src data: blob:; media-src blob:; connect-src 'none'; base-uri 'none'; form-action 'none'">""")
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' data:; style-src 'unsafe-inline' data:; font-src data:; img-src data: blob:; media-src blob:; connect-src 'none'; base-uri 'none'; form-action 'none'">""")
     target = DIST / (BASENAME + '-preview.html')
     target.write_text(page, encoding='utf-8')
     print(target, target.stat().st_size, 'bytes')

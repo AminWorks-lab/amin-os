@@ -193,6 +193,7 @@ export function activate(ctx) {
         };
         render();
         const ui = { page, add, button, signal: view.signal, voice: ctx.voice };
+        const library = floor && ctx.voice?.history ? add(page, 'div', 'stack') : page;
         const script = mountScript({ ...ui, floor, draft, edit, invalidate, preferences: ctx.preferences });
         const info = add(page, 'div', 'muted', '', 'availability');
         const settings = add(page, 'details', '', '', 'settings');
@@ -365,7 +366,7 @@ export function activate(ctx) {
                 renderSave?.(conflict === undefined);
             }
         }
-        const refreshHistory = mountHistory({ ...ui, active, run: runHistory, stop(id) {
+        const refreshHistory = mountHistory({ ...ui, library, floor, active, run: runHistory, stop(id) {
             if (historyId === id) stopPlayback();
         } });
         unmount = () => {

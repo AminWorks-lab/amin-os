@@ -1,5 +1,5 @@
 import { validate, byId, point, road, sheet, search, ancestors, modes, currentLocation,
-    summary, visible, adjacent, xy, check, terrains, directions, location } from './model.js';
+    summary, visible, adjacent, xy, check, terrains, directions, location, plannedDestination } from './model.js';
 import { project, vacancy, arrange, reposition, reverse, insertStop, paint, removeArea } from './geometry.js';
 import { readViews, saveView } from './views.js';
 import { attachCanvas } from './canvas.js';
@@ -508,6 +508,16 @@ export function mountEditor(root, options) {
         closed=true;pending?.abort();drawing?.close();signal?.removeEventListener('abort',dispose);
     }
     signal?.addEventListener('abort',dispose,{once:true});
+    if (!readOnly && !options.focusId && options.shortcut?.id === 'travel') {
+        options.assertActive?.();
+        mode = 'travel';
+        if (JSON.stringify(saved) !== JSON.stringify(value)) {
+            notice?.('当前地图有未保存修改，请先核对地图，再手动选择目的地。');
+        } else {
+            travel.to = plannedDestination(value, options.shortcut);
+            if (!travel.to) notice?.('未能在当前地图确定唯一目的地，请核对当前位置并手动选择。');
+        }
+    }
     if (options.focusId && options.focusId !== 'map:overview') {
         let found = false;
         for (const map of value.maps) {

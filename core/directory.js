@@ -12,7 +12,7 @@ function validate(m, contracts) {
     ensure(list(m.surfaces, ['window', 'floor']) && m.surfaces.includes('window') &&
         (!m.surfaces.includes('floor') || (object(m.floor) && m.floor.label)) &&
         list(m.stores, ['chat', 'progress']) && m.stores.length <= 1 &&
-        list(m.permissions, ['input', 'recent', 'generate', 'voice', 'sources', 'references', 'preferences',
+        list(m.permissions, ['input', 'recent', 'generate', 'voice', 'sources', 'bookLibrary', 'references', 'preferences',
             'batch', 'worldbooks', 'timeline', 'modelSettings', 'analysis', 'protectInput', 'research', 'people']) &&
         list(m.provides, Object.keys(contracts)) && list(m.uses, Object.keys(contracts)) &&
         list(m.background, ['self.saved@1']), 'MANIFEST', '包含未知接口或权限。');

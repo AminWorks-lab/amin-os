@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createFloors } from '../host/floors.js';
+import { selection } from '../host/selection.js';
 import { quickPanel,quickChoices } from '../ui/quick-actions.js';
 
 class El {
@@ -17,6 +18,7 @@ class El {
     get childElementCount(){return this.children.length;}
     get childNodes(){return this.children;}
     get firstChild(){return this.children[0];}
+    get lastElementChild(){return this.children.at(-1);}
     get textContent(){return this.children.map(c=>c.textContent??c.nodeValue).join('');}
     set textContent(text){this.children=[{nodeType:3,nodeValue:text}];}
     matches(){return false;}
@@ -37,14 +39,19 @@ class El {
     }
 }
 
-function setup(summary=({index})=>index===1,openHistory,openApp=()=>assert.fail('不应打开主窗')) {
+function setup(summary=({index})=>index===1,openHistory,openApp=()=>assert.fail('不应打开主窗'),services={}) {
     let participant,n=0;
-    const callbacks=new Map(), timers=new Map();
+    const callbacks=new Map(), timers=new Map(), watchers=new Set();
     function tick(queue=callbacks){for(const [id,fn] of queue){queue.delete(id);fn();}}
     const add=(queue,fn)=>{queue.set(++n,fn);return n;};
     const doc={
         createElement(tag){return new El(this,tag);},positions:{'amin.dice':0,'amin.scene':60,'amin.status':120},
         defaultView:{
+            MutationObserver:class {
+                constructor(callback){this.callback=callback;}
+                observe(target){this.target=target;watchers.add(this);}
+                disconnect(){watchers.delete(this);}
+            },
             requestAnimationFrame:fn=>add(callbacks,fn),cancelAnimationFrame:id=>callbacks.delete(id),
             setTimeout:fn=>add(timers,fn),clearTimeout:id=>timers.delete(id),
             getComputedStyle:()=>({display:'block',opacity:'1'}),
@@ -71,7 +78,7 @@ function setup(summary=({index})=>index===1,openHistory,openApp=()=>assert.fail(
         async quick(owner,key,{floor}){floor?.assertActive();runs.push([owner,key,floor?.index]);return {message:'完成'};},
     };
     const floors=createFloors(doc,surface,openApp,err=>errors.push(err.message),{
-        openHistory,
+        openHistory,...services,
         session:()=>session, styleURL:'mock', summary, openSummary:f=>summaries.push(f.index),
     });
     floors.reset(scope,apps,prefs);
@@ -85,9 +92,87 @@ function setup(summary=({index})=>index===1,openHistory,openApp=()=>assert.fail(
     const toolbar=i=>rows[i].querySelector('.amin-platform-actions');
     const button=(i,id)=>toolbar(i).querySelectorAll().find(n=>n.dataset.aminApp===id);
     const windows=i=>rows[i].querySelector('.amin-floor-stack')?.children??[];
+    function rendered(i) {
+        for (const watcher of watchers) if (watcher.target===rows[i]) watcher.callback();
+        tick();
+    }
+    function remount(i) {unmount[i]();unmount[i]=participant.didMount({element:rows[i]});tick();}
     return {apps,prefs,errors,opened,closed,summaries,runs,floors,messages,rows,toolbar,button,windows,unmount,
-        tick,hold:()=>tick(timers),session,doc,scope};
+        tick,hold:()=>tick(timers),session,doc,scope,watchers,rendered,remount};
 }
+
+test('同聊切候选早于正文渲染 · 旧按钮、重新挂载和最新楼入口都不能交付旧正文',async()=>{
+    const f=setup();
+    const id='amin.reading';
+    f.apps[0].id=id;
+    f.apps[0].floor.single=true;
+    f.floors.reset(f.scope,f.apps,f.prefs);f.tick();
+    const old=f.button(1,id);
+    const previous=f.floors.latest(id);
+    Object.assign(f.messages[1],{mes:'New candidate',swipe_id:1});
+    const scope={...f.scope,reason:'message'};
+    f.floors.reset(scope,f.apps,f.prefs);f.tick();
+    await old.onclick();
+    assert.throws(previous.assertActive,{code:'EXPIRED'});
+    assert.throws(()=>f.floors.latest(id),{code:'MISSING'});
+    assert.ok(!f.toolbar(1) && f.toolbar(0));
+    f.remount(1);
+    assert.ok(!f.toolbar(1));
+    assert.equal(f.watchers.size,1);
+    assert.deepEqual(f.opened,[]);
+    f.rows[1].querySelector('.mes_text').textContent='经过酒馆过滤的正文';
+    f.rendered(1);
+    assert.equal(f.watchers.size,0);
+    await f.button(1,id).onclick();
+    assert.deepEqual(f.opened,[[id,1,'经过酒馆过滤的正文']]);
+    assert.equal(f.floors.latest(id).candidateId,2);
+    f.floors.dispose();
+});
+
+test('静默编辑和换楼 · 原节点内容更新后恢复；跨聊天等到相同文本重新渲染才恢复',async()=>{
+    const f=setup(), id='amin.scene';
+    const area=f.rows[1].querySelector('.mes_text');
+    f.messages[1].mes='原文修改';
+    await f.button(1,id).onclick();
+    f.tick();
+    assert.ok(!f.toolbar(1));
+    assert.deepEqual(f.opened,[]);
+    area.firstChild.nodeValue='显示文本';
+    f.rendered(1);
+    assert.equal(f.floors.latest(id).text,'显示文本');
+    f.rows[1].setAttribute('mesid','0');
+    f.floors.reset(f.scope,f.apps,f.prefs);f.tick();
+    assert.ok(!f.toolbar(1));
+    area.textContent='显示文本';
+    f.rendered(1);
+    await f.button(1,id).onclick();
+    assert.deepEqual(f.opened,[[id,0,'显示文本']]);
+    f.floors.reset({...f.scope,key:'other'},f.apps,f.prefs);f.tick();
+    assert.ok(!f.toolbar(1));
+    area.textContent='显示文本';
+    f.rendered(1);
+    assert.ok(f.toolbar(1));
+    f.floors.dispose();
+    assert.equal(f.watchers.size,0);
+});
+
+test('同文候选 · 等待嵌套正文重绘，纯元数据更新无需重复渲染',()=>{
+    const f=setup(), area=f.rows[1].querySelector('.mes_text');
+    const text=f.doc.createElement('p');
+    text.textContent='相同显示';
+    area.replaceChildren();area.append(text);
+    f.floors.latest('amin.scene');
+    f.messages[1].swipe_id=1;
+    f.floors.reset(f.scope,f.apps,f.prefs);f.tick();
+    assert.ok(!f.toolbar(1));
+    text.textContent='相同显示';
+    f.rendered(1);
+    assert.equal(f.floors.latest('amin.scene').candidateId,2);
+    f.messages[1].gen_finished=123;
+    f.floors.reset(f.scope,f.apps,f.prefs);f.tick();
+    assert.ok(f.toolbar(1));
+    f.floors.dispose();
+});
 
 test('存档与历史 · 只从最新非系统楼直达，旧回调在新楼到来后失效',async()=>{
     const opened=[];
@@ -117,17 +202,187 @@ test('存档与历史 · 只从最新非系统楼直达，旧回调在新楼到�
     f.floors.dispose();
 });
 
-test('单窗口应用 · 开启楼层多窗仍走主窗口，缺少存档回调不显示历史',()=>{
+test('单窗口应用 · 仅明确选择主窗时走主窗口，缺少存档回调不显示历史',()=>{
     const opened=[];
     const f=setup(undefined,undefined,(id,{floor})=>opened.push([id,floor.index]));
     f.apps[1].stores=['progress'];
     f.apps[1].floor.single=true;
+    f.prefs.floorWindows=false;
     f.floors.reset(f.scope,f.apps,f.prefs);f.tick();
     assert.ok(!f.toolbar(1).find('floor-history'));
     f.button(0,'amin.scene').onclick();
     f.button(1,'amin.scene').onclick();
     assert.deepEqual(opened,[['amin.scene',0],['amin.scene',1]]);
     assert.deepEqual(f.opened,[]);
+    f.floors.dispose();
+});
+
+test('默认楼内展开 · 按钮切换保留草稿和尺寸，朗读不自动播放，回收楼层同时释放面板',async()=>{
+    const f=setup();
+    delete f.prefs.floorWindows;
+    f.apps[0].floor.action='play';
+    f.apps[0].floor.single=true;
+    const mount=f.session.mount;
+    f.session.mount=(id,root,opts,signal)=>{
+        assert.equal(opts.action,undefined);
+        return mount(id,root,opts,signal);
+    };
+    f.floors.reset(f.scope,f.apps,f.prefs);f.tick();
+    const key=f.button(1,'amin.dice');
+    await key.onclick();
+    assert.equal(key.getAttribute('aria-expanded'),'true');
+    const [pane]=f.windows(1);
+    const draft=pane.shadowRoot.find('draft');
+    draft.value='不丢失';
+    pane.shadowRoot.find('inline-width').onclick();
+    await key.onclick();
+    assert.equal(key.getAttribute('aria-expanded'),'false');
+    assert.ok(pane.hidden && pane.parentNode.hidden);
+    await f.button(1,'amin.scene').onclick();
+    assert.ok(pane.hidden && !pane.parentNode.hidden);
+    await key.onclick();
+    assert.equal(pane.hidden,false);
+    assert.equal(pane.shadowRoot.find('draft').value,'不丢失');
+    assert.equal(pane.shadowRoot.querySelector('.inline-pane').style.width,'75%');
+    assert.equal(f.opened.length,2);
+    assert.equal(f.floors.latest('amin.dice').text,'第二层');
+    f.unmount[1]();
+    assert.equal(f.closed.length,2);
+    assert.deepEqual(f.errors,[]);
+    f.floors.dispose();
+});
+
+test('单窗跨楼 · 拒绝保留旧面板，同意后释放，主窗也能要求释放',async()=>{
+    let allow=false, desktop=true;
+    const f=setup(undefined,undefined,undefined,{
+        confirm:async()=>allow,beforeSingle:async()=>desktop,
+    });
+    const id='amin.scene';
+    f.apps[1].floor.single=true;
+    f.floors.reset(f.scope,f.apps,f.prefs);f.tick();
+    await f.button(0,id).onclick();
+    assert.ok(f.floors.hasSingle(id));
+    await f.button(1,id).onclick();
+    assert.equal(f.windows(1).length,0);
+    allow=true;desktop=false;
+    await f.button(1,id).onclick();
+    assert.equal(f.windows(0).length,1);
+    desktop=true;
+    await f.button(1,id).onclick();
+    assert.equal(f.windows(0).length,0);
+    assert.equal(f.windows(1).length,1);
+    assert.ok(f.floors.closeSingle(id));
+    assert.ok(!f.floors.hasSingle(id));
+    assert.deepEqual(f.closed,[[id,0],[id,1]]);
+    assert.deepEqual(f.errors,[]);
+    f.floors.dispose();
+});
+
+test('面板打开失败只在当前楼提示，重试后可以正常打开',async()=>{
+    const f=setup();
+    const mount=f.session.mount;
+    f.session.mount=async()=>{throw Error('本楼面板暂时不可用');};
+    const key=f.button(0,'amin.scene');
+    await key.onclick();
+    const alert=f.toolbar(0).querySelector('.amin-floor-result');
+    assert.equal(alert.textContent,'本楼面板暂时不可用');
+    assert.equal(key.getAttribute('aria-expanded'),'false');
+    assert.equal(f.windows(0).length,0);
+    assert.deepEqual(f.errors,[]);
+    f.session.mount=mount;
+    await key.onclick();
+    assert.equal(alert.hidden,true);
+    assert.equal(f.windows(0).length,1);
+    f.floors.dispose();
+});
+
+test('切聊天时取消挂载，迟到的清理函数只释放过期面板',async()=>{
+    const f=setup();
+    let finish,signal,closed=0;
+    f.session.mount=(id,root,opts,s)=>{
+        signal=s;
+        return new Promise(resolve=>{finish=resolve;});
+    };
+    const pending=f.button(0,'amin.scene').onclick();
+    f.floors.reset({...f.scope,key:'other'},f.apps,f.prefs);f.tick();
+    assert.ok(signal.aborted);
+    assert.equal(f.windows(0).length,0);
+    assert.ok(!f.toolbar(0));
+    finish(()=>closed++);
+    await pending;
+    assert.equal(closed,1);
+    assert.deepEqual(f.errors,[]);
+    f.floors.dispose();
+});
+
+test('单窗跨楼 · 等待确认期间回收目标楼层不应关闭原来的草稿',async()=>{
+    let finish;
+    const f=setup(undefined,undefined,undefined,{
+        confirm:()=>new Promise(resolve=>{finish=resolve;}),
+    });
+    const id='amin.scene';
+    f.apps[1].floor.single=true;
+    f.floors.reset(f.scope,f.apps,f.prefs);f.tick();
+    await f.button(0,id).onclick();
+    const pending=f.button(1,id).onclick();
+    f.unmount[1]();
+    finish(true);
+    await pending;
+    assert.equal(f.windows(0).length,1);
+    assert.deepEqual(f.closed,[]);
+    f.floors.dispose();
+});
+
+test('楼内历史和变更 · 同楼并列，新楼或切换候选后回收相应面板',async()=>{
+    const f=setup(undefined,()=>assert.fail('不应打开主窗'));
+    f.apps[1].stores=['progress'];
+    let source,closed=false;
+    f.session.mountHistory=(host,floor,signal)=>{
+        source=floor;
+        return ()=>{closed=signal.aborted;};
+    };
+    f.session.turnSummaries=async()=>({detail:()=>({versions:[]})});
+    const refresh=()=>{f.floors.reset(f.scope,f.apps,f.prefs);f.tick();};
+    refresh();
+    await f.toolbar(1).find('floor-history').onclick();
+    await f.toolbar(1).find('floor-summary').onclick();
+    assert.deepEqual(f.windows(1).map(w=>w.dataset.floorWindow),['history','summary']);
+    assert.deepEqual(f.summaries,[]);
+    assert.ok(f.windows(1)[1].shadowRoot.find('turn-view'));
+    f.messages.push({mes:'新楼'});
+    refresh();
+    assert.throws(source.assertActive,/最新楼层/);
+    assert.ok(closed);
+    assert.equal(f.windows(1).length,1);
+    f.messages[1].swipe_id=1;
+    refresh();
+    assert.equal(f.windows(1).length,0);
+    assert.deepEqual(f.errors,[]);
+    f.floors.dispose();
+});
+
+test('本楼变更异步出现、改名或消失时，原历史和快捷按钮保持可用',async()=>{
+    let label=false;
+    const f=setup(({index})=>index===1 && label,()=>assert.fail('不应打开主窗'));
+    f.apps[1].stores=['progress'];
+    f.session.mountHistory=()=>()=>{};
+    const refresh=()=>{f.floors.reset(f.scope,f.apps,f.prefs);f.tick();};
+    refresh();
+    const history=f.toolbar(1).find('floor-history');
+    const quick=f.toolbar(1).find('floor-quick-d20');
+    await history.onclick();
+    const [panel]=f.windows(1);
+    for (label of ['变更 · 1','变更 · 2',false]) {
+        refresh();
+        assert.equal(f.toolbar(1).find('floor-history'),history);
+        assert.equal(f.toolbar(1).find('floor-quick-d20'),quick);
+        assert.equal(f.windows(1)[0],panel);
+        await history.onclick();
+        assert.equal(panel.hidden,true);
+        await history.onclick();
+        assert.equal(panel.hidden,false);
+    }
+    assert.deepEqual(f.errors,[]);
     f.floors.dispose();
 });
 
@@ -166,6 +421,41 @@ test('模拟托管楼层 · 仅最新非系统楼有快捷动作，按需挂只�
     assert.ok(!f.toolbar(1));
     f.floors.dispose();
     assert.ok(!f.toolbar(0));
+});
+
+test('托管楼层 · 静默删除和追加只回收身份变化的进度面板，独立工具不重挂',async()=>{
+    const f=setup();
+    const modes=[];
+    const mount=f.session.mount;
+    const id='amin.scene';
+    f.apps[1].stores=['progress'];
+    f.scope.assertActive=()=>{};
+    f.session.mount=(owner,root,opts,signal)=>{
+        if (owner===id) modes.push(selection(f.scope,opts.floor).readOnly);
+        return mount(owner,root,opts,signal);
+    };
+    await f.button(0,'amin.dice').onclick();
+    const [independent]=f.windows(0);
+    independent.shadowRoot.find('draft').value='保留输入';
+    await f.button(0,id).onclick();
+    assert.deepEqual(modes,[true]);
+    // The host revokes a row lease, without emitting MESSAGE_DELETED or resetting the scope.
+    f.messages.splice(1);
+    f.unmount[1]();
+    f.tick();
+    assert.deepEqual(f.closed,[[id,0]]);
+    assert.equal(f.button(0,id).getAttribute('aria-expanded'),'false');
+    await f.button(0,id).onclick();
+    assert.deepEqual(modes,[true,false]);
+    // The next click can arrive before the new row is projected.
+    f.messages.push({mes:'新楼'});
+    await f.button(0,id).onclick();
+    assert.deepEqual(modes,[true,false,true]);
+    assert.deepEqual(f.closed,[[id,0],[id,0]]);
+    assert.equal(f.windows(0)[0],independent);
+    assert.equal(independent.shadowRoot.find('draft').value,'保留输入');
+    assert.deepEqual(f.errors,[]);
+    f.floors.dispose();
 });
 
 test('模拟托管楼层 · 多窗按打开次序保留，每个尺寸和折叠独立，关闭和单独停用不抹除其余草稿',async()=>{

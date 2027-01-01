@@ -8,6 +8,10 @@ export const sourceNames = Object.freeze({
 });
 
 export const empty = () => ({ people: [] });
+export function shortcutSource(value, sourceId) {
+    const p = value.people.find(person => person.id === sourceId);
+    return p?.name.trim() ? { name: p.name.trim() } : null;
+}
 export function person(id, name = '') {
     return { id, name, lead: false, age: '', identity: '', personality: '', status: '', appearance: '', wear: '', skills: '',
         traits: [], experiences: [], excerpts: [] };
@@ -106,6 +110,9 @@ export function describe({ people }) {
 }
 
 // Sharing a profile does not re-share another application's excerpts.
+export function personNames({ people }) {
+    return people.map(({ id, name }) => ({ id, name }));
+}
 export function references({ people }) {
     return people.map(p => ({ id: p.id, title: p.name, text: profile(p) }));
 }

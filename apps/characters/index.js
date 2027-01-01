@@ -292,6 +292,22 @@ export function mountEditor(root, options) {
             add(page, 'p', readOnly ? '当时还没有人物记录。' : '写下一个姓名即可保存。外观、经历和自定属性可以慢慢补充。', '', 'muted');
             return;
         }
+        const routes = !readOnly && options.shortcuts?.list('person');
+        if (routes?.length) {
+            const bar = add(page, 'div', '', 'shortcuts', 'row');
+            for (const {id, label} of routes) button(bar, label, 'shortcut-' + id, async () => {
+                const stillHere = ticket();
+                const saved = options.saved?.people.find(person => person.id === p.id);
+                const check = () => {
+                    if (!stillHere() || active !== p.id || !page.contains(bar)) throw Error('当前人物已变化，请重新选择。');
+                    if (!saved || !saved.name.trim() || saved.name !== p.name) throw Error('请先保存当前人物姓名。');
+                    if (['plan', 'item', 'account'].includes(id) && saved.name.trim().length > 120)
+                        throw Error('目标姓名最多 120 个字符，请在对应应用手写简称。');
+                };
+                check();
+                await options.shortcuts.open(id, p.id, check);
+            }, 'quiet');
+        }
         const main = add(page, 'section', '', '', 'panel stack');
         function update(key, text) {
             p[key] = text;

@@ -1,5 +1,6 @@
 import { bindPeople, sourcePicker } from './initialization.js';
 import { duplicateReference } from './analysis.js';
+import { worldPicker } from './books.js';
 
 const blankField = value => typeof value === 'string' && !value.trim();
 const record = value => !!value && typeof value === 'object' && !Array.isArray(value);
@@ -223,8 +224,21 @@ export function mountGeneration(root, { ctx, signal, notice }) {
         const first = field(row,'从第几楼','first','number',timeline.slice(-3)[0]?.floor ?? 1);
         const last = field(row,'到第几楼','last','number',timeline.at(-1)?.floor ?? 1);
         const picks = new Map();
+        let books;
         for (const [kind,name] of Object.entries(sources)) {
             if (!ctx.host.listSources) break;
+            if (kind === 'world' && ctx.host.listSourceBooks) {
+                books = worldPicker(setup, {
+                    add,
+                    run: (parent,id,label,action,style) => button(parent,label,id,action,style),
+                    flag(parent,id,label,checked) {
+                        const box = field(parent,label,id,'checkbox');
+                        box.checked = checked;
+                        return box;
+                    },
+                }, ctx.host, () => { active(); tx.assertActive(); }, invalidate, { boundOnly:true });
+                continue;
+            }
             const box = add(setup,'div','','stack');
             button(box,'列出'+name,kind,async () => {
                 const rows = await ctx.host.listSources(kind);
@@ -287,6 +301,7 @@ export function mountGeneration(root, { ctx, signal, notice }) {
                 selected.some(app => app.id === o.target.owner) &&
                 (operation !== 'fill' || blankField(o.target.value))).map(o => o.target);
             const original = [...picks.values()].flat().filter(p => p.check.checked).map(p => p.item);
+            if (books) original.push(...books.read());
             const reference = refs;
             // Keep the original grant for all subsequent checks, including
             // final confirmation. Only the serialized material is reduced.

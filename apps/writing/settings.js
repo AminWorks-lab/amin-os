@@ -3,7 +3,7 @@ import { sources } from './candidates.js';
 import { directionControls } from './directions.js';
 import { presetEditor } from './preset-editor.js';
 
-export function createSettings(ui, parent, ctx, floor, initial, changed, signal) {
+export function createSettings(ui, parent, ctx, floor, initial, changed, signal, shortcuts, saveSettings) {
     const { add, field } = ui;
     const { host } = ctx;
     const source = add(parent, 'div', 'row');
@@ -16,9 +16,9 @@ export function createSettings(ui, parent, ctx, floor, initial, changed, signal)
     const excerpt = add(preview, 'div', 'stack');
     excerpt.style.maxHeight = '14rem';
     excerpt.style.overflow = 'auto';
-    const quick = add(parent, 'div', 'row', '', 'recent-styles');
-    const settings = add(parent, 'details', '', '', 'settings');
+    const settings = add(shortcuts, 'details', '', '', 'settings');
     add(settings, 'summary', '', '创作设置');
+    const quick = add(shortcuts, 'div', 'row', '', 'recent-styles');
     const options = add(settings, 'div', 'stack');
     const grid = add(options, 'div', 'pair');
 
@@ -49,7 +49,13 @@ export function createSettings(ui, parent, ctx, floor, initial, changed, signal)
     const style = field(options, '补充文风要求', 'style', 2, '', '如口语化，多用短句');
     style.maxLength = 2000;
     const presets = presetEditor(ui, options, quick, ctx.preferences, signal, changed);
-    add(options, 'span', 'muted', '修改立即用于生成。预设库单独保存，选择和其他要求随草稿保存。');
+    const actions = add(options, 'div', 'row');
+    ui.button(actions, '记住本聊天设置', 'remember', async () => {
+        await saveSettings();
+        if (!signal.aborted) settings.open = false;
+    }, 'primary');
+    ui.button(actions, '返回候选', 'back', () => { settings.open = false; }, 'quiet');
+    add(options, 'span', 'muted', '修改立即用于生成。记住设置只保存创作选项和当前风格选择，不保存草稿或触发朗读。预设正文请在预设库中保存。');
 
     const controls = { mode, count, length, perspective, depth, fill, subject, form, language };
     let profiles, current;

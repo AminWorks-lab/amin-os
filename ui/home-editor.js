@@ -6,7 +6,7 @@ import { editMedia, tileImages, tileImageLimit } from './home-media.js';
 import { editTileLooks } from './home-tile-editor.js';
 import { baseStyle, styleFields, masks, finishes, tileOpacity, tones } from './home-window.js';
 import { editFloorTools } from './quick-actions.js';
-import { themes, layouts, scales, backdrops, tileSizes, colors, tileLimit,
+import { themes, scales, backdrops, tileSizes, colors, tileLimit,
     arrangeApps, readDesktop, reorder, visual } from './home.js';
 
 export function editDesktop(ui, { items, draft, preview, accept, cancel, session, signal }) {
@@ -54,7 +54,7 @@ export function editDesktop(ui, { items, draft, preview, accept, cancel, session
     }, 'primary', 'check');
     row.append(jump, button('desktop-cancel', '取消', cancel, 'quiet'), save);
     content.append(row);
-    const style = section('本聊天外观');
+    const style = section('本聊天窗口与背景');
     const scaleLabels = Object.fromEntries(scales.map(n => [n, n + '%']));
     const grid = box('desk-options');
     const wide = element('label', 'check');
@@ -66,9 +66,8 @@ export function editDesktop(ui, { items, draft, preview, accept, cancel, session
         expand.checked = draft.wide;
         expand.onchange = () => edit('wide', expand.checked);
         grid.replaceChildren(
-            select('主题', 'desktop-theme', themes, draft.theme, value => edit('theme', value)),
+            select('应用窗口配色', 'desktop-theme', themes, draft.theme, value => edit('theme', value)),
             select('文字大小', 'desktop-zoom', scaleLabels, draft.zoom, value => edit('zoom', Number(value))),
-            select('排列', 'desktop-layout', layouts, draft.layout, value => edit('layout', value)),
             select('桌面背景', 'desktop-backdrop', backdrops, draft.backdrop, value => edit('backdrop', value)),
             ...styleFields(select,draft,edit));
     }
@@ -86,7 +85,7 @@ export function editDesktop(ui, { items, draft, preview, accept, cancel, session
     const background = section('背景与磁贴质感'), finish = box('desk-options');
     function drawFinish() {
         finish.replaceChildren(
-            select('磁贴质感','desktop-finish',finishes,draft.finish,value=>edit('finish',value)),
+            select('快捷方式质感','desktop-finish',finishes,draft.finish,value=>edit('finish',value)),
             select('磁贴不透明度','desktop-tile-opacity',tileOpacity,draft.tileOpacity,value=>edit('tileOpacity',Number(value))),
             select('背景遮罩','desktop-mask',masks,draft.mask,value=>edit('mask',Number(value))),
             select('进入桌面时','desktop-motion',{play:'播放动效',pause:'暂停动效'},draft.motionPaused?'pause':'play',
@@ -153,6 +152,7 @@ export function editDesktop(ui, { items, draft, preview, accept, cancel, session
         if (!target || target === source) return;
         const apps = available();
         draft.order = reorder(draft.order, apps.map(app => app.id), source, target);
+        draft.start.cells = draft.start.cells.map(({ x, y, ...tile }) => tile);
         drawOrder();
         const index = available().findIndex(app => app.id === source);
         if (index < 0) return;
@@ -232,6 +232,7 @@ export function editDesktop(ui, { items, draft, preview, accept, cancel, session
     drawOrder();
     sort.append(button('reset-order', '恢复默认顺序', () => {
         draft.order = items.map(app => app.id);
+        draft.start.cells = draft.start.cells.map(({ x, y, ...tile }) => tile);
         drawOrder();
     }, 'quiet'));
 

@@ -1,6 +1,19 @@
 import { checkpoints, inspectBackup, limits, modes, settings } from '../services/progress/checkpoints.js';
 import { retentionChoices } from '../services/progress/model.js';
 
+// Selection labels contain only the floor and candidate numbers. Never use
+// message text, a speaker name or another chat's naming state for a quick save.
+export function quickSaveTitle({ label, pins }, now = new Date()) {
+    const two = n => String(n).padStart(2, '0');
+    const stamp = (now.getMonth() + 1) + '月' + now.getDate() + '日 ' +
+        [now.getHours(), now.getMinutes(), now.getSeconds()].map(two).join(':');
+    const base = label + ' · ' + stamp;
+    const taken = new Set(pins.map(pin => pin.title));
+    let title = base;
+    for (let i = 2; taken.has(title); i++) title = base + ' (' + i + ')';
+    return title;
+}
+
 export function checkpointPanel(list, { add, button, state, view, date, save, recover, download, protect, branch }) {
     const panel = add(list, 'details', '', '', 'checkpoints');
     const heading = add(panel, 'summary');

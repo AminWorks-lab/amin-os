@@ -121,6 +121,44 @@ test('切候选、删除候选、撤回、编辑、发送和收到消息均使�
     watch.dispose();
 });
 
+test('无账号句柄时并发初次登记只有一处可写，另一窗口重载后使用宿主持久化身份', async t => {
+    let held=false;
+    const locks = { async request(key, opts, fn) {
+        assert.ok(opts.ifAvailable);
+        assert.equal(key,'amin-platform/first-profile');
+        if (held) return fn(null);
+        held=true;
+        try { return await fn({}); } finally { held=false; }
+    } };
+    function tab() {
+        const {ctx}=fixture();
+        ctx.user = null;
+        let scope, saves=0;
+        ctx.saveSettingsDebounced = async () => { saves++; await settle(); };
+        const watch = watchTavern(()=>ctx, next=>{scope=next;},{interval:0,profileLocks:locks});
+        t.after(()=>watch.dispose());
+        watch.start();
+        return {ctx,watch,get scope(){return scope;},get saves(){return saves;}};
+    }
+    const a=tab(), b=tab();
+    assert.notEqual(a.scope.key,b.scope.key);
+    const first=a.scope.ensureProfile(), same=a.scope.ensureProfile();
+    await assert.rejects(b.scope.ensureProfile(),{code:'PROFILE'});
+    await Promise.all([first,same]);
+    assert.equal(a.saves,1);
+    assert.equal(b.saves,0);
+    assert.deepEqual(b.ctx.extensionSettings,{});
+    b.ctx.extensionSettings=structuredClone(a.ctx.extensionSettings);
+    b.watch.reload();
+    b.watch.start();
+    await b.scope.ensureProfile();
+    assert.equal(a.scope.key,b.scope.key);
+    assert.equal(b.saves,0);
+    a.watch.dispose();
+    await settle();
+    assert.equal(held,false);
+});
+
 test('无账号句柄时只在首次写入登记标识，保存报错可重试，切换用户后立即失效', async () => {
     const { ctx, watch, current } = fixture();
     ctx.user = null;

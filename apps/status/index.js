@@ -410,6 +410,21 @@ export function mountEditor(root, options) {
         if (firstItem) addField(group, i);
         else revise('title-' + i);
     }
+    function assistantShortcut(actions) {
+        const update = saved.groups.length > 0;
+        button(actions, update ? '按现有剧情更新状态' : '按设定建档', 'open-assistant', () => {
+            const panel = container.querySelector('[data-testid="status-assistant"]');
+            const mode = panel.querySelector('[data-testid="status-mode"]');
+            const target = update ? 'update' : 'fill';
+            if (mode.value !== target) {
+                mode.value = target;
+                mode.onchange();
+            }
+            panel.open = true;
+            mode.focus();
+            panel.scrollIntoView?.({ block: 'start' });
+        });
+    }
     function draw(focus) {
         locks.clear();
         page.replaceChildren();
@@ -422,6 +437,7 @@ export function mountEditor(root, options) {
             const actions = add(empty, 'div', 'row');
             button(actions, '添加第一项', 'add', () => addGroup(true), 'primary');
             button(actions, '自定义分组', 'add-group', () => addGroup(false));
+            assistantShortcut(actions);
         } else {
             if (!readOnly || options.floor || options.refreshSaved || preferences) {
                 const actions = add(page, 'div', 'row');
@@ -447,6 +463,7 @@ export function mountEditor(root, options) {
                 }
                 if (readOnly) add(actions, 'span', 'muted', '', '样式和折叠仅本次查看生效。');
                 else {
+                    assistantShortcut(actions);
                     add(actions, 'span', 'spacer');
                     button(actions, overview ? '返回编辑' : '简览', 'overview', () => {
                         overview = !overview;

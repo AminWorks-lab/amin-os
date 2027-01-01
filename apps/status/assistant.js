@@ -1,5 +1,6 @@
 import { describe, types, asText } from './model.js';
 import { applyTemplate } from './templates.js';
+import { mountBooks } from './books.js';
 import { applySuggestions, buildPrompt, explain, parseSuggestion, selectedFields } from './suggestions.js';
 
 export function mountAssistant({ section, add, button, control, check, bind, show, selectText,
@@ -86,6 +87,9 @@ export function mountAssistant({ section, add, button, control, check, bind, sho
         item => item.title + ' · ' + item.source);
     if (host.listSources) pickRows('persona', 'identity', '选取酒馆用户人设 · 仅本次请求', () => host.listSources('persona'),
         item => item.title + ' · ' + item.source);
+    const books = host.listSourceBooks && host.listSources ? mountBooks({
+        root, host, section, add, button, control, check, bind, show, active, invalidate, floor,
+    }) : null;
 
     const fields = section('已存字段 · 选取作为参考或更新目标', 'source', root);
     const boxes = add(fields, 'div', 'stack');
@@ -152,6 +156,8 @@ export function mountAssistant({ section, add, button, control, check, bind, sho
             used.push(source);
             for (const row of checked) sources.push({ title: row.label, text: row.text });
         }
+        const materials = books?.snapshot();
+        if (materials) sources.push(...materials.sources);
         const ids = new Set([...choices].filter(([, node]) => node.checked).map(([id]) => id));
         const rows = selectedFields(saved, ids, data.locked);
         const config = { mode: mode.value, allowType: allow.checked, role: role.value.trim(), user: user.value.trim(),
@@ -166,6 +172,7 @@ export function mountAssistant({ section, add, button, control, check, bind, sho
         async function verify() {
             assertActive();
             if (reference) await reference.verify();
+            if (materials) await materials.verify(assertActive);
             for (const source of used) {
                 assertActive();
                 if (JSON.stringify(await source.load()) !== JSON.stringify(source.items)) {
@@ -205,6 +212,7 @@ export function mountAssistant({ section, add, button, control, check, bind, sho
             }
             if (!host.generate || host.canGenerate?.() === false) throw Error('当前连接不支持生成。');
             if (personas) for (const { node } of personas.boxes) node.checked = false;
+            books?.clear();
             // The request retains its verification ticket. A second request must
             // ask again before sending any other application's material.
             if (include.checked) {

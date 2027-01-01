@@ -37,17 +37,21 @@ export function flag(value) {
 export function definition(key, source) {
     return {
         id: key, name: source?.title ?? '', original: source?.text ?? '', source: source?.source ?? '',
+        ...(source?.id ? { sourceId: source.id } : {}),
         icon: '✦', mode: 'targeted', command: '', scope: '', condition: '主动解除', rule: '',
         group: '', hidden: false, deleted: false, duration: '', policy: 'independent', cap: '1',
     };
 }
 
 export function validateDefinition(item) {
-    shape(item, 'id name original source icon mode command scope condition rule group hidden deleted duration policy cap');
+    const linked = Object.hasOwn(item ?? {}, 'sourceId');
+    shape(item, 'id name original source icon mode command scope condition rule group hidden deleted duration policy cap' +
+        (linked ? ' sourceId' : ''));
     id(item.id);
     text(item.name, '名称', 512, true);
     text(item.original, '能力原文', 100000, true);
     text(item.source, '来源', 2048);
+    if (linked) text(item.sourceId, '世界书条目标识', 8192, true);
     text(item.icon, '图标', 24);
     text(item.rule, '提醒规则', 8000);
     text(item.command, '指令');
@@ -107,6 +111,16 @@ export function importSkills(prefs, raw, newId) {
     requireValue(data.format === 'amin.effects/1', '仅支持二代能力库导出文本。');
     validatePreferences({ ...defaults(), groups: data.groups, skills: data.skills });
     requireValue(data.skills.length && data.skills.every(s => !s.deleted), '请导入未删除的能力。');
+    const known = new Set(prefs.skills.map(s => s.sourceId).filter(Boolean));
+    const incoming = new Set();
+    for (const skill of data.skills) {
+        if (!skill.sourceId) continue;
+        requireValue(!known.has(skill.sourceId),
+            '「' + skill.name + '」的世界书条目已入库（含隐藏和回收站）。本次未导入任何能力。');
+        requireValue(!incoming.has(skill.sourceId),
+            '导入文本中「' + skill.name + '」的世界书来源重复。本次未导入任何能力。');
+        incoming.add(skill.sourceId);
+    }
     const keys = new Map(data.groups.map(g => [g.id, newId()]));
     const next = { ...prefs,
         groups: [...prefs.groups, ...data.groups.map(g => ({ ...g, id: keys.get(g.id) }))],
