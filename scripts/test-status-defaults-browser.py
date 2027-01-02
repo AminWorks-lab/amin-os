@@ -71,6 +71,9 @@ def exercise(page, capture):
         expect(tid('consent-preview')).to_contain_text(token)
     assert page.evaluate('activity') == {'reads':['旅行手册'], 'calls':0}
     click('consent-cancel')
+    expect(status('request-notice')).to_have_attribute('role', 'status')
+    expect(status('request-notice')).to_contain_text('未发送')
+    expect(tid('progress-notice')).not_to_contain_text('已取消')
     for box in picks:
         expect(box).to_be_checked()
     assert page.evaluate('activity.calls') == 0
@@ -93,6 +96,8 @@ def exercise(page, capture):
     click('status-generate')
     click('consent-yes')
     expect(status('new-preview')).to_contain_text('旅途')
+    expect(status('request-notice')).to_have_count(0)
+    expect(tid('progress-notice')).not_to_contain_text('已取消')
     expect(tid('progress-save')).to_be_disabled()
     click('status-apply')
     click('consent-yes')

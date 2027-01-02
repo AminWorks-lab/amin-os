@@ -341,7 +341,14 @@ export function mountAssistant({ section, add, button, control, check, bind, sho
         } catch (error) {
             if (active() && token === round) {
                 output.replaceChildren();
-                notice(error.message || '生成失败，请重试。', true);
+                const cancelled = error?.code === 'DECLINED';
+                const message = cancelled ? '已取消，未发送。' : error?.message || '生成失败，请重试。';
+                // The next request replaces its own feedback, leaving the
+                // workspace's save and conflict messages untouched.
+                if (generator) {
+                    const note = add(output, 'p', cancelled ? 'muted' : 'notice error', 'request-notice', message);
+                    note.setAttribute('role', cancelled ? 'status' : 'alert');
+                } else notice(message, !cancelled);
             }
         } finally {
             if (active() && token === round) {

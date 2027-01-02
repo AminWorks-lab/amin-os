@@ -108,7 +108,7 @@ check('已存字段只预选未锁定项，切页、取消整组、重读目录�
     await h.click('materials-reload');
     assert.ok(!h.get('default-persona-0').checked);
     assert.equal(await h.prompt(), undefined);
-    assert.match(h.notices.at(-1),/勾选/u);
+    assert.match(h.get('request-notice').textContent,/勾选/u);
     await h.click('all');
     assert.doesNotMatch(await h.prompt(),/锁定内容|纸笔与香料/u);
 });
@@ -126,7 +126,7 @@ check('发送前复读主书期间或最后一次异步核对之后切换人设�
         await h.click('generate');
         assert.equal(h.sends.length, 0);
         assert.equal(h.changes.length, 0);
-        assert.match(h.notices.at(-1), /重读/u);
+        assert.match(h.get('request-notice').textContent, /重读/u);
         assert.ok(!h.get('generate').disabled);
         await h.click('materials-reload');
         await h.click('generate');
@@ -149,7 +149,7 @@ check('世界书整本、部分、未选分开核对，未选变化不误拦，�
     assert.doesNotMatch(await h.prompt(), /可以登船|一条新资料/u);
     edit = 1;
     await h.click('generate');
-    assert.match(h.notices.at(-1), /条目已变化/u);
+    assert.match(h.get('request-notice').textContent, /条目已变化/u);
     assert.equal(h.sends.length,0);
     await h.click('materials-reload');
     const text = await h.prompt();
@@ -196,7 +196,7 @@ check('目录过长、书籍失败均可局部绕过，提交长度超限不会�
     assert.ok(!h.get('default-character-0') && h.get('default-persona-0').checked);
     await h.click('generate');
     assert.equal(h.sends.length,0);
-    assert.match(h.notices.at(-1), /取消勾选/u);
+    assert.match(h.get('request-notice').textContent, /取消勾选/u);
     await h.click('default-book-0');
     await h.click('generate');
     assert.equal(h.sends.length,1);
@@ -204,8 +204,37 @@ check('目录过长、书籍失败均可局部绕过，提交长度超限不会�
     await long.click('tab-generate');
     await long.click('generate');
     assert.equal(long.sends.length,0);
-    assert.match(long.notices.at(-1),/超过 8 万/u);
+    assert.match(long.get('request-notice').textContent,/超过 8 万/u);
     assert.ok((await long.prompt()).length > 80000);
+});
+
+check('取消、接口拒绝和再次成功各自显示本次结果，不覆盖工作区提示或残留上次报错', async t => {
+    const errors = [Object.assign(Error('已取消生成。'), { code:'DECLINED' }),
+        Object.assign(Error('接口拒绝了 reasoning 参数。'), { code:'RESPONSES_REASONING' })];
+    const h = await setup(t, { preSend() { if (errors.length) throw errors.shift(); } });
+    await h.click('open-assistant');
+    await h.click('generate');
+    const cancelled = h.get('request-notice');
+    assert.equal(cancelled.getAttribute('role'), 'status');
+    assert.ok(!cancelled.classList.contains('error'));
+    assert.match(cancelled.textContent,/未发送/u);
+    assert.ok(h.get('default-character-0').checked && h.get('default-persona-0').checked);
+    await h.click('generate');
+    assert.equal(h.get('request-notice').getAttribute('role'), 'alert');
+    assert.match(h.get('result').textContent,/reasoning/u);
+    assert.doesNotMatch(h.get('result').textContent,/取消/u);
+    assert.equal(h.sends.length, 0);
+    await h.click('tab-view');
+    assert.equal(h.get('generation').dataset.aminOffpage, 'status-tab-generate');
+    assert.doesNotMatch(h.get('home').textContent,/取消|reasoning/u);
+    await h.click('tab-generate');
+    await h.click('generate');
+    assert.match(h.get('new-preview').textContent,/天气/u);
+    assert.equal(h.get('request-notice'), null);
+    assert.doesNotMatch(h.get('result').textContent,/取消|reasoning/u);
+    assert.deepEqual(h.notices, []);
+    assert.equal(h.sends.length, 1);
+    assert.equal(h.changes.length, 0);
 });
 
 check('状态排版写入失败后下拉框与显示一并回滚', async t => {
