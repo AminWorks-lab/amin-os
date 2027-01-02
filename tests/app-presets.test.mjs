@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { catalog, contracts } from '../catalog.js';
 import { createDirectory } from '../core/directory.js';
 import { editPresets, readPresets } from '../core/app-presets.js';
-import { createStorage } from '../core/storage.js';
+import { libraryStorage } from './library-harness.mjs';
 import { openSession } from '../core/session.js';
 import { watchTavern } from '../host/tavern.js';
 
@@ -17,44 +17,8 @@ const apply = (session, library) => session.presets.apply({
     token: library.token, id: library.defaultId, revision: session.snapshot().revision,
 });
 
-// Queue complete transactions, not just individual gets. Two callers may
-// read the same version, but each writer must see the prior writer's commit.
 function harness(t) {
-    const data = new Map(), hooks = {};
-    const db = { close() {}, transaction() {
-        const reads = [], writes = new Map();
-        let aborted = false;
-        const read = (key, count = false) => {
-            const request = {};
-            const id = JSON.stringify(key);
-            reads.push(() => {
-                request.result = count ? Number(data.has(id)) : structuredClone(data.get(id));
-                request.onsuccess?.();
-            });
-            return request;
-        };
-        const store = {
-            get: read, count: key => read(key, true),
-            put(value, key) {
-                writes.set(JSON.stringify(key), structuredClone(value));
-                hooks.beforeCommit?.();
-            },
-        };
-        const tx = { objectStore: () => store, abort() { aborted = true; } };
-        queueMicrotask(() => {
-            for (const run of reads) if (!aborted) run();
-            if (aborted) return tx.onabort();
-            for (const [id, value] of writes) data.set(id, value);
-            tx.oncomplete();
-        });
-        return tx;
-    } };
-    const storage = createStorage({ factory: { open() {
-        const request = { result: db };
-        queueMicrotask(() => request.onsuccess());
-        return request;
-    } } });
-    t.after(() => storage.close());
+    const { storage, data, hooks } = libraryStorage(t);
     async function enter(key, options = {}) {
         const life = new AbortController(), reports = [];
         t.after(() => life.abort());

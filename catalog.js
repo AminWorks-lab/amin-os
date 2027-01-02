@@ -1,6 +1,6 @@
 // The directory is the one registration point. Entry modules load on demand.
-const version = '0.8.6';
-function entry(id, name, description, category, color, permissions, load, loadModel, label, extra) {
+const version = '0.8.7';
+function entry(id, name, description, category, color, permissions, load, loadModel, label, extra, loadLibrary) {
     return {
         manifest: {
             manifest: 1, api: 1, id: 'amin.' + id, name, kind: 'app', version, dataVersion: 1,
@@ -8,7 +8,7 @@ function entry(id, name, description, category, color, permissions, load, loadMo
             ...(label ? { floor: { label } } : {}), stores: [loadModel ? 'progress' : 'chat'],
             permissions, provides: [], uses: [], background: [], ...extra,
         },
-        load, loadModel,
+        load, loadModel, loadLibrary,
     };
 }
 const assistance = ['recent', 'generate', 'references', 'preferences'];
@@ -18,7 +18,7 @@ export const catalog = [
             manifest: 1, api: 1, id: 'amin.writing', name: '写作', kind: 'app', version, dataVersion: 1, category: '写作',
             description: '结合聊天拟写回复、扩写草稿，选好后填回输入框。',
             icon: 'pen', color: 'jade', surfaces: ['window', 'floor'], floor: { label: '拟写回复' },
-            stores: ['chat'], shareBackup: true, backupLibrary: true, permissions: ['input', 'protectInput', 'sources', ...assistance],
+            stores: ['chat'], shareBackup: true, backupLibrary: true, permissions: ['input', 'protectInput', 'sources', 'sharedLibrary', ...assistance],
             provides: [], uses: ['speech.speak@1'], background: ['self.saved@1'],
             automation: {
                 name: 'speech.speak@1', field: 'text', label: '保存草稿后朗读',
@@ -26,6 +26,7 @@ export const catalog = [
             },
         },
         load: () => import('./apps/writing/index.js'),
+        loadLibrary: () => import('./apps/writing/library.js'),
     },
     {
         manifest: {
@@ -41,10 +42,11 @@ export const catalog = [
             manifest: 1, api: 1, id: 'amin.status', name: '状态面板', kind: 'app', version, dataVersion: 1, category: '资料',
             description: '自定义项目和字段，记下此刻的地点、进度或余额。切换候选时查看各自的记录。',
             icon: 'status', color: 'sky', surfaces: ['window', 'floor'], floor: { label: '看状态' }, showPrevious: true,
-            stores: ['progress'], permissions: [...assistance, 'sources'], provides: [], uses: [], background: [],
+            stores: ['progress'], permissions: [...assistance, 'sources', 'sharedLibrary'], provides: [], uses: [], background: [],
         },
         load: () => import('./apps/status/index.js'),
         loadModel: () => import('./apps/status/model.js'),
+        loadLibrary: () => import('./apps/status/templates.js'),
     },
     {
         manifest: {
@@ -60,8 +62,8 @@ export const catalog = [
         [...assistance, 'batch', 'sources'], () => import('./apps/map/index.js'), () => import('./apps/map/model.js'), '看地图',
         { locationSource: true, shortcutTargets: ['travel'] }),
     entry('effects', '能力面板', '整理能力，选择使用者和对象，管理生效、暂停与到期。', '资料', 'lilac',
-        ['sources', 'bookLibrary', 'generate', 'preferences', 'batch', 'references'], () => import('./apps/effects/index.js'), () => import('./apps/effects/model.js'), '看能力',
-        { namePicker: true, checkConsumer: true }),
+        ['sources', 'bookLibrary', 'generate', 'preferences', 'sharedLibrary', 'batch', 'references'], () => import('./apps/effects/index.js'), () => import('./apps/effects/model.js'), '看能力',
+        { namePicker: true, checkConsumer: true, sharedDesktop: true, libraryMiB: 32 }, () => import('./apps/effects/library.js')),
     entry('characters', '人物卡', '整理人物经历、外观和近况，按需引用已保存的设定。', '资料', 'rose',
         [...assistance, 'batch', 'people'], () => import('./apps/characters/index.js'), () => import('./apps/characters/model.js'), '看人物',
         { nameSource: true, shortcutSource: 'person', journalSource: 'person' }),
@@ -90,8 +92,8 @@ export const catalog = [
     entry('linkage', '剧情联动', '正文完成后核对变化建议，按来源逐项采纳，一次保存或撤销。', '工具', 'aqua',
         ['analysis', 'batch', 'generate', 'timeline', 'preferences', 'references', 'sources', 'rangePresets'], () => import('./apps/linkage/index.js')),
     entry('dice', '骰子与检定', '可选的掷骰、检定与规则结算。结果可附到输入框。', '规则', 'rose',
-        ['input', 'recent', 'preferences', 'batch', 'timeline', 'references'], () => import('./apps/dice/index.js'),
-        () => import('./apps/dice/model.js'), '掷骰', { preservesInputs: true, shortcutTargets: ['check'] }),
+        ['input', 'recent', 'preferences', 'sharedLibrary', 'batch', 'timeline', 'references'], () => import('./apps/dice/index.js'),
+        () => import('./apps/dice/model.js'), '掷骰', { preservesInputs: true, shortcutTargets: ['check'] }, () => import('./apps/dice/model.js')),
     entry('extensions', '扩展工坊', '在当前聊天试装本地声明式小应用，管理保留的数据。', '工具', 'sand',
         [], () => import('./apps/extensions/index.js')),
 ];

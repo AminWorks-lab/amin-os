@@ -14,7 +14,7 @@ export function initialize() {
     installed = startPlatform({ document, getContext, preview, channel, storage: createStorage({ name }),
         surface: globalThis.__TAURITAVERN__?.api?.chatSurface });
     globalThis.AminOSPlatform = Object.freeze({
-        version: '0.8.6', open: installed.open, close: installed.close, openApp: installed.openApp,
+        version: '0.8.7', open: installed.open, close: installed.close, openApp: installed.openApp,
     });
     return installed;
 }

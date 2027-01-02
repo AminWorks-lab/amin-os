@@ -1,6 +1,7 @@
+import { presetPanel } from './presets.js';
 import { controls } from './controls.js';
 import { normalizeConfig } from './engine.js';
-import { actionText, loadPresets, makeRoll, replay, rollName, savePreset } from './model.js';
+import { actionText, loadPresets, makeRoll, replay, rollName } from './model.js';
 import { append, undoAppend, checkMessage } from './draft.js';
 import { actionPanel } from './actions.js';
 import { checkConfig } from './settlement.js';
@@ -71,7 +72,7 @@ function characterModifier(parent, ui, number, modifier) {
 
 function configuration(parent, ui, options, roll) {
     const { add, button, field, fold, say, live } = ui;
-    const { value, preferences, newId, confirm } = options;
+    const { value } = options;
     const quick = add(parent, 'div', 'row');
     add(quick, 'strong', '', '单掷');
     for (const sides of [4, 6, 8, 10, 12, 20, 100]) {
@@ -79,6 +80,7 @@ function configuration(parent, ui, options, roll) {
         shortcut.title = '单独掷一枚 ' + sides + ' 面骰并保存';
     }
     const panel = add(parent, 'div', 'panel stack');
+    const picker = (options.preferences || options.sharedLibrary) && add(panel, 'div', 'stack');
     const top = add(panel, 'div', 'pair');
     const mode = field(top, 'mode', '规则', 'generic', [['generic','通用公式'], ['dnd','D20'], ['coc','CoC 7']]);
     const batch = field(top, 'batch', '次数', '1');
@@ -146,83 +148,8 @@ function configuration(parent, ui, options, roll) {
             '。D20 默认不换算，CoC 7 默认作为技能值。请核对规则和数值后再掷骰。', 'check-origin');
     } else set(value.rolls.at(-1)?.settings || { formula: '1d6' });
     button(panel, 'roll', options.save ? '掷骰并保存' : '掷骰', () => roll(config()), 'primary');
-    if (preferences) {
-        const prefs = fold(panel, 'presets', '本聊天预设');
-        const name = field(prefs, 'preset-name', '预设名', '');
-        name.maxLength = 60;
-        const list = add(prefs, 'div', 'stack');
-        let entries, version, selected, busy = false;
-        const update = button(prefs, 'update-preset', '更新选中预设', async () => {
-            if (busy || !selected) return;
-            const entry = selected, title = name.value.trim(), before = version;
-            const settings = normalizeConfig(config());
-            const next = entries.map(row => row === entry ? { ...row, name: title, settings } : row);
-            loadPresets({ presets: next });
-            const yes = await confirm({ title: '更新“' + entry.name + '”？',
-                description: '按表单中的当前设置保存为“' + title + '”，固定历史不受影响。',
-                accept: '更新预设', signal: options.signal });
-            if (!yes || !live()) return;
-            if (version !== before || selected !== entry || title !== name.value.trim() ||
-                JSON.stringify(settings) !== JSON.stringify(normalizeConfig(config())))
-                throw Error('预设或表单已变化，请重新核对。');
-            await save(next);
-        });
-        update.hidden = true;
-        function load() {
-            const stored = preferences.read();
-            entries = loadPresets(stored.value);
-            version = stored.version;
-            draw();
-        }
-        async function save(next) {
-            if (busy) return;
-            busy = true;
-            try {
-                const current = preferences.read();
-                loadPresets(current.value);
-                if (current.version !== version && JSON.stringify(current.value?.presets || []) !== JSON.stringify(entries)) {
-                    throw Error('预设已变化，请重新打开核对。');
-                }
-                const saved = await preferences.write({ ...current.value, presets: next }, current.version);
-                if (!live()) return;
-                entries = next;
-                version = saved.version;
-                name.value = '';
-                selected = undefined;
-                update.hidden = true;
-                draw();
-                say('本聊天预设已保存，没有掷骰。');
-            } finally { busy = false; }
-        }
-        function draw() {
-            list.replaceChildren();
-            for (const [i, entry] of entries.entries()) {
-                const row = add(list, 'div', 'row');
-                button(row, 'load-' + i, entry.name, () => {
-                    set(entry.settings);
-                    selected = entry;
-                    name.value = entry.name;
-                    update.textContent = '更新“' + entry.name + '”';
-                    update.hidden = false;
-                    say('已填入预设，按“掷骰”后才会产生结果。');
-                }, 'stretch');
-                button(row, 'remove-preset-' + i, '删除', async () => {
-                    const before = version;
-                    if (!await confirm({ title: '删除“' + entry.name + '”？',
-                        description: '固定历史中的骰点不受影响。', accept: '删除预设', dangerous: true })) return;
-                    if (live() && version === before) await save(entries.filter(p => p.id !== entry.id));
-                }, 'quiet');
-            }
-        }
-        try {
-            load();
-            button(prefs, 'save-preset', '保存当前设置为预设', () =>
-                save(savePreset(entries, name.value, config(), newId)));
-        } catch (error) {
-            add(prefs, 'p', 'notice error', error.message);
-        }
-    }
-    return { config, set, roll, stamp };
+    const closePresets = picker && presetPanel(panel, picker, ui, options, { config, set, stamp });
+    return { config, set, roll, stamp, closePresets };
 }
 
 export function mountEditor(root, options) {
@@ -468,5 +395,5 @@ export function mountEditor(root, options) {
     draw();
     locating = false;
     focusBox?.scrollIntoView?.({ block: 'center' });
-    return ui.dispose;
+    return () => { editor?.closePresets?.(); ui.dispose(); };
 }

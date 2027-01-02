@@ -1,5 +1,6 @@
 import { activation, advance, describe, hasCheck, launch, maintain, pending, preview, state, summary, title } from './model.js';
 import { creationTools, modes, originalRuleButton } from './library-view.js';
+import { launchChoices } from './shared.js';
 
 function pickPerson(ui, parent, input, key) {
     const refs = ui.references;
@@ -83,6 +84,8 @@ export function launchForm(ui, skill) {
     const { page, panel, field, add, note, button, batch, value, newId, ask, commit } = ui;
     const box = panel(page);
     add(box, 'strong', '发动 · ' + skill.name);
+    if (ui.library.available) note(box, ui.library.source(skill) === 'shared'
+        ? '共用能力 · 只在本聊天当前候选生效。' : '本聊天专用能力');
     note(box, '确认只会生成当前候选的效果草稿，不发送消息。' +
         (skill.duration ? ' 时限 ' + skill.duration + ' 分钟。' : '') +
         (skill.policy === 'stack' ? ' 同范围叠层，上限 ' + skill.cap + '。' : skill.policy === 'refresh' ? ' 同范围刷新。' : ' 独立记录。'));
@@ -177,6 +180,7 @@ export function launchForm(ui, skill) {
     note(box, '已核对剧情分钟 · ' + (value.clock ?? '未知，请先到生效记录核对再使用时限或周期。'));
     button(box, '预览发动', 'activate', async () => {
         const verify = ui.guard();
+        if (ui.library.source(skill) === 'shared') await ui.verifySkill(skill);
         await verifyChecks();
         verify();
         const use = { ...form.read(), mode: mode.value, target: mode.value === 'direct' ? '' : target.value.trim() };
@@ -192,6 +196,7 @@ export function launchForm(ui, skill) {
                 (cycle.scale ? ' · 按层数放大' : '')];
         if (await ask('确认发动？', '请核对使用者、范围和解除条件。', lines.filter(Boolean).join('\n'), '确认发动')) {
             await verifyChecks();
+            if (ui.library.source(skill) === 'shared') await ui.verifySkill(skill);
             verify();
             readCycle();
             commit(next);
@@ -245,15 +250,17 @@ function clockForm(ui) {
 }
 
 function quickLaunch(ui) {
-    const { page, prefs, line, field, button, launch, add } = ui;
-    const available = prefs.skills.filter(s => !s.hidden && !s.deleted);
+    const { page, library, line, field, button, launch, add } = ui;
+    const prefs = library.all;
+    const available = launchChoices(library, prefs);
     if (!available.length) {
         creationTools(ui, line(page));
         return;
     }
     const row = line(page);
     const groups = new Map(prefs.groups.map(g => [g.id, g.name]));
-    const title = skill => [skill.icon + ' ' + skill.name, groups.get(skill.group)].filter(Boolean).join(' · ');
+    const title = skill => [skill.icon + ' ' + skill.name, groups.get(skill.group),
+        library.available && (library.source(skill)==='shared'?'共用':'本聊天')].filter(Boolean).join(' · ');
     if (available.length <= 3 && available.every(s => title(s).length <= 18) &&
         new Set(available.map(title)).size === available.length) {
         add(row, 'strong', '发动能力');
@@ -323,10 +330,12 @@ export function renderEffects(ui) {
 }
 
 export function promptPage(ui) {
-    const { page, prefs, value, saved, note, field, button, savePrefs, add } = ui;
+    const { page, value, saved, note, field, button, savePrefs, add } = ui;
+    const prefs = ui.library.local;
     const enabled = field(page, '向正文提供已勾选的生效提醒', 'enabled', prefs.enabled, 'check');
     const limit = field(page, '提醒总字符上限 · 1 到 20000', 'limit', prefs.limit);
-    button(page, '保存提醒偏好', 'save-prefs', () => savePrefs({ ...prefs, enabled: enabled.checked, limit: limit.value }, promptPage));
+    button(page, '保存提醒偏好', 'save-prefs', () => savePrefs({ ...prefs, enabled: enabled.checked, limit: limit.value }, promptPage,
+        '已保存本聊天的提醒偏好。','local'));
     note(page, '以下按已保存的开关和长度限制预览。正文还需平台授权，只使用已保存进度，暂停、解除和到期记录不提供。');
     function show(data, label) {
         const result = preview(data, prefs);

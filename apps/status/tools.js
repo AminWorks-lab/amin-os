@@ -1,10 +1,9 @@
-import { describe, summary } from './model.js';
-import { applyTemplate, exportRule, exportTemplate, importRule, importTemplate, namedTemplate } from './templates.js';
+import { exportRule, importRule } from './templates.js';
+import { mountLibrary } from './library.js';
 import { mountAssistant } from './assistant.js';
 
 export function mountTools(ctx) {
-    const { root, add, button, bind, data, save, preferences, active, confirm, saved,
-        value, revision, newId, apply, notice } = ctx;
+    const { root, add, notice } = ctx;
     function section(title, id, parent = root) {
         const node = add(parent, 'details', 'panel', id);
         add(node, 'summary', '', '', title);
@@ -36,80 +35,11 @@ export function mountTools(ctx) {
         notice('已选中内容，可使用系统复制。');
     }
     const ui = { ...ctx, section, control, check, show, selectText };
-    const templates = section('状态模板', 'templates');
-    add(templates, 'p', 'muted', '', '从已保存进度制作，包含各项当前值。跨聊天时，复制导出的 JSON 到新聊天导入。');
-    show(templates, '已保存 · ' + summary(saved), 'saved-summary');
-    const name = control(templates, '模板名称', 'template-name');
-    name.maxLength = 60;
-    const library = add(templates, 'div', 'stack');
-    async function store(template) {
-        if (data.templates.some(item => item.name === template.name)) throw Error('已有同名模板，请另取名称。');
-        await save({ templates: [...data.templates, template] });
-        if (!active()) return;
-        name.value = '';
-        render(template);
-        notice(preferences ? '模板已保存到本聊天。' : '仅本次打开可用，请导出模板。');
-    }
-    button(templates, '从已保存进度新建', 'template-save', () => store(namedTemplate(name.value, saved)));
-    const transfer = control(templates, '模板 JSON · 仅含模板名称和状态数据', 'template-json', 'textarea');
-    button(templates, '预览并导入', 'template-import', async () => {
-        const source = transfer.value, item = importTemplate(source);
-        if (name.value.trim()) item.name = name.value.trim();
-        const template = namedTemplate(item.name, item.data);
-        const ok = await confirm({ title: '导入“' + template.name + '”？',
-            description: '仅加入模板库，不改变当前进度。', preview: describe(template.data), accept: '导入模板' });
-        if (ok && active() && transfer.value === source) await store(template);
-    });
-    function render(selected = data.templates[0]) {
-        library.replaceChildren();
-        if (!selected) return;
-        const picker = control(library, '已存模板', 'template-select', 'select',
-            data.templates.map((item, i) => [String(i), item.name]));
-        picker.value = String(data.templates.indexOf(selected));
-        bind(picker, 'onchange', () => render(data.templates[Number(picker.value)]));
-        show(library, describe(selected.data), 'template-preview');
-        const row = add(library, 'div', 'row');
-        for (const mode of ['fill', 'replace']) {
-            const replace = mode === 'replace';
-            button(row, replace ? '整份替换' : '只补缺项', 'template-' + mode, async () => {
-                const was = revision();
-                const result = applyTemplate(value, selected.data, mode, newId);
-                if (JSON.stringify(result) === JSON.stringify(value)) return notice('没有缺少的项目。');
-                const ok = await confirm({ title: '应用“' + selected.name + '”到草稿？',
-                    description: replace ? '重建所有分组与字段。原有引用和锁定不会转移。' : '按分组名和字段名补缺，保留已有值。',
-                    preview: '当前\n' + describe(value) + '\n\n应用后\n' + describe(result), dangerous: replace, accept: '应用到草稿' });
-                if (!ok || !active() || !library.contains(picker)) return;
-                if (was !== revision()) throw Error('草稿已经变化，请重新预览。');
-                apply(result);
-            });
-        }
-        if (saved.groups.length) button(row, '用已存进度更新此模板', 'template-update', async () => {
-            const replacement = namedTemplate(selected.name, saved);
-            const ok = await confirm({ title: '更新模板“' + selected.name + '”？',
-                description: '仅替换本聊天中的这份模板。未保存的编辑不会带入。',
-                preview: '原模板\n' + describe(selected.data) + '\n\n新模板\n' + describe(saved),
-                accept: '更新模板', dangerous: true });
-            if (!ok || !active() || !library.contains(picker) || !data.templates.includes(selected)) return;
-            await save({ templates: data.templates.map(item => item === selected ? replacement : item) });
-            if (active()) render(replacement);
-        });
-        button(row, '导出 JSON', 'template-export', () => {
-            transfer.value = exportTemplate(selected);
-            selectText(transfer);
-        });
-        button(row, '删除模板', 'template-delete', async () => {
-            const ok = await confirm({ title: '删除“' + selected.name + '”？', description: '不影响已应用的进度。',
-                accept: '删除模板', dangerous: true });
-            if (!ok || !active() || !library.contains(picker)) return;
-            await save({ templates: data.templates.filter(item => item !== selected) });
-            if (active()) render();
-        }, 'danger-text');
-    }
-    render();
+    const openTemplates = mountLibrary(ui);
     const rulesRoot = section('生成和更新规则', 'rules');
     const assistant = mountAssistant(ui);
     mountRules({ ...ui, root: rulesRoot, invalidate: assistant.invalidate, renderRoles: assistant.renderRoles });
-    return assistant;
+    return { ...assistant, openTemplates };
 }
 
 function mountRules({ root, add, button, control, check, show, confirm, data, save, active, invalidate, renderRoles, selectText, bind, notice }) {

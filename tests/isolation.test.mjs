@@ -39,7 +39,7 @@ function harness() {
         },
     };
     h.directory = createDirectory([{
-        manifest: writer.manifest,
+        manifest: writer.manifest, loadLibrary: writer.loadLibrary,
         async load() {
             loaded.push(W);
             return { activate(context) {

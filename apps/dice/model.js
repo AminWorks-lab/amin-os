@@ -135,22 +135,34 @@ export function mapText(value) {
     return structuredClone(value);
 }
 
-export function loadPresets(value) {
-    if (value == null) return [];
-    if ((!shape(value, ['presets']) && !shape(value,['presets','links'])) ||
-        !Array.isArray(value.presets) || value.presets.length > LIMITS.presets) {
-        throw Error('本聊天的骰子预设格式无效，原预设已保留。');
-    }
-    if ('links' in value && (!Array.isArray(value.links) || !value.links.every(validLink) ||
-        new Set(value.links.map(r => r.id)).size !== value.links.length)) throw Error('已发消息的关联记录不完整。');
+function validateDefinitions(presets) {
+    if (!Array.isArray(presets) || presets.length > LIMITS.presets ||
+        Object.keys(presets).length !== presets.length)
+        throw Error('骰子预设格式无效或超过 ' + LIMITS.presets + ' 份。');
     const ids = new Set(), names = new Set();
-    for (const row of value.presets) {
+    for (const row of presets) {
         if (!shape(row, ['id','name','settings']) || !validId(row.id) || !text(row.name,60) ||
             ids.has(row.id) || names.has(row.name.trim())) throw Error('骰子预设名称或编号无效。');
         ids.add(row.id);
         names.add(row.name.trim());
         checkConfig(row.settings);
     }
+}
+
+// Shared storage has no slot for the message fingerprints kept by this chat.
+export function validateSharedLibrary(value) {
+    if (!shape(value, ['presets'])) throw Error('共用骰子库只能包含命名预设。');
+    validateDefinitions(value.presets);
+    return true;
+}
+
+export function loadPresets(value) {
+    if (value == null) return [];
+    if (!shape(value, ['presets']) && !shape(value,['presets','links']))
+        throw Error('本聊天的骰子预设格式无效，原预设已保留。');
+    if ('links' in value && (!Array.isArray(value.links) || !value.links.every(validLink) ||
+        new Set(value.links.map(r => r.id)).size !== value.links.length)) throw Error('已发消息的关联记录不完整。');
+    validateDefinitions(value.presets);
     return structuredClone(value.presets);
 }
 
@@ -158,6 +170,6 @@ export function savePreset(presets, name, config, newId) {
     const title = name.trim();
     if (!text(title, 60)) throw Error('请输入 1 至 60 字的预设名。');
     if (presets.some(item => item.name.trim() === title)) throw Error('已有同名预设，请换个名称。');
-    if (presets.length >= LIMITS.presets) throw Error('本聊天最多保存 ' + LIMITS.presets + ' 份骰子预设。');
+    if (presets.length >= LIMITS.presets) throw Error('每个预设库最多保存 ' + LIMITS.presets + ' 份骰子预设。');
     return loadPresets({ presets: [...presets, { id: newId(), name: title, settings: normalizeConfig(config) }] });
 }

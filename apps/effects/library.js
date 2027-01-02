@@ -89,6 +89,17 @@ export function validatePreferences(prefs) {
     return true;
 }
 
+// Preferences and active records must never be accepted as an account library.
+export function validateSharedLibrary(value) {
+    shape(value, 'groups skills');
+    validatePreferences({ ...defaults(), ...value });
+    const sources = value.skills.map(s => s.sourceId).filter(Boolean);
+    requireValue(new Set(sources).size === sources.length, '共用能力库含重复的世界书条目。');
+    requireValue(new TextEncoder().encode(JSON.stringify(value)).length <= 32 * 1024 * 1024,
+        '共用能力库超过 32 MiB，请减少条目或缩短原文。');
+    return true;
+}
+
 export function removeGroup(prefs, key) {
     return { ...prefs, groups: prefs.groups.filter(g => g.id !== key),
         skills: prefs.skills.map(s => s.group === key ? { ...s, group: '' } : s) };

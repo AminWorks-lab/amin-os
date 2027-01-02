@@ -1,4 +1,4 @@
-import { defaults, validatePreferences } from './library.js';
+import { libraries } from './shared.js';
 import { renderLibrary } from './library-view.js';
 import { renderEffects, launchForm, promptPage } from './records-view.js';
 import { tiles } from './model.js';
@@ -8,9 +8,9 @@ export function mountEditor(root, options) {
     if (signal?.aborted) return () => {};
     const doc = root.ownerDocument, controller = new AbortController();
     let closed = false, writing = false, pageVersion = 0, dirty = false, revision = 0;
-    const stored = readOnly ? null : preferences?.read();
-    let prefs = structuredClone(stored?.value ?? defaults()), version = stored?.version ?? 0;
-    validatePreferences(prefs);
+    const newId = options.newId ?? (() => crypto.randomUUID());
+    const library = libraries({ ...options, newId }, controller.signal);
+    let rendering, loading = 0;
 
     function add(parent, tag, content = '', classes = '', key = '') {
         const el = doc.createElement(tag);
@@ -58,12 +58,16 @@ export function mountEditor(root, options) {
         return el;
     }
     function field(parent, label, key, initial = '', type = 'input', update) {
-        const tick = type === 'check', choices = Array.isArray(type);
+        const tick = type === 'check', choices = Array.isArray(type), search = type === 'search';
         const wrap = add(parent, 'label', '', tick ? 'check' : 'field');
-        if (!tick) add(wrap, 'span', label);
-        const el = add(wrap, choices ? 'select' : tick ? 'input' : type, '', '', key);
+        if (!tick && !search) add(wrap, 'span', label);
+        const el = add(wrap, choices ? 'select' : tick || search ? 'input' : type, '', '', key);
         if (choices) {
             for (const [v, title] of type) add(el, 'option', title).value = v;
+        } else if (search) {
+            el.type = 'search';
+            el.placeholder = label;
+            el.setAttribute?.('aria-label', label);
         } else if (tick || type === 'input') el.type = tick ? 'checkbox' : 'text';
         if (tick) {
             el.checked = initial;
@@ -91,6 +95,7 @@ export function mountEditor(root, options) {
     function show(render) {
         if (!active()) return;
         pageVersion++;
+        rendering = render;
         dirty = false;
         page.replaceChildren();
         if (!readOnly) {
@@ -102,17 +107,22 @@ export function mountEditor(root, options) {
         }
         render(ui);
     }
-    async function savePrefs(next, render = renderLibrary, message = '能力库与偏好已单独保存。') {
-        validatePreferences(next);
+    async function savePrefs(next, render = renderLibrary, message, area = library.target, switchTo) {
+        if (!active() || writing || readOnly) return;
+        options.assertActive?.();
         writing = true;
         page.inert = true;
         try {
-            const result = preferences ? await preferences.write(structuredClone(next), version) : { version };
+            await library.write(next,area);
             if (!active()) return;
-            prefs = next;
-            version = result.version;
+            if (switchTo) {
+                library.scope = switchTo;
+                library.clearFilters();
+            }
             show(render);
-            notice(preferences ? message : '未提供偏好存储，能力库仅本次打开可用，请导出备份。', !preferences);
+            if (area === 'shared') notice(message || '共用库已保存，同账号的聊天均可使用。');
+            else notice(preferences ? message || '本聊天的能力库与偏好已单独保存。' :
+                '未提供偏好存储，能力库仅本次打开可用，请导出备份。', !preferences);
         } finally {
             writing = false;
             page.inert = false;
@@ -126,20 +136,68 @@ export function mountEditor(root, options) {
         notice('效果草稿已更新，请保存当前候选。');
     }
     const focus = options.focusId;
-    const visible = focus && tiles(value,prefs).some(row => row.id === focus);
+    let visible, locating = true;
     function locate(card, id) {
-        if (pageVersion !== 1 || !visible || focus !== id) return;
+        if (!locating || !visible || focus !== id) return;
         add(card,'span','已定位','badge','focused');
         queueMicrotask(() => {
             if (active() && page.contains(card)) card.scrollIntoView?.({ block: 'center' });
         });
     }
+    function initial() {
+        visible = focus && tiles(value,library.all).some(row => row.id === focus);
+        if (focus && !visible) notice('条目已变化或不可见，已打开生效记录。');
+        show(!readOnly && visible && (focus === 'effects:library' || focus.startsWith('skill:')) ? renderLibrary : renderEffects);
+        locating = false;
+    }
+    async function reload(start = false, nextScope = library.ready ? library.scope : 'all') {
+        const attempt = ++loading;
+        const valid = () => active() && attempt === loading && !writing && !dirty;
+        const check = guard();
+        try {
+            await library.load(() => {
+                if (!valid()) throw Error('编辑内容已变化，请重新读取。');
+                if (!start) check();
+                options.assertActive?.();
+            });
+            if (start) initial();
+            else {
+                library.scope = nextScope;
+                show(renderLibrary);
+            }
+        } catch (error) {
+            if (!valid()) return;
+            if (start) {
+                library.scope = 'local';
+                initial();
+            }
+            notice(error.message || '共用库读取失败，请重试。',true);
+        }
+    }
+    function scope(key) {
+        if (writing || dirty || key === library.scope && rendering === renderLibrary) return;
+        if (key !== 'local' && !library.ready) return reload(false,key);
+        loading++;
+        library.scope = key;
+        show(renderLibrary);
+    }
+    async function verifySkill(skill) {
+        if (library.source(skill) !== 'shared') return;
+        const verify = guard();
+        await library.verify(skill,verify);
+        verify();
+        options.assertActive?.();
+    }
     const ui = { page, value, host, readOnly, add, panel, line, note, details, field, button, go, show, locate,
-        references: options.references, floor: options.floor, assertActive: options.assertActive, libraryFilters: {},
+        references: options.references, floor: options.floor, assertActive: options.assertActive, library, reload, scope,
+        get libraryFilters() { return library.filters; },
         refreshForChecks: options.refreshForChecks, related: options.related,
-        ask, guard, savePrefs, commit, notice, get prefs() { return prefs; }, mark(value = true) { dirty = value; revision++; },
-        signal: controller.signal, newId: options.newId ?? (() => crypto.randomUUID()), batch: options.batch,
-        launch: skill => go(current => launchForm(current, skill)), saved: options.saved };
+        ask, guard, savePrefs, commit, notice, get prefs() { return library.prefs(); }, mark(value = true) { dirty = value; revision++; },
+        signal: controller.signal, newId, newLibraryId: () => library.id(), batch: options.batch, verifySkill,
+        launch: async skill => {
+            if (library.source(skill) === 'shared') await verifySkill(skill);
+            return go(current => launchForm(current, skill));
+        }, saved: options.saved };
     function close() {
         if (closed) return;
         closed = true;
@@ -148,7 +206,10 @@ export function mountEditor(root, options) {
         page.remove();
     }
     signal?.addEventListener('abort', close, { once: true });
-    if (focus && !visible) notice('条目已变化或不可见，已打开生效记录。');
-    show(!readOnly && visible && (focus === 'effects:library' || focus.startsWith('skill:')) ? renderLibrary : renderEffects);
+    if (library.available) {
+        note(page,'正在读取共用能力库…','shared-loading');
+        button(page,'先用本聊天库','scope-local',()=>scope('local'),'quiet');
+        void reload(true);
+    } else initial();
     return close;
 }

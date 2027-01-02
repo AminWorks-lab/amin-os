@@ -13,7 +13,7 @@ const observations = new WeakMap();
 // A session belongs to exactly one load of one chat. Even a return to the same
 // chat gets a new signal and new service instances. Only plain drafts can outlive it.
 export async function openSession({ scope, directory, contracts, storage, signal, drafts,
-    confirm, bindServices, changed, report, committed, openApp, sessions = new Map(), clearAudio, firstLoad = true }) {
+    confirm, bindServices, changed, report, committed, sharedChanged, openApp, sessions = new Map(), clearAudio, firstLoad = true }) {
     const { key } = scope;
     const guard = () => { checkLive(signal); scope.assertActive(); };
     guard();
@@ -305,14 +305,36 @@ export async function openSession({ scope, directory, contracts, storage, signal
     }
 
     const account = scope.accountKey;
-    function settingsLibrary(namespace, active, parent) {
-        if (!account || !storage.readLibrary || !storage.writeLibrary) return undefined;
-        async function run(caller, task) {
+    const libraryAccess = !!(typeof account === 'string' && account.trim() && storage.readLibrary && storage.writeLibrary);
+    let desktopEpoch = 0;
+    function externalLibraryChange(owner) {
+        if (!libraryAccess || signal.aborted || !state.apps[owner]?.enabled || retiring.has(owner) ||
+            !directory.compatible(state, owner)) return false;
+        const m = directory.get(owner).manifest;
+        if (!m.permissions.includes('sharedLibrary')) return false;
+        if (m.sharedDesktop) desktopEpoch++;
+        if (runtimes.has(owner)) report?.({ text: m.name + '的共用库已在其他窗口更新，请重读或重新打开后查看。' });
+        return !!m.sharedDesktop;
+    }
+    // Shared definitions use a separate account record and a per-app schema.
+    // They never enter the chat preferences, progress graph or AI grant.
+    function settingsLibrary(namespace, active, parent, registration) {
+        if (!libraryAccess) return undefined;
+        const binding = registration && Object.freeze({
+            key, owner: namespace, instance: access(namespace), limit: registration.manifest.libraryMiB ?? 8,
+        });
+        async function validator() {
+            const { validateSharedLibrary } = await registration.loadLibrary();
+            ensure(typeof validateSharedLibrary === 'function', 'BAD_LIBRARY', '应用缺少共用库校验器。');
+            return value => ensure(validateSharedLibrary(value) !== false, 'BAD_LIBRARY', '共用库格式异常，原资料已保留。');
+        }
+        async function run(caller, task, check) {
             const control = new AbortController();
             const detach = [connect(parent, control), connect(caller, control)];
             const ready = () => {
                 active();
                 checkLive(control.signal);
+                check?.();
             };
             try {
                 ready();
@@ -322,17 +344,32 @@ export async function openSession({ scope, directory, contracts, storage, signal
             } finally { for (const unbind of detach) unbind(); }
         }
         return Object.freeze({
-            read: caller => run(caller, signal => storage.readLibrary(account, namespace, signal)),
-            write(value, version, caller) {
+            read: (caller, check) => run(caller, async (signal, ready) => {
+                const item = await storage.readLibrary(account, namespace, signal, binding);
+                ready();
+                if (binding && item.value !== null) (await validator())(item.value);
+                return item;
+            }, check),
+            write(value, version, caller, check) {
                 return run(caller, async (signal, ready) => {
                     const next = { value: structuredClone(value), version: uniqueId() };
+                    const validate = binding && await validator();
+                    if (validate) {
+                        ready();
+                        validate(next.value);
+                    }
                     // A settings template may be the first write in a fresh
                     // profile, before there is any app or chat record.
                     await scope.ensureProfile?.();
                     ready();
-                    await storage.writeLibrary(account, namespace, version, next, ready, signal);
+                    await storage.writeLibrary(account, namespace, version, next, ready, signal, binding, validate);
+                    if (binding) {
+                        if (registration.manifest.sharedDesktop) desktopEpoch++;
+                        try { sharedChanged?.(account, namespace, next.version, registration.manifest.sharedDesktop); }
+                        catch { /* a display refresh cannot invalidate a committed write */ }
+                    }
                     return { version: next.version };
-                });
+                }, check);
             },
             confirm: ({ signal, title, description, preview, accept, dangerous }) =>
                 run(signal, scopeSignal => untilAborted(confirm({
@@ -584,23 +621,52 @@ export async function openSession({ scope, directory, contracts, storage, signal
         const time = frame.entries.get(clock);
         return { entries: frame.entries, now: time?.model.minutes?.(time.value) };
     }
+    function onDesktop(m) {
+        return state.progress?.owners?.[m.id] || state.preferences?.[m.id] || (libraryAccess && m.sharedDesktop);
+    }
+    const unavailableLibraries = new Set();
+    async function desktopPreferences(id, model, caller, check) {
+        const prefs = structuredClone(state.preferences?.[id]?.value ?? null);
+        const pkg = directory.get(id);
+        if (!pkg.manifest.sharedDesktop || !libraryAccess || !model.desktopPreferences) return prefs ?? {};
+        const source = settingsLibrary(id, check, signal, pkg);
+        let shared;
+        try {
+            shared = await source.read(caller);
+            unavailableLibraries.delete(id);
+        } catch (error) {
+            check();
+            if (error?.code === 'EXPIRED') throw error;
+            // Keep unrelated tiles and local results usable. No empty record
+            // is ever written back if the account library cannot be decoded.
+            if (!unavailableLibraries.has(id)) {
+                unavailableLibraries.add(id);
+                report?.({ text: pkg.manifest.name + '的共用库暂时无法读取，桌面只显示该应用的本聊天资料。' });
+            }
+            return model.desktopPreferences(prefs, null);
+        }
+        check();
+        return model.desktopPreferences(prefs, shared.value);
+    }
     async function search(query, caller = signal) {
         const needle = String(query).trim().toLocaleLowerCase();
         ensure(needle && needle.length <= 200, 'SEARCH', '请填写 1 至 200 字的搜索词。');
-        const list = participants(m => state.progress?.owners?.[m.id] || state.preferences?.[m.id]);
+        const list = participants(onDesktop);
         if (!list.length) return [];
-        const base = state.token;
+        const base = state.token, epoch = desktopEpoch;
         const check = () => {
             guard();
             checkLive(caller);
-            ensure(base === state.token && !list.some(m => retiring.has(m.id)), 'EXPIRED', '资料或应用已更新，请再搜索一次。');
+            ensure(base === state.token && epoch === desktopEpoch && !list.some(m => retiring.has(m.id)),
+                'EXPIRED', '资料或应用已更新，请再搜索一次。');
         };
         const frame = await desktopFrame(list, check, base);
         check();
         const results = [];
         for (const { id, name } of list) {
             const { model, value } = frame.entries.get(id);
-            const prefs = structuredClone(state.preferences?.[id]?.value ?? {});
+            const prefs = await desktopPreferences(id, model, caller, check);
+            check();
             const rows = model.searchEntries?.(value, prefs, frame.now) ?? model.references?.(value, prefs, 'tool', frame.now) ?? [];
             for (const row of rows) {
                 if (![name, row.title, row.text].some(s => s.toLocaleLowerCase().includes(needle))) continue;
@@ -615,25 +681,27 @@ export async function openSession({ scope, directory, contracts, storage, signal
     }
     async function tileData(request, caller = signal) {
         guard();
-        const base = state.token;
+        const base = state.token, epoch = desktopEpoch;
         const choose = request?.pick;
         const requested = choose ? [] : (request?.tiles ?? []).slice(0, 6);
         const granted = (id, row) => requested.some(item => item.id === id && item.key === row) &&
             Array.isArray(state.appearance?.live) && state.appearance.live.some(item => item.id === id && item.key === row);
-        const list = participants(m => (state.progress?.owners?.[m.id] || state.preferences?.[m.id]) &&
+        const list = participants(m => onDesktop(m) &&
             (choose ? choose === m.id : requested.some(item => item.id === m.id && granted(item.id, item.key))));
         if (!list.length) return [];
         const active = () => {
             guard();
             checkLive(caller);
-            ensure(base === state.token && !list.some(m => retiring.has(m.id)), 'EXPIRED', '资料已更新，请重新加载本页。');
+            ensure(base === state.token && epoch === desktopEpoch && !list.some(m => retiring.has(m.id)),
+                'EXPIRED', '资料已更新，请重新加载本页。');
         };
         const frame = await desktopFrame(list, active, base);
         active();
         const result = [];
         for (const { id } of list) {
             const { model, value } = frame.entries.get(id);
-            const prefs = structuredClone(state.preferences?.[id]?.value ?? {});
+            const prefs = await desktopPreferences(id, model, caller, active);
+            active();
             const rows = model.tiles?.(value, prefs, frame.now) ?? model.references?.(value, prefs, 'tool', frame.now) ?? [];
             for (const row of rows) {
                 if (!row.id || !choose && !granted(id, row.id)) continue;
@@ -1214,6 +1282,10 @@ export async function openSession({ scope, directory, contracts, storage, signal
                 active();
                 ensure(!retiring.has(id), 'EXPIRED', '应用正在停用。');
             }, control.signal) : undefined,
+            sharedLibrary: m.permissions.includes('sharedLibrary') ? settingsLibrary(id, () => {
+                active();
+                ensure(!retiring.has(id), 'EXPIRED', '应用正在停用。');
+            }, control.signal, directory.get(id)) : undefined,
             preferences: preferences || undefined,
             prompt: m.stores.includes('progress') ? Object.freeze({
                 enabled() { active(); return state.apps[id]?.prompt === true; },
@@ -1592,7 +1664,7 @@ export async function openSession({ scope, directory, contracts, storage, signal
         (await getProgress()).restore(file, () => { guard(); check(); }, signal) });
     return {
         snapshot, manage, installSelected, presets, setFloorVisible, link, configureLink, revoke,
-        promptPresets: settingsLibrary('prompts', guard, signal),
+        promptPresets: settingsLibrary('prompts', guard, signal), externalLibraryChange,
         backups() { guard(); return structuredClone(state.progressBackups ?? []); },
         async protect(action, options) {
             const result = await (await getProgress()).protect(action, options);

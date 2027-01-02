@@ -158,20 +158,27 @@ export function createStorage({ factory = globalThis.indexedDB, name = 'amin-os-
     }
     // Optional user-authored settings have their own account and purpose.
     // This key never aliases a chat or participates in progress restores.
-    function libraryKey(account, namespace) {
+    function libraryKey(account, namespace, binding) {
         ensure(typeof account === 'string' && account.trim() && (packageId(namespace) || namespace === 'prompts'),
             'PROFILE', '请先确认当前账号和模板用途。');
+        if (binding) {
+            ensure(packageId(namespace) && binding.owner === namespace && typeof binding.key === 'string' &&
+                binding.key.trim() && id(binding.instance) && [8,32].includes(binding.limit),
+                'PROFILE', '请先确认当前聊天和共用库。');
+            return ['shared-library', account, namespace];
+        }
         return ['settings-library', account, namespace];
     }
-    function library(raw) {
+    function library(raw, binding) {
         if (raw === undefined) return { version: '', value: null };
         ensure(object(raw) && id(raw.version) && object(raw.value), 'BAD_LIBRARY', '本机模板记录异常，已停止写入。');
         json(raw.value);
-        ensure(new TextEncoder().encode(JSON.stringify(raw.value)).length <= 256 * 1024,
-            'QUOTA', '模板库最大为 256 KiB，请减少条目或缩短文字。');
+        const capacity = binding ? binding.limit * 1024 * 1024 : 256 * 1024;
+        ensure(new TextEncoder().encode(JSON.stringify(raw.value)).length <= capacity,
+            'QUOTA', (binding ? '共用库最大为 ' + binding.limit + ' MiB' : '模板库最大为 256 KiB') + '，请减少条目或缩短文字。');
         return { version: raw.version, value: raw.value };
     }
-    async function transaction(key, change, signal, progress, preset) {
+    async function transaction(key, change, signal, progress, preset, binding) {
         checkLive(signal);
         const db = await open(signal);
         checkLive(signal);
@@ -199,11 +206,19 @@ export function createStorage({ factory = globalThis.indexedDB, name = 'amin-os-
             // Fold the library version check into the very same write as
             // installation. Another window may have revoked the default.
             const library = preset ? store.get(presetKey(preset.account)) : null;
+            // Verify the initiating installation in the SAME transaction as
+            // the library. An old tab cannot outlive an uninstall/reinstall.
+            const installed = binding ? store.get(binding.key) : null;
             const get = store.get(key);
             get.onsuccess = () => {
                 try {
                     checkLive(signal);
                     result = get.result;
+                    if (installed) {
+                        const chat = installed.result, app = chat?.apps?.[binding.owner];
+                        ensure(chat?.key === binding.key && app?.enabled === true && app.instance === binding.instance,
+                            'EXPIRED', '发起操作的应用已停用或重新安装，请重新打开。');
+                    }
                     if (!change) return;
                     if (preset?.automatic) ensure(result === undefined && !oldProgress.result && !oldBackups.result,
                         'CONFLICT', '发现原有记录，未自动安装应用。');
@@ -236,17 +251,24 @@ export function createStorage({ factory = globalThis.indexedDB, name = 'amin-os-
         raw: (key, signal) => transaction(key, null, signal),
         rawProgress: (key, signal) => transaction(['progress', key], null, signal),
         rawBackups: (key, signal) => transaction(['progress-backups', key], null, signal),
-        async readLibrary(account, namespace, signal) {
-            return library(await transaction(libraryKey(account, namespace), null, signal));
+        async readLibrary(account, namespace, signal, binding) {
+            const key = libraryKey(account, namespace, binding);
+            return library(await transaction(key, null, signal, undefined, undefined, binding), binding);
         },
-        writeLibrary(account, namespace, version, change, guard, signal) {
-            const next = library(structuredClone(change));
+        writeLibrary(account, namespace, version, change, guard, signal, binding, validate) {
+            const key = libraryKey(account, namespace, binding);
+            const next = library(structuredClone(change), binding);
             ensure(next.version && next.version !== version, 'BAD_REVISION', '模板版本无效。');
-            return transaction(libraryKey(account, namespace), current => {
-                ensure(library(current).version === version, 'CONFLICT', '模板库已变化，请刷新后再试。');
+            return transaction(key, current => {
+                const stored = library(current, binding);
+                ensure(stored.version === version, 'CONFLICT',
+                    binding ? '其他窗口已修改共用库，请重读后再保存。' : '模板库已变化，请刷新后再试。');
+                // Validate the actual record in the transaction as well. Its
+                // payload can be damaged without changing its revision.
+                if (stored.value !== null) validate?.(stored.value);
                 guard();
                 return next;
-            }, signal);
+            }, signal, undefined, undefined, binding);
         },
         async loadPresets(account, signal) {
             return readPresets(await transaction(presetKey(account), null, signal));

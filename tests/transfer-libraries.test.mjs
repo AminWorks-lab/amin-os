@@ -5,7 +5,7 @@ import { catalog, contracts } from '../catalog.js';
 import { checkCommit, emptyRecord } from '../core/storage.js';
 import { openSession } from '../core/session.js';
 import { restoreChat, exportLibraries } from '../services/transfer.js';
-import { changePreset, readLibrary } from '../apps/writing/library.js';
+import { changePreset, changeShared, openShared, readLibrary } from '../apps/writing/library.js';
 import { settingsOf } from '../apps/writing/draft.js';
 
 const W = 'amin.writing', R = 'amin.reading';
@@ -183,6 +183,33 @@ async function live(t, initial) {
     });
     return h;
 }
+
+test('原聊天导回共用文风和内容预设的选择与最近使用，不带共用正文，也不会把同序号的预设认错', async t=>{
+    const {value:empty} = await openShared({read:async()=>({version:'',value:null})});
+    const one = changeShared(empty,'writing','save',{name:'轻声',text:'共用的文风原文'});
+    const two = changeShared(one.value,'content','save',{name:'纪实',text:'共用的内容原文'});
+    const other = changeShared(empty,'writing','save',{name:'轻声',text:'其他设备的预设'});
+    assert.notEqual(one.id,other.id);
+    const selection = settingsOf({writingId:one.id,contentId:two.id,recentStyles:[two.id,one.id]});
+    const state = emptyRecord('A');
+    state.data[W] = packet({text:'车站',settings:selection});
+    const a = await live(t,state);
+    const backup = await a.session.exportAll();
+    assert.doesNotMatch(JSON.stringify(backup),/轻声|共用的文风原文|共用的内容原文|其他设备的预设/);
+    assert.match(await a.session.restoreChat(file(backup)),/内容已相同/);
+    assert.equal(a.commits,0);
+    const b=await live(t,emptyRecord('A'));
+    await b.session.restoreChat(file(backup));
+    assert.deepEqual(b.saved.data[W].value.settings,selection);
+    assert.equal(b.saved.preferences?.[W],undefined);
+    const invalid=structuredClone(backup);
+    invalid.data[W].value.settings={writingId:two.id,contentId:one.id,recentStyles:['shared-1']};
+    await b.session.restoreChat(file(invalid));
+    assert.deepEqual(b.saved.data[W].value.settings,{writingId:'',contentId:'',recentStyles:[]});
+    invalid.libraries=exportOf(library('合成'));
+    invalid.libraries[W].writing[0].id=one.id;
+    await assert.rejects(b.session.restoreChat(file(invalid)),{code:'FILE'});
+});
 
 test('真实会话在没有草稿时只导出库，导回未安装的聊天一次提交，排除 AI 和其他存储', async t => {
     const state = emptyRecord('A');

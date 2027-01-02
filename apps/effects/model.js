@@ -1,4 +1,5 @@
 import { flag, id, requireValue as check, rows, shape, text, unique, validateDefinition } from './library.js';
+export { desktopPreferences } from './shared.js';
 
 export const empty = () => ({ clock: null, effects: [] });
 const minute = n => Number.isSafeInteger(n) && n >= 0 && n <= 1000000000000;
@@ -272,7 +273,8 @@ function desktop(value, prefs, tile, now) {
     for (const s of skills) {
         const group = prefs?.groups?.find(g => g.id === s.group)?.name || '未分组';
         const mode = s.mode === 'direct' ? '直接发动' : '指定对象';
-        const text = [group, mode, s.scope, s.duration && s.duration + ' 剧情分钟'];
+        const area = prefs?.sharedSkills && (prefs.sharedSkills.has(s.id) ? '共用' : '本聊天');
+        const text = [area, group, mode, s.scope, s.duration && s.duration + ' 剧情分钟'];
         if (!tile) text.push(s.original, s.rule);
         rows.push({ id: 'skill:' + s.id, title: s.name, text: text.filter(Boolean).join('\n') });
     }

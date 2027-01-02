@@ -1,5 +1,6 @@
 import { definition, draftPrompt, draftText, exportSkills, importSkills, removeGroup, text } from './library.js';
 import { showBookPicker } from './book-view.js';
+import { copyDefinitions } from './shared.js';
 
 export const modes = [['targeted','指定对象'], ['direct','直接发动，无指定目标']];
 const groupChoices = prefs => [['','未分组'], ...prefs.groups.map(g => [g.id, g.name])];
@@ -22,11 +23,13 @@ export function originalRuleButton(ui, parent, rule, original) {
     }, 'quiet');
 }
 
-function editor(ui, item, verifySource) {
-    const { page, panel, add, field, button, note, prefs, host, savePrefs, signal, guard, mark } = ui;
+function editor(ui, item, verifySource, area = ui.library.target, existing = false) {
+    const { page, panel, add, field, button, note, host, savePrefs, signal, guard, mark } = ui;
+    const prefs = ui.library.prefs(area);
     const box = panel(page);
-    add(box, 'strong', '编辑能力');
-    note(box, '仅影响今后发动的记录。能力库随当前聊天保存，读取剧情存档不会回退。');
+    add(box, 'strong', area === 'shared' ? '编辑共用能力' : '编辑本聊天能力');
+    note(box, area === 'shared' ? '保存后，同账号的其他聊天也会看到修改。已发动的记录不变。' :
+        '仅影响本聊天今后发动的记录。读取剧情存档不会回退能力库。');
     const fields = {};
     const input = (key, label, type) => fields[key] = field(box, label, key, item[key], type);
     input('name', '能力名称');
@@ -79,14 +82,14 @@ function editor(ui, item, verifySource) {
             verify();
         }
         const data = current();
-        const skills = !verifySource && prefs.skills.some(s => s.id === data.id) ?
+        const skills = existing ?
             prefs.skills.map(s => s.id === data.id ? data : s) : [...prefs.skills, data];
-        return savePrefs({ ...prefs, skills });
+        return savePrefs({ ...prefs, skills },renderLibrary,undefined,area);
     }, 'primary');
 }
 
 function books(ui, rows) {
-    const { page, add, note, field, button, details, newId } = ui;
+    const { page, add, note, field, button, details, newLibraryId:newId } = ui;
     add(page, 'strong', '从世界书复制能力');
     if (!rows.length) return note(page, '当前没有可读取的世界书条目。');
     const search = field(page, '按书名、条目或原文筛选', 'filter', '', 'input', draw);
@@ -104,9 +107,10 @@ function books(ui, rows) {
 }
 
 function transfer(ui) {
-    const { prefs, page, panel, button, field, note, ask, newId, savePrefs } = ui;
+    const { prefs, page, panel, button, field, note, ask, newLibraryId:newId, savePrefs } = ui;
     const out = panel(page);
-    note(out, '勾选能力并复制导出文本，在另一个聊天的能力库粘贴。分组与原文一同复制，正文权限和生效记录不复制。');
+    note(out,ui.library.target==='shared'?'导入和导出同账号共用库。':'导入和导出本聊天库。');
+    note(out, '同账号各聊天可直接使用共用库。需要备份或换设备时，可勾选能力并导出分组、原文和规则。正文权限和生效记录不会导出。');
     const checks = prefs.skills.filter(s => !s.deleted).map(s => ({
         id: s.id, el: field(out, s.name + (s.hidden ? '（隐藏）' : ''), 'select-' + s.id, false, 'check', () => { output.value = ''; }),
     }));
@@ -127,7 +131,8 @@ function transfer(ui) {
 }
 
 function groups(ui) {
-    const { page, prefs, line, field, button, savePrefs, newId, ask } = ui;
+    const { page, prefs, line, field, button, savePrefs, newLibraryId:newId, ask } = ui;
+    ui.note(page,ui.library.target==='shared'?'分组修改对同账号所有聊天生效。':'分组修改只影响本聊天。');
     const put = groups => savePrefs({ ...prefs, groups }, renderLibrary);
     const name = field(page, '新分组', 'group-name');
     button(page, '新增分组', 'add-group', () => put([...prefs.groups, { id: newId(), name: name.value }]));
@@ -150,8 +155,8 @@ function swap(rows, i, j) {
 }
 
 export function creationTools(ui, tools, currentGroup = () => '') {
-    const { button, host, guard, newId, go } = ui;
-    button(tools, '手写能力', 'new', () => go(next => editor(next, definition(newId()))), 'primary');
+    const { button, host, guard, newLibraryId:newId, go } = ui;
+    button(tools, '手写能力', 'new', () => go(next => editor(next, { ...definition(newId()), group:currentGroup() })), 'primary');
     if (host.bookLibrary) {
         button(tools, '从世界书导入', 'books', async () => {
             const verify = guard();
@@ -172,21 +177,73 @@ export function creationTools(ui, tools, currentGroup = () => '') {
     }
 }
 
+async function copyLibrary(ui, skill) {
+    const {library,ask,guard,notice,savePrefs} = ui;
+    const localCopy = skill && library.source(skill) === 'shared';
+    const to = localCopy ? 'local' : 'shared';
+    const from = library.prefs(localCopy ? 'shared' : 'local');
+    const selected = skill ? [library.raw(skill)] : from.skills.filter(s=>!s.deleted && !s.hidden);
+    const verify = guard();
+    await library.verify(localCopy ? skill : null,verify);
+    verify();
+    const {next,added,skipped} = copyDefinitions(from,library.prefs(to),selected,()=>library.id(to));
+    if (!added.length) return notice(skipped.length ?
+        '目标库已有同源或重复能力（含隐藏和回收站），未覆盖。' : '本聊天没有可复制的可见能力。');
+    const count = skipped.length ? '跳过 ' + skipped.length + ' 项同源或重复能力，不覆盖已有内容。' : '';
+    if (!await ask(localCopy?'另存为本聊天专用？':'复制到同账号共用库？',
+        (localCopy?'将保留共用原件，之后可单独编辑。':'只复制清单中的能力和对应分组，不含生效记录和提醒设置。其他聊天将能查看并编辑。')+count,
+        ['复制 '+added.length+' 项',...added,...(skipped.length?['跳过',...skipped]:[])].join('\n'),
+        localCopy?'另存到本聊天':'复制到共用库')) return;
+    verify();
+    await library.verify(localCopy ? skill : null,verify);
+    verify();
+    await savePrefs(next,renderLibrary,'已复制 '+added.length+' 项。'+count,to,to);
+}
+
+function scopeTools(ui) {
+    const {library,page,button,line,note} = ui;
+    if (!library.available) return;
+    const bar = line(page);
+    for (const [key,label] of [['all','全部'],['shared','共用'],['local','本聊天']]) {
+        const selected = key===library.scope;
+        const el = button(bar,label,'scope-'+key,()=>ui.scope(key),selected?'primary':'quiet');
+        el.setAttribute?.('aria-pressed', String(selected));
+    }
+    button(bar,'重读共用库','shared-reload',()=>ui.reload(),'quiet');
+    note(page,library.target==='shared'?'新增默认共用，修改共用项会影响其他聊天。':
+        '新增、编辑和导入只影响本聊天。');
+    if (library.ready && library.scope!=='shared' && library.local.skills.some(s=>!s.deleted&&!s.hidden))
+        button(bar,'本聊天库复制到共用','publish-library',()=>copyLibrary(ui),'quiet');
+}
+
 export function renderLibrary(ui) {
-    const { page, prefs, panel, line, button, field, details, note, go, ask, savePrefs } = ui;
+    const { page, library, panel, line, button, field, details, note, go, ask, savePrefs } = ui;
+    const prefs = library.visible;
+    scopeTools(ui);
     const tools = line(page);
-    creationTools(ui, tools, () => group.value === '*' ? '' : group.value);
-    button(tools, '管理分组', 'groups', () => go(groups));
-    button(tools, '跨聊天导入导出', 'transfer-library', () => go(transfer));
+    creationTools(ui, tools, () => library.groupId(group.value));
     const filters = ui.libraryFilters;
+    const manage = ui.add(page, 'div', '', 'stack', 'manager');
+    const toggle = button(tools, '筛选与管理', 'filter-tools', () => {
+        manage.hidden = !manage.hidden;
+        toggle.setAttribute?.('aria-expanded',String(!manage.hidden));
+    },'quiet');
+    manage.hidden = !(filters.view && filters.view !== 'visible' || filters.group && filters.group !== '*');
+    toggle.setAttribute?.('aria-expanded',String(!manage.hidden));
+    const actions = line(manage);
+    button(actions, '管理分组', 'groups', () => go(groups));
+    button(actions, '导入导出', 'transfer-library', () => go(transfer));
     const choices = [['*','全部分组'], ...groupChoices(prefs)];
-    const selectors = ui.add(page, 'div', '', 'pair');
+    if (library.scope==='all') for (let i=2;i<choices.length;i++)
+        choices[i][1] += i-2 < library.local.groups.length?' · 本聊天':' · 共用';
+    const selectors = ui.add(manage, 'div', '', 'pair');
     const group = field(selectors, '分组', 'group-filter', choices.some(([id]) => id === filters.group) ? filters.group : '*', choices, draw);
     const filter = field(selectors, '显示', 'view', filters.view ?? 'visible', [['visible','可发动'],['hidden','隐藏'],['deleted','回收站']], draw);
-    const query = field(page, '搜索能力名称、原文或规则', 'skill-search', filters.query ?? '', 'input', draw);
+    const query = field(page, '搜索能力名称、原文或规则', 'skill-search', filters.query ?? '', 'search', draw);
     const list = ui.add(page, 'div', '', 'stack');
     function draw() {
         Object.assign(filters, { group: group.value, view: filter.value, query: query.value });
+        toggle.textContent = group.value === '*' && filter.value === 'visible' ? '筛选与管理' : '已筛选 · 管理';
         const term = query.value.trim().toLowerCase();
         list.replaceChildren();
         const items = prefs.skills.filter(s => (group.value === '*' || s.group === group.value) &&
@@ -194,29 +251,46 @@ export function renderLibrary(ui) {
             (s.deleted ? 'deleted' : s.hidden ? 'hidden' : 'visible') === filter.value);
         if (!items.length) note(list, '这里还没有能力。');
         for (const [i,s] of items.entries()) {
-            const box = panel(list), index = prefs.skills.indexOf(s);
+            const box = panel(list), area = library.source(s), shared = area==='shared';
+            const raw = library.raw(s), source = library.prefs(area), index = source.skills.indexOf(raw);
             ui.locate(box, 'skill:' + s.id);
             ui.add(box, 'strong', s.icon + ' ' + s.name);
-            note(box, (prefs.groups.find(g => g.id === s.group)?.name ?? '未分组') + ' · ' +
+            note(box, (library.available ? shared ? '共用 · ' : '本聊天 · ' : '') +
+                (prefs.groups.find(g => g.id === s.group)?.name ?? '未分组') + ' · ' +
                 (s.mode === 'direct' ? '直接发动' : '指定对象'));
             details(box, '原文与提醒', s.original + '\n\n' + (s.rule || '无提醒规则'));
             const controls = line(box);
-            const update = patch => savePrefs({ ...prefs, skills: prefs.skills.map(row => row === s ? { ...s, ...patch } : row) });
+            const put = skills => savePrefs({ ...source, skills },renderLibrary,undefined,area);
+            const update = patch => put(source.skills.map(row => row === raw ? { ...raw, ...patch } : row));
             if (s.deleted) {
                 button(controls, '找回', 'restore-' + i, () => update({ deleted: false }));
+                button(controls, '彻底删除', 'purge-' + i, async () => {
+                    if (await ask(shared?'彻底删除共用能力？':'彻底删除本聊天能力？',
+                        (shared?'同账号所有聊天都会移除这项共用能力。':'只移除本聊天的能力定义。') +
+                        '无法找回，已发动的记录和世界书原文保持原状。',s.name,'彻底删除',true))
+                        await put(source.skills.filter(row => row !== raw));
+                },'danger-text');
                 continue;
             }
             if (!s.hidden) button(controls, '发动', 'launch-' + i, () => ui.launch(s), 'primary');
-            button(controls, '编辑', 'edit-' + i, () => go(next => editor(next, s)));
+            button(controls, shared?'编辑共用':'编辑', 'edit-' + i, async () => {
+                if (shared) await ui.verifySkill(s);
+                return go(next => editor(next,raw,shared ? verify=>library.verify(s,verify) : undefined,area,true));
+            });
+            if (shared && !s.hidden) button(controls,'另存到本聊天','copy-local-'+i,()=>copyLibrary(ui,s),'quiet');
+            if (!shared && library.ready && !s.hidden)
+                button(controls,'复制到共用','copy-shared-'+i,()=>copyLibrary(ui,s),'quiet');
             const manage = s.hidden ? controls : line(details(box, '整理能力'));
-            if (i) button(manage, '上移', 'move-' + i, () => savePrefs({ ...prefs,
-                skills: swap(prefs.skills, index, prefs.skills.indexOf(items[i-1])) }));
+            const previous=items[i-1];
+            if (previous && library.source(previous)===area) button(manage, '上移', 'move-' + i, () =>
+                put(swap(source.skills,index,source.skills.indexOf(library.raw(previous)))));
             button(manage, s.hidden ? '显示' : '隐藏', 'hide-' + i, () => {
                 if (s.hidden) filters.view = 'visible';
                 return update({ hidden: !s.hidden });
             });
             button(manage, '移至回收站', 'delete-' + i, async () => {
-                if (await ask('回收能力？', '已发动的效果保持原状。', s.name, '回收', true)) await update({ deleted: true });
+                if (await ask(shared?'回收共用能力？':'回收能力？', (shared?'同账号所有聊天都将无法再发动这项共用能力。':'') +
+                    '已发动的效果保持原状。', s.name, '回收', true)) await update({ deleted: true });
             }, 'danger-text');
         }
     }

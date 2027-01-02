@@ -1,6 +1,6 @@
 import { checkLive, ensure, failure, object, own } from '../core/guard.js';
 import { settingsOf } from '../apps/writing/draft.js';
-import { readLibrary } from '../apps/writing/library.js';
+import { readLibrary, sharedReference } from '../apps/writing/library.js';
 
 const WRITING = 'amin.writing', READING = 'amin.reading';
 const FILE_LIMIT = 32 * 1024 * 1024;
@@ -85,10 +85,13 @@ function resolveDraft(value, refs) {
     const draft = structuredClone(value);
     const s = draft.settings;
     if (!s) return draft;
-    if (s.writingId && s.writingId !== 'sample') s.writingId = refs.writing.get(s.writingId) ?? '';
-    if (s.contentId) s.contentId = refs.content.get(s.contentId) ?? '';
+    // Shared IDs already refer to a single definition. Never create a local
+    // copy or attach the draft to an unrelated same-name preset on import.
+    const resolve = (id,kind) => sharedReference(id,kind) ? id : refs[kind].get(id);
+    if (s.writingId && s.writingId !== 'sample') s.writingId = resolve(s.writingId,'writing') ?? '';
+    if (s.contentId) s.contentId = resolve(s.contentId,'content') ?? '';
     if (s.recentStyles) s.recentStyles = [...new Set(s.recentStyles.map(id =>
-        refs.writing.get(id) ?? refs.content.get(id)).filter(Boolean))];
+        resolve(id,'writing') ?? resolve(id,'content')).filter(Boolean))];
     return draft;
 }
 
@@ -212,8 +215,12 @@ export async function restoreChat({ file, scope, current, directory, drafts, sig
             skipped.push(name + '内容已相同');
             continue;
         }
-        const warning = JSON.stringify(raw) !== JSON.stringify(withoutLibrary) ?
-            '\n预设按内容重新匹配。未随库导入且本地没有匹配项的选择将被清除。' : '';
+        const selected = value.settings;
+        const linked = id === WRITING && selected && [selected.writingId,selected.contentId,
+            ...(selected.recentStyles ?? [])].some(key => sharedReference(key));
+        const warning = (JSON.stringify(raw) !== JSON.stringify(withoutLibrary) ?
+            '\n本聊预设按内容重新匹配。未随库导入且本地没有匹配项的选择将被清除。' : '') +
+            (linked ? '\n共用预设仅保留选择，不导入预设内容。本机缺少对应项时请重新选择。' : '');
         choices.push({ id, value, prior, name, title: name + status + (prior ? ' · 覆盖' : ' · 新增'),
             withoutLibrary, text: '当前：' + preview(prior) + '\n文件：' + preview(value) + warning });
     }

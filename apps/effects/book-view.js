@@ -8,7 +8,8 @@ const lower = text => text.trim().toLowerCase();
 export function showBookPicker(ui, catalog, group, edit) {
     const { page, add, button, line, field, note, host, guard } = ui;
     const form = add(page, 'div', '', 'book-import stack');
-    add(form, 'strong', '从世界书导入能力');
+    add(form, 'strong', '从世界书导入能力' + (ui.library?.available ?
+        ui.library.target === 'shared' ? ' · 同账号共用' : ' · 本聊天专用' : ''));
     if (!catalog.books.length) return note(page, '找不到可读取的世界书。请检查酒馆中的世界书或绑定。');
     const choices = [...catalog.books].sort((a, b) => rank(a) - rank(b)).map(book => {
         const labels = [...book.sources];
@@ -84,7 +85,8 @@ export function showBookPicker(ui, catalog, group, edit) {
 }
 
 function renderEntries(ui, root, book, selected, initialGroup, edit) {
-    const { add, button, line, note, details, field, prefs, host, newId } = ui;
+    const { add, button, line, note, details, field, prefs, host } = ui;
+    const newId = ui.newLibraryId ?? ui.newId;
     if (!book.rows.length) return note(root, '本书没有条目。');
     const entries = bookRows(prefs, book.rows);
     let matches = entries, current = 0, saving = false;

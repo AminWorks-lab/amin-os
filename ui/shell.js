@@ -836,10 +836,10 @@ export function createShell({ document, directory, retry, exportRaw, getLatestFl
         setTimeout(() => URL.revokeObjectURL(url), 1000);
     }
     function storage(items) {
-        title('本聊天的数据', '资料留在当前浏览器或酒馆设备，不随聊天文件同步。清除站点数据前请导出。');
+        title('本聊天的数据', '资料保存在本机，不随聊天文件同步。共用库在各应用内管理，单独计算容量，导出或清除本聊天资料都不包含共用库。清除站点数据前请先备份。');
         const usage = box('stack'), backup = box('stack');
         const data = items.filter(item => item.hasData);
-        if (!data.length) usage.append(element('p', 'muted', '还没有已保存的应用资料。'));
+        if (!data.length) usage.append(element('p', 'muted', '本聊天还没有单独保存的应用资料。'));
         for (const item of data) {
             const card = box('panel stack');
             const row = box('row');
@@ -855,6 +855,7 @@ export function createShell({ document, directory, retry, exportRaw, getLatestFl
                 if (await dialog.confirm({ title: '永久清除' + item.name + '资料？', dangerous: true,
                     description: '将删除“' + scope.label + '”中这款应用的已保存内容。' +
                         (item.permissions?.includes('voice') ? '包括本聊天所有已保存的合成音频。' : '') +
+                        (item.permissions?.includes('sharedLibrary') ? '同账号的共用库会保留。' : '') +
                         (item.progressSaves === undefined ? '' : '全部候选、历史版本和 ' + item.progressSaves +
                         ' 份命名存档及近期本机备份中的这款应用资料也会清除。若已无其他进度资料，对应的存档和备份也将删除。') +
                         '此操作无法撤销，可先取消并导出。',
@@ -893,7 +894,7 @@ export function createShell({ document, directory, retry, exportRaw, getLatestFl
             };
             const panel = box('panel stack');
             panel.append(element('h3', '', '应用资料'),
-                element('p', 'muted', '应用资料文件可恢复本聊天的写作、文风与内容风格库、朗读和已保存的剧情。导入普通应用资料不改变候选进度，剧情请在下方单独恢复。文件不含模型连接、授权、录音和桌面外观。'), choose, file);
+                element('p', 'muted', '文件可恢复本聊天的写作、专用文风与内容风格、朗读和已保存的剧情。剧情请在下方单独恢复。文件不含账号共用库、模型连接、授权、录音和桌面外观。'), choose, file);
             backup.append(panel);
         }
         if (items.some(item => item.stores.includes('progress'))) {

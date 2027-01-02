@@ -81,6 +81,11 @@ export function startPlatform({ document, getContext, surface, preview = false,
             firstLoad: next.chatLoad !== initializedLoad,
             confirm: shell.confirm, bindServices, changed, openApp: shell.openApp, sessions,
             report: notice => { if (!task.signal.aborted) shell.report(notice); },
+            sharedChanged(account, owner, version, desktop) {
+                try { channel?.postMessage({ type:'shared-library', account, owner, version }); }
+                catch { /* instance and version checks also run in storage */ }
+                if (desktop && !task.signal.aborted && session) shell.changed();
+            },
             committed(key, token) {
                 try { channel?.postMessage({ key, token }); } catch { /* storage still checks versions */ }
             },
@@ -120,6 +125,12 @@ export function startPlatform({ document, getContext, surface, preview = false,
         report: notice => { if (!disposed && active) shell.report(notice); },
     });
     if (channel) channel.onmessage = ({ data }) => {
+        if (data?.type === 'shared-library') {
+            // A library change never reloads an editor or its unsaved form.
+            if (active && active.accountKey === data.account && typeof data.owner === 'string' &&
+                session?.externalLibraryChange(data.owner)) shell.changed();
+            return;
+        }
         if (active && active.key === data?.key && (!session || !session.isCurrent(data.token))) watcher.reload();
     };
     const ui = {

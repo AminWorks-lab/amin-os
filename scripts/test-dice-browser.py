@@ -38,6 +38,8 @@ def exercise(page, source):
     tid('dice-formula').fill('4d6kh3')
     tid('dice-batch').fill('2')
     click('dice-presets')
+    expect(tid('dice-preset-scope')).to_have_value('shared')
+    tid('dice-preset-scope').select_option('local')
     tid('dice-preset-name').fill('按次取高')
     click('dice-save-preset')
     tid('dice-formula').fill('1d4')
@@ -64,6 +66,9 @@ def exercise(page, source):
     assert fixed() == original
     room('b', '书房')
     install()
+    click('dice-presets')
+    expect(tid('dice-shared-status')).to_contain_text('已载入')
+    expect(tid('dice-shared-load-0')).to_have_count(0)
     expect(tid('dice-load-0')).to_have_count(0)
     expect(tid('dice-latest')).to_have_count(0)
     room('a', '车站')

@@ -13,7 +13,7 @@ function validate(m, contracts) {
         (!m.surfaces.includes('floor') || (object(m.floor) && m.floor.label)) &&
         list(m.stores, ['chat', 'progress']) && m.stores.length <= 1 &&
         list(m.permissions, ['input', 'recent', 'generate', 'voice', 'sources', 'bookLibrary', 'references', 'preferences',
-            'batch', 'worldbooks', 'timeline', 'modelSettings', 'analysis', 'protectInput', 'research', 'people', 'rangePresets']) &&
+            'batch', 'worldbooks', 'timeline', 'modelSettings', 'analysis', 'protectInput', 'research', 'people', 'rangePresets', 'sharedLibrary']) &&
         list(m.provides, Object.keys(contracts)) && list(m.uses, Object.keys(contracts)) &&
         list(m.background, ['self.saved@1']), 'MANIFEST', '包含未知接口或权限。');
     if (m.automation) ensure(m.stores.includes('chat') && m.background.includes('self.saved@1') &&
@@ -23,13 +23,19 @@ function validate(m, contracts) {
 
 export function createDirectory(catalog, contracts) {
     const packages = new Map(), errors = [];
-    for (const { manifest, load, loadModel } of catalog) {
+    for (const { manifest, load, loadModel, loadLibrary } of catalog) {
         try {
             validate(manifest, contracts);
             ensure(!packages.has(manifest.id) && typeof load === 'function', 'DUPLICATE', '重复或缺失的应用入口。');
             ensure(!manifest.stores.includes('progress') || typeof loadModel === 'function',
                 'MANIFEST', '进度应用缺少内容校验器。');
-            packages.set(manifest.id, { manifest: structuredClone(manifest), load, loadModel });
+            const shared = manifest.permissions.includes('sharedLibrary');
+            ensure(!shared || (typeof loadLibrary === 'function' && !manifest.permissions.includes('rangePresets')),
+                'MANIFEST', '共用库需要独立的资料校验器。');
+            ensure((!manifest.sharedDesktop || (shared && manifest.stores.includes('progress'))) &&
+                (manifest.libraryMiB === undefined || (shared && [8,32].includes(manifest.libraryMiB))),
+                'MANIFEST', '共用库桌面入口或容量设置无效。');
+            packages.set(manifest.id, { manifest: structuredClone(manifest), load, loadModel, loadLibrary });
         } catch (error) { errors.push((manifest?.name || '未知应用') + ' · ' + error.message); }
     }
     const get = id => {

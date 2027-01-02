@@ -9,6 +9,15 @@
 - 可提供正文提醒的进度应用另导出 reminders(value,prefs,nowMinutes,floor) 返回 {id,title,text} 数组，内容限明确设定为生效的记录。提示服务独立授权。不要在应用里自己注册宿主事件。偏好中不保存服务凭据。
 - 另有 saved 是进度中已存值副本。await save() 会尝试保存当前草稿，成功后返回 true 并重绘。此时编辑器实例已被替换，务必重新确认信号后再继续操作。
 
+## 可复用的应用资料
+
+先区分通用定义和一次使用。能力定义、状态模板、骰子公式和写作预设可跨聊天复用。启用哪些应用、选用哪份预设、正文授权和草稿留在当前聊天。每次发动、掷骰和人物数值属于当前剧情。不得因打开共用库而安装应用、发动能力或授予权限。
+
+- 在 [catalog.js](../catalog.js) 为内置应用声明 `sharedLibrary` 和 `loadLibrary`。加载的模块必须导出同步纯函数 `validateSharedLibrary(value)`，按字段检查结构、类型、标识和容量。无效时抛错或返回 `false`。不要直接写入整个偏好对象。此接口与 `rangePresets` 不能混用。
+- 在可写编辑器里使用 `options.sharedLibrary`，普通聊天应用使用 `ctx.sharedLibrary`。调用 `await api.read(signal)` 取得 `{ value, version }`。空库为 `{ value: null, version: '' }`。用 `await api.write(nextValue, version, signal)` 保存，成功后保留返回的新版号。缺少接口时保留本聊操作。读取失败时保留原件并提供重读，写入冲突时保留用户输入，禁止自动覆盖。
+- 共用库按本机站点、账号和应用隔离。存储层在同一次事务内核对启用实例、版本和已有内容，默认容量 8 MiB，能力库 32 MiB。卸载或清除本聊天应用资料、读取剧情存档都不会清空共用库。选择条目时按需复制定义或保留当时的快照，旧记录不会随库变化。
+- 需要桌面搜索的进度应用可声明 `sharedDesktop`，由模型的 `desktopPreferences(local, shared)` 合并显示。合并结果只供桌面读取。广播只发账号、应用和版本标识。参考[能力库](../apps/effects/shared.js)和[跨聊天测试](../tests/shared-library.test.mjs)。
+
 ## 选装的跨应用操作
 
 只有获得该能力的内置应用可发起，编辑未存时请先保存。const tx = await options.batch.open({signal}) 可取消返回 null，弹窗说明将提供哪些应用的可操作字段，按当前候选与版本锁定。tx.owners 是数组，每项为 {id,name,targets}，id 如 amin.inventory，targets 是 model.targets(value,prefs) 的结果，未安装应用不可用。tx.assertActive() 检查当前会话，await tx.verify() 复核已保存的版本和权限。tx.query(ownerId, method, arg?) 同步得到所提供方法的只读结果副本。tx.commit(commands, label, {verify}) 返回 Promise<boolean>，第二、三参数可省略。弹出联合变更预览，确认后再次调用可选的异步 verify 函数核查外部来源，随后一次保存。成功后刷新当前编辑器。命令数组每项 {owner,method,arg}，针对已保存数据，不能修改未提交的本地草稿。

@@ -1,6 +1,7 @@
 import { readDraft, speechText, sameDraft, fillInput } from './draft.js';
 import { buildPrompt, parseChoices, sources, stylePrompt } from './candidates.js';
 import { createSettings } from './settings.js';
+import { openShared } from './library.js';
 import { sampleDirections } from './directions.js';
 import { combinedReference, originalPicker } from './originals.js';
 import { floorSlot, recoveryPanel } from './floor-drafts.js';
@@ -15,10 +16,12 @@ export function activate(ctx) {
     const enqueue = saveQueue();
     return {
         mount(root, { floor, inline, viewSignal } = {}) {
-            const open = identity => {
+            const render = (identity, shared) => {
                 viewSignal?.throwIfAborted();
-                return mount(root, ctx, floor, views, inline === true || !!floor?.draftIdentity, editing, identity, enqueue);
+                return mount(root, ctx, floor, views, inline === true || !!floor?.draftIdentity, editing, identity, enqueue, shared);
             };
+            const open = identity => ctx.sharedLibrary ?
+                openShared(ctx.sharedLibrary, viewSignal ?? ctx.signal).then(data => render(identity, data)) : render(identity);
             return floor?.draftIdentity ?
                 Promise.resolve(floor.draftIdentity()).then(open) : open();
         },
@@ -33,7 +36,7 @@ export function activate(ctx) {
     };
 }
 
-function mount(root, ctx, floor, views, inline, editing, identity, enqueue) {
+function mount(root, ctx, floor, views, inline, editing, identity, enqueue, shared) {
     function assertCurrent() {
         ctx.assertActive();
         floor?.assertActive();
@@ -244,7 +247,7 @@ function mount(root, ctx, floor, views, inline, editing, identity, enqueue) {
         if (!open) throw Error('请先在本聊天启用 AI 设置。');
         return open();
     }, 'quiet');
-    const options = createSettings({ add, field, button, loadSettings, back },
+    const options = createSettings({ add, field, button, loadSettings, back, shared },
         {material, styles, settings, quick}, ctx, floor, initial, changed, signal, saveSettings);
     if (!available) add(compose, 'span', 'muted', '当前宿主未提供生成服务。');
     const materialGenerate = button(references, '生成候选', 'material-generate', () => {
@@ -450,7 +453,16 @@ function mount(root, ctx, floor, views, inline, editing, identity, enqueue) {
             const record = ctx.store.read();
             const value = resolveSettings(local, readSaved(record));
             if (sameCreative(value, local)) {
-                options.presets.verify();
+                const { verifyShared } = options.presets.verify();
+                if (verifyShared) {
+                    await verifyShared(signal);
+                    signal.throwIfAborted();
+                    assertCurrent();
+                    if (!sameCreative(local, options.read()) || ctx.store.read().version !== record.version)
+                        throw Error('核对期间草稿版本或创作设置已变化，请重新保存。');
+                    // Editing the selected preset does not change its ID.
+                    options.presets.verify();
+                }
                 await options.presets.remember({ ...value, draftVersion: record.version });
             } else {
                 options.load(value);
@@ -639,8 +651,12 @@ function mount(root, ctx, floor, views, inline, editing, identity, enqueue) {
                     throw Error(styleOnly ? '原输入已经修改，请重新转换文风。' : '原输入已经修改，请重新扩写。');
                 if (mode === 'style-draft' && draft.value !== originalText) throw Error('草稿已经修改，请重新转换文风。');
             }
-            const verify = originalsRows.length ? () => selected.verify(verifyRequest) : selected?.verify;
-            if (selected) await verify();
+            const verify = selected || presets.verifyShared ? async () => {
+                if (selected) await selected.verify(originalsRows.length ? verifyRequest : undefined);
+                if (presets.verifyShared) await presets.verifyShared(task.signal);
+                verifyRequest();
+            } : undefined;
+            if (verify) await verify();
             verifyRequest();
             const result = await ctx.host.generate(prompt, { signal: task.signal, assertActive: verifyRequest,
                 verify, inputOnly: styleOnly });
@@ -665,6 +681,7 @@ function mount(root, ctx, floor, views, inline, editing, identity, enqueue) {
                     if (generation) return;
                     try {
                         if (selected) await selected.verify();
+                        if (presets.verifyShared) await presets.verifyShared(signal);
                         if (signal.aborted || generation || !candidates.contains(card)) return;
                         checkSources();
                     } catch (error) {

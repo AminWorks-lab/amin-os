@@ -607,7 +607,17 @@ export function createProgress({ scope, directory, storage, signal, confirm, dra
                         shortcut = undefined;
                         const routes = !fields.readOnly && !options.historyOnly && options.historyVersion === undefined &&
                             shortcuts.bind(owner, view.check, life);
+                        // Account definitions are available only to the live editor.
+                        // Keep selection and editor lifetime checks through the IDB write.
+                        const library = writable && !fields.readOnly && options.historyVersion === undefined &&
+                            !options.historyOnly && ctx.sharedLibrary;
+                        const live = () => { checkLive(life); checkLive(fields.signal); view.check(); };
+                        const sharedLibrary = library && Object.freeze({
+                            read: caller => library.read(caller ?? fields.signal, live),
+                            write: (value, version, caller) => library.write(value, version, caller ?? fields.signal, live),
+                        });
                         return module.mountEditor(editor, { ...fields, ...(routes ? { shortcuts: routes } : {}),
+                            ...(sharedLibrary ? { sharedLibrary } : {}),
                             ...(writable && options.related ? { related: options.related } : {}),
                             ...(picker && !fields.readOnly ? { sourcePicker: picker } : {}),
                             ...(startPanel && !fields.focusId ? { panelRole: startPanel } : {}),

@@ -24,6 +24,64 @@ export function namedTemplate(name, value) {
     return { name, data: structuredClone(value) };
 }
 
+// The shared record has no identity-bearing properties. Numeric IDs below
+// exist only while validating/previewing, never in storage or the new draft.
+function exact(row, keys) {
+    if (!row || typeof row !== 'object' || Array.isArray(row) ||
+        ![null, Object.prototype].includes(Object.getPrototypeOf(row)) ||
+        Object.keys(row).length !== keys.length || !keys.every(key => Object.hasOwn(row, key))) {
+        throw Error('共用模板中有缺失或不允许的属性。');
+    }
+}
+
+function plainList(items) {
+    return Array.isArray(items) && Object.keys(items).length === items.length;
+}
+
+export function readSharedTemplates(value) {
+    exact(value, ['templates']);
+    if (!plainList(value.templates)) throw Error('共用模板库格式不正确。');
+    const names = new Set(), items = [];
+    for (const item of value.templates) {
+        exact(item, ['name', 'groups']);
+        if (!plainList(item.groups)) throw Error('共用模板分组格式不正确。');
+        let i = 0;
+        const groups = [];
+        for (const group of item.groups) {
+            exact(group, ['title', 'fields']);
+            if (!plainList(group.fields)) throw Error('共用模板字段格式不正确。');
+            const fields = [];
+            for (const field of group.fields) {
+                exact(field, ['name', 'type', 'value']);
+                if (field.type === 'list' && !plainList(field.value)) throw Error('共用模板列表格式不正确。');
+                fields.push({ ...field, id: String(++i) });
+            }
+            groups.push({ title: group.title, fields, id: String(++i) });
+        }
+        const template = namedTemplate(item.name, { groups });
+        if (template.name !== item.name || names.has(item.name)) throw Error('请区分共用模板名称并去掉首尾空格。');
+        names.add(item.name);
+        items.push(template);
+    }
+    if (new TextEncoder().encode(JSON.stringify(value)).length > 8 * 1024 * 1024) throw Error('共用状态模板库超过 8 MiB。');
+    return items;
+}
+
+export function validateSharedLibrary(value) {
+    readSharedTemplates(value);
+    return true;
+}
+
+export function sharedRecord(template, includeValues = false) {
+    const { name, data } = namedTemplate(template.name, template.data);
+    const initial = { text:'', number:'0', list:[], boolean:false, progress:{current:'0', max:'100'} };
+    return { name, groups: data.groups.map(group => ({
+        title: group.title, fields: group.fields.map(field => ({
+            name:field.name, type:field.type, value:includeValues ? field.value : structuredClone(initial[field.type]),
+        })),
+    })) };
+}
+
 export function exportTemplate(template) {
     return JSON.stringify({ format: 'amin.status.template/1', ...namedTemplate(template.name, template.data) }, null, 2);
 }

@@ -27,6 +27,7 @@ export function readLibrary(value) {
         const names = new Set();
         for (const item of value[key]) {
             validateItem(item);
+            if (isShared(item.id) && value.format !== sharedFormat) throw Error('本聊预设不能占用共用编号。');
             const name = item.name.trim().toLocaleLowerCase();
             if (names.has(name)) throw Error('已存在同名预设，请换一个名称。');
             if (ids.has(item.id)) throw Error('存在重复的预设编号。');
@@ -38,7 +39,7 @@ export function readLibrary(value) {
     return structuredClone(value);
 }
 
-export function changePreset(previous, key, action, data = {}) {
+export function changePreset(previous, key, action, data = {}, prefix = 'preset-') {
     const library = readLibrary(previous);
     if (!['writing', 'content'].includes(key)) throw Error('未知预设库。');
     const list = library[key];
@@ -56,7 +57,7 @@ export function changePreset(previous, key, action, data = {}) {
         id = '';
     } else if (action === 'save' || action === 'copy') {
         const create = action === 'copy' || index < 0;
-        id = create ? 'preset-' + library.next++ : data.id;
+        id = create ? prefix + library.next++ : data.id;
         const item = { id, name: data.name.trim(), text: data.text.trim() };
         if (!item.text && key === 'writing') throw Error('请填写文风说明。');
         if (create) list.push(item);
@@ -110,4 +111,61 @@ export function mergePresets(previous, key, source) {
         library[key].push(item);
     }
     return { value: readLibrary(library), added, skipped };
+}
+
+const sharedFormat = 'amin.writing.shared/1';
+const kinds = ['writing', 'content'];
+const prefix = 'shared-';
+export const isShared = id => id?.startsWith(prefix);
+
+// A chat backup may carry the selected ID but must not carry shared prompts.
+// A counter alone could bind a draft to a different device's first preset.
+const reference = /^shared-([wc])-[a-f0-9]{32}-([1-9]\d*)$/u;
+export function sharedReference(id, kind) {
+    const match = typeof id === 'string' && reference.exec(id);
+    return !!match && (!kind || match[1] === kind[0]);
+}
+
+// This store is deliberately narrower than preferences. Reject unknown fields
+// instead of copying private chat state or discarding a newer format on write.
+export function validateSharedLibrary(data) {
+    const only = (obj, keys) => obj && typeof obj === 'object' && !Array.isArray(obj) &&
+        Object.keys(obj).every(k => keys.includes(k));
+    if (!only(data, ['format', 'next', 'trash', ...kinds]) || data.format !== sharedFormat ||
+        !only(data.trash, kinds) || !kinds.every(key => Array.isArray(data[key]) &&
+            Object.keys(data[key]).length === data[key].length))
+        throw Error('共用预设库格式错误，原件已保留。');
+    const result = readLibrary(data);
+    const ids = new Set();
+    for (const kind of kinds) {
+        const rows = [...result[kind]];
+        if (Object.hasOwn(result.trash, kind)) rows.push(result.trash[kind]);
+        for (const item of rows) {
+            if (!only(item, ['id','name','text']) || !sharedReference(item.id,kind) ||
+                Number(reference.exec(item.id)[2]) >= result.next || ids.has(item.id) ||
+                kind === 'writing' && !item.text.trim()) throw Error('共用预设条目无效，原件已保留。');
+            ids.add(item.id);
+        }
+    }
+    return result;
+}
+
+export async function openShared(api, signal) {
+    try {
+        const { value, version } = await api.read(signal);
+        if (typeof version !== 'string') throw Error('共用预设版本无效。');
+        return { api, version, value: validateSharedLibrary(value === null ?
+            { format:sharedFormat, next: 1, writing: [], content: [], trash: {} } : value) };
+    } catch (error) {
+        signal?.throwIfAborted();
+        return { api, error: error.message || '无法读取共用预设。' };
+    }
+}
+
+export function changeShared(previous, key, action, data) {
+    const create = action === 'copy' || action === 'save' && !data?.id;
+    const unique = create ? Array.from(crypto.getRandomValues(new Uint8Array(16)),
+        byte => byte.toString(16).padStart(2,'0')).join('') : '';
+    const next = changePreset(validateSharedLibrary(previous), key, action, data, prefix + key[0] + '-' + unique + '-');
+    return { ...next, value: validateSharedLibrary(next.value) };
 }

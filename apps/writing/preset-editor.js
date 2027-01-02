@@ -1,7 +1,8 @@
-import { readLibrary, changePreset, exportPresets, mergePresets } from './library.js';
+import { readLibrary, changePreset, exportPresets, mergePresets, changeShared, isShared, openShared } from './library.js';
 
 export function presetEditor(ui, options, quick, preferences, signal, changed) {
     const { add, field, button } = ui;
+    let { shared } = ui;
     let library, version, busy = false, recent = [];
     const area = add(options, 'div', 'stack');
     const notice = add(area, 'span', 'muted', '', 'library-status');
@@ -18,6 +19,29 @@ export function presetEditor(ui, options, quick, preferences, signal, changed) {
     }
     if (!preferences) notice.textContent ||= '当前环境只能在窗口内临时编辑预设。';
     const editors = [];
+    const label = item => isShared(item.id) ? '共用 · ' + item.name :
+        shared ? '本聊 · ' + item.name : item.name;
+    if (shared) {
+        if (shared.error) notice.textContent = '共用库未载入，仅可编辑本聊天预设。' + shared.error;
+        button(area, '刷新共用库', 'refresh-shared', async () => {
+            if (busy) return;
+            if (editors.some(editor => editor.dirtyShared()))
+                throw Error('请先将共用修改另存本聊或放弃修改，再刷新。');
+            busy = true;
+            try {
+                const next = await openShared(shared.api, signal);
+                signal.throwIfAborted();
+                if (next.error) throw Error(next.error);
+                if (editors.some(editor => editor.dirtyShared()))
+                    throw Error('共用预设有未保存的修改，请先另存本聊或放弃修改。');
+                shared = next;
+                for (const editor of editors) editor.redraw();
+                refresh();
+                notice.textContent = '共用库已刷新，请核对所选预设。';
+                changed();
+            } finally { busy = false; }
+        }, 'quiet');
+    }
     function refresh() {
         quick.replaceChildren();
         for (const key of recent) {
@@ -25,7 +49,7 @@ export function presetEditor(ui, options, quick, preferences, signal, changed) {
             if (!editor) continue;
             const item = editor.items().find(x => x.id === key);
             const active = editor.id() === key;
-            const chip = button(quick, (active ? '✓ ' : '') + item.name, 'tag-' + quick.childElementCount,
+            const chip = button(quick, (active ? '✓ ' : '') + label(item), 'tag-' + quick.childElementCount,
                 () => editor.select(active ? '' : key), 'quiet');
             chip.title = editor.title + ' · ' + item.name;
             chip.setAttribute('aria-pressed', String(active));
@@ -42,6 +66,13 @@ export function presetEditor(ui, options, quick, preferences, signal, changed) {
         const detail = add(section, 'details', '', '', key + '-library');
         add(detail, 'summary', '', '管理' + title);
         const box = add(detail, 'div', 'stack');
+        const scope = shared && add(box, 'select', '', '', key + '-scope');
+        if (scope) {
+            scope.setAttribute('aria-label', title + '保存范围');
+            add(scope, 'option', '', '同账号所有聊天共用').value = 'shared';
+            add(scope, 'option', '', '仅本聊天').value = 'local';
+            scope.value = shared.value ? 'shared' : 'local';
+        }
         const name = add(add(box, 'label', 'field', '名称'), 'input', '', '', key + '-name');
         name.type = 'text';
         name.maxLength = 40;
@@ -49,7 +80,7 @@ export function presetEditor(ui, options, quick, preferences, signal, changed) {
         const state = add(box, 'span', 'muted', '', key + '-state');
         const actions = add(box, 'div', 'row');
         const drafts = new Map();
-        const items = () => library[key];
+        const items = () => [...library[key], ...(shared?.value?.[key] || [])];
         const item = id => items().find(x => x.id === id);
         let editing = '', selected = '';
         function changedEditor() {
@@ -61,7 +92,15 @@ export function presetEditor(ui, options, quick, preferences, signal, changed) {
             if (editing && editing === selected) changed();
         }
         function drawState() {
+            if (scope) {
+                scope.hidden = !!editing || !shared.value;
+                transferScope.hidden = !editing || !shared.value;
+                transferScope.textContent = isShared(editing) ? '另存本聊' : '复制为共用';
+                restoreShared.hidden = !shared.value?.trash[key];
+                restoreShared.textContent = '恢复共用「' + (shared.value?.trash[key]?.name || '') + '」';
+            }
             state.textContent = (item(editing) ? '正在编辑「' + item(editing).name + '」' : '新增预设') +
+                (isShared(editing) ? ' · 保存将影响同账号所有聊天' : editing && shared ? ' · 仅本聊' : '') +
                 (drafts.has(editing) ? ' · 尚未保存' : '');
             const chosen = item(selected);
             effective.textContent = !selected ? '' : selected === 'sample' ?
@@ -83,7 +122,7 @@ export function presetEditor(ui, options, quick, preferences, signal, changed) {
             select.replaceChildren();
             add(select, 'option', '', '不指定').value = '';
             if (writing) add(select, 'option', '', '模仿近文').value = 'sample';
-            for (const preset of items()) add(select, 'option', '', preset.name).value = preset.id;
+            for (const preset of items()) add(select, 'option', '', label(preset)).value = preset.id;
             if (selected && selected !== 'sample' && !item(selected)) add(select, 'option', '', '已失效').value = selected;
             select.value = selected;
             edit(selected);
@@ -98,28 +137,41 @@ export function presetEditor(ui, options, quick, preferences, signal, changed) {
         }
         async function apply(action) {
             if (busy) return;
-            if (action === 'delete' && !section.ownerDocument.defaultView.confirm('删除「' + item(editing).name + '」？只能恢复最近删除的一项。')) return;
+            const transfer = action === 'transfer';
+            const common = action === 'restore-shared' || (action !== 'restore' &&
+                (transfer ? !isShared(editing) : editing ? isShared(editing) : scope?.value === 'shared'));
+            if (action === 'restore-shared') action = 'restore';
+            if (action === 'delete' && !section.ownerDocument.defaultView.confirm('删除「' + item(editing).name + '」？' +
+                (common ? '将影响同账号所有聊天。' : '') + '只能恢复最近删除的一项。')) return;
             let title = name.value;
-            if (action === 'copy') {
+            const target = common ? shared.value : library;
+            const exists = value => target[key].some(x => x.name.trim().toLocaleLowerCase() === value.trim().toLocaleLowerCase());
+            if (action === 'copy' || transfer && exists(title)) {
                 let number = 1;
                 do { title = name.value.slice(0, 31) + ' 副本 ' + number++; }
-                while (items().some(x => x.name === title));
+                while (exists(title));
             }
-            const next = changePreset(library, key, action, { id: editing, name: title, text: text.value });
-            await persist(next, action);
+            const data = { id: transfer ? '' : editing, name: title, text: text.value };
+            const next = common ? changeShared(shared.value, key, transfer ? 'save' : action, data)
+                : changePreset(library, key, transfer ? 'save' : action, data);
+            await persist(next, action, common);
         }
-        async function persist(next, action) {
+        async function persist(next, action, common = false) {
             busy = true;
             for (const control of area.querySelectorAll('button,input,textarea,select')) control.disabled = true;
             try {
-                if (preferences) {
+                if (common) {
+                    const result = await shared.api.write(next.value, shared.version, signal);
+                    if (signal.aborted) return;
+                    shared = { ...shared, version: result.version, value: next.value };
+                } else if (preferences) {
                     const result = await preferences.write(next.value, version);
                     if (signal.aborted) return;
                     version = result.version;
                 }
-                library = next.value;
-                if (action === 'save') drafts.delete(editing);
-                notice.textContent = preferences ? '本聊天预设库已保存。' : '本窗口临时生效。';
+                if (!common) library = next.value;
+                if (['save', 'transfer'].includes(action)) drafts.delete(editing);
+                notice.textContent = common ? '已保存至同账号共用库。' : preferences ? '本聊天预设库已保存。' : '本窗口临时生效。';
             } catch (error) {
                 if (!signal.aborted) notice.textContent = '预设未保存，编辑仍在。' + error.message;
                 return;
@@ -142,6 +194,7 @@ export function presetEditor(ui, options, quick, preferences, signal, changed) {
         button(actions, '新增', key + '-new', () => edit(''), 'quiet');
         button(actions, '保存并使用', key + '-save', () => apply('save'), 'primary');
         const copy = button(actions, '复制', key + '-copy', () => apply('copy'), 'quiet');
+        const transferScope = shared && button(actions, '', key + '-transfer', () => apply('transfer'), 'quiet');
         button(actions, '放弃修改', key + '-discard', () => {
             drafts.delete(editing);
             edit(editing);
@@ -149,8 +202,9 @@ export function presetEditor(ui, options, quick, preferences, signal, changed) {
         }, 'quiet');
         const remove = button(actions, '删除', key + '-delete', () => apply('delete'), 'quiet');
         const restore = button(actions, '恢复', key + '-restore', () => apply('restore'), 'quiet');
+        const restoreShared = shared && button(actions, '恢复共用', key + '-restore-shared', () => apply('restore-shared'), 'quiet');
         const exchange = add(box, 'details');
-        add(exchange, 'summary', '', '导入或导出' + title + '库');
+        add(exchange, 'summary', '', '导入或导出本聊天' + title + '库');
         const transfer = add(exchange, 'div', 'stack');
         add(transfer, 'p', 'muted', '只含本库已保存的名称和要求，请先检查私密内容。同名同文跳过，内容不同自动改名。');
         const json = field(transfer, title + '库 JSON', key + '-json', 4, '', '从另一聊天复制到这里');
@@ -194,6 +248,8 @@ export function presetEditor(ui, options, quick, preferences, signal, changed) {
         select.onchange = () => choose(select.value);
         return {
             title, items, select: choose, id: () => selected, drawState, dirty: () => drafts.size > 0,
+            dirtyShared: () => [...drafts.keys()].some(id => isShared(id) && item(id)),
+            redraw() { const current = editing; draw(); edit(current); },
             checked() {
                 if (!selected || selected === 'sample') return '';
                 if (!item(selected)) throw Error('请重新选择' + title + '。');
@@ -236,7 +292,25 @@ export function presetEditor(ui, options, quick, preferences, signal, changed) {
             if (busy) throw Error('预设正在保存，请稍后再试。');
             if (preferences && ((writing.id() && writing.id() !== 'sample') || (!styleOnly && content.id())) && preferences.read().version !== version)
                 throw Error('预设已在别处修改，请在创作设置里点“载入本聊天设置”核对。');
-            return { writing: writing.checked(), content: styleOnly ? '' : content.checked() };
+            const result = { writing: writing.checked(), content: styleOnly ? '' : content.checked() };
+            const used = [['writing', writing.id()], ['content', styleOnly ? '' : content.id()]]
+                .filter(([, id]) => isShared(id));
+            if (used.length) {
+                const snapshot = shared;
+                result.verifyShared = async caller => {
+                    const current = await snapshot.api.read(caller);
+                    caller.throwIfAborted();
+                    // Changes to other presets must not invalidate an unrelated
+                    // generation (in particular a writing-only conversion).
+                    if (snapshot !== shared || current.version !== snapshot.version && used.some(([key, id]) => {
+                        const before = snapshot.value[key].find(item => item.id === id);
+                        const now = current.value?.[key]?.find(item => item.id === id);
+                        return !now || now.name !== before.name || now.text !== before.text;
+                    }))
+                        throw Error('共用预设已变化，请在文风页刷新共用库并核对后重新生成。');
+                };
+            }
+            return result;
         },
         busy: () => busy,
     };

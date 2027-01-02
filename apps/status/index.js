@@ -433,12 +433,14 @@ export function mountEditor(root, options) {
         if (firstItem) addField(group, i);
         else revise('title-' + i);
     }
-    function assistantShortcut(actions) {
+    function templateShortcut(actions) {
         button(actions, '状态模板', 'open-templates', () => {
-            const panel = container.querySelector('[data-testid="status-templates"]');
-            panel.open = true;
-            panel.scrollIntoView?.({ block: 'start' });
+            nav?.select('settings');
+            return tools?.openTemplates();
         }, 'quiet');
+    }
+    function assistantShortcut(actions) {
+        templateShortcut(actions);
         const update = saved.groups.length > 0;
         button(actions, update ? '按现有剧情更新状态' : '按设定建档', 'open-assistant', () => {
             const panel = container.querySelector('[data-testid="status-assistant"]');
@@ -464,6 +466,7 @@ export function mountEditor(root, options) {
                 const row = add(page, 'div', 'row status-start');
                 button(row, '按设定生成', 'open-assistant', () => nav.select('generate'), 'primary');
                 button(row, '手动添加', 'add', () => { nav.select('edit'); addGroup(true); });
+                if (options.sharedLibrary) templateShortcut(row);
             }
             return;
         }
@@ -476,11 +479,13 @@ export function mountEditor(root, options) {
             button(actions, '添加第一项', 'add', () => addGroup(true), 'primary');
             button(actions, '自定义分组', 'add-group', () => addGroup(false));
             if (!paged) assistantShortcut(actions);
+            else if (options.sharedLibrary) templateShortcut(actions);
         } else {
             if (!readOnly || options.floor || options.refreshSaved || preferences) {
                 const actions = add(page, 'div', 'row');
                 if (!overview) {
                     button(actions, '添加分组', 'add-group', () => addGroup(false));
+                    if (paged && options.sharedLibrary) templateShortcut(actions);
                     button(actions, organizing ? '完成整理' : '整理与锁定', 'organize', () => {
                         organizing = !organizing;
                         draw('organize');
