@@ -1,6 +1,6 @@
 # AminOS · 应用工作台
 
-**0.8.3 试用版 · 主分支 `main`**
+**0.8.4 试用版 · 主分支 `main`**
 
 AminOS 是酒馆里的应用平台。每段聊天都有自己的桌面，可以只装朗读、写作工具，也可以用人物、地图和剧情档案一起管理故事。18 个内置应用都能按聊天选装。手动记事和存档不需要配置 AI。
 
@@ -61,6 +61,6 @@ TT 的 Git 安装框不接收 ZIP。使用早期二代分支 `platform-v2` 的�
 
 ## 在电脑上离线体验
 
-准备好 Node.js、npm 和 Python 3 后，在本分支项目根目录运行 `npm run package:platform`。用较新的 Edge 或 Chrome 打开生成的 `dist/AminOS-platform-0.8.3-preview.html`。示例使用模拟聊天和模型响应，无需连接酒馆或提供密钥。
+准备好 Node.js、npm 和 Python 3 后，在本分支项目根目录运行 `npm run package:platform`。用较新的 Edge 或 Chrome 打开生成的 `dist/AminOS-platform-0.8.4-preview.html`。示例使用模拟聊天和模型响应，无需连接酒馆或提供密钥。
 
 先安装开发依赖，再运行 `npm test` 执行自动化测试。已安装 Playwright 和 Edge 的电脑还可以在打包后运行 `python scripts/test-start-browser.py` 验证磁贴、预设和世界书入库，或运行 `python scripts/test-navigation-browser.py` 验证暂放、楼内切换和跨聊天清单。版本变化见[更新记录](CHANGELOG.md)。

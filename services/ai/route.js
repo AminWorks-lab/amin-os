@@ -1,4 +1,5 @@
 import { sha256HexSync } from '../progress/digest.js';
+import { customResponses } from './current.js';
 
 // The host may expose only a provider label. Such a label is useful for
 // manual confirmation but insufficient for an unattended request.
@@ -52,9 +53,16 @@ export function hostBinding(ctx, model) {
     // Only the digest leaves this function. Do not copy full URLs, headers,
     // credentials or proxy configuration into application state or previews.
     const overrides = custom ? [s.custom_include_body, s.custom_exclude_body, s.custom_include_headers] : [];
+    // TT keeps a distinct set of overrides for the custom Responses format.
+    // Bind them to the request without exposing any of their contents.
+    if (customResponses(s)) {
+        const extra = s.additional_parameters_by_source?.custom_openai_responses;
+        overrides.push(extra?.include_body ?? '', extra?.exclude_body ?? '', extra?.include_headers ?? '');
+    }
     const identity = [api, source, selected, s[field], address, provider, s.reverse_proxy, s[source + '_endpoint'],
         s.vertexai_region, s.azure_deployment_name, s.azure_api_version, s.openrouter_providers,
         s.openrouter_allow_fallbacks, s.additional_parameters?.[source], overrides];
+    if (customResponses(s)) identity.push(s.custom_api_format, !!s.custom_openai_responses_websocket);
     return result(identity, chatSources.has(source) && named(selected) &&
         (!(custom || azure) || origin) && (!s.reverse_proxy || proxy) &&
         (!azure || named(s.azure_deployment_name)) && !overrides.some(v => v != null && String(v).trim()) &&

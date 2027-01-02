@@ -3,6 +3,7 @@ import { assemble, independent, kinds, modes, parameters, profile, readConfig, b
 import { independentRequest, listModels, requestBody } from './transport.js';
 import { sha256HexSync } from '../progress/digest.js';
 import { hostBinding, profileBinding } from './route.js';
+import { canOmitReasoning, generateCurrent } from './current.js';
 import { clearLocalKeys, keepLocalKeys, localEntry, replaceLocal, seal, unseal,
     publishTemplate, readTemplate, copyTemplate, libraryOf, saveLibrary } from './local.js';
 import { appendDraft, editLibrary, fromHost, portable } from './library.js';
@@ -92,6 +93,7 @@ function route(ctx, p, hasRelay) {
     try { preset = ctx.getPresetManager?.(ctx.mainApi)?.getSelectedPresetName?.(); } catch { /* optional host metadata */ }
     const binding = hostBinding(ctx, model);
     return { call, engine: ctx.mainApi, source, model, preset, ...binding,
+        ...(!quiet && canOmitReasoning(ctx) ? { omitReasoning: true } : {}),
         label: ctx.aminPreview === true ? '本机示例（模拟回复，不联网）' :
             [modes[p.mode], ctx.mainApi, source, model, binding.hint, quiet && preset].filter(Boolean).join(' · ') };
 }
@@ -110,7 +112,7 @@ function schedule(key, job) {
     return task;
 }
 const publicErrors = new Set(['EXPIRED','DECLINED','PROMPT_SIZE','MODEL_CHANGED','AI_CONFIG','UNAVAILABLE',
-    'HTTP','FORMAT','INTERRUPTED','TRUNCATED','STREAM','LIMIT','EMPTY','EXPIRED_KEY','TIMEOUT']);
+    'HTTP','FORMAT','INTERRUPTED','TRUNCATED','STREAM','LIMIT','EMPTY','EXPIRED_KEY','TIMEOUT','RESPONSES_REASONING']);
 
 export function createAI({ scope, manifest, assertActive, signal, confirm, settings = () => null,
     aiIdentity = () => ({ instance: 'local', version: 0 }), verifyAI,
@@ -220,7 +222,8 @@ export function createAI({ scope, manifest, assertActive, signal, confirm, setti
             };
             const details = independent(p) ? (secret ? '随请求携带本页密钥。' : '本次不携带密钥。') :
                 p.mode === 'profile' ? (inputOnly ? '不附加酒馆连接的预设与指令。' : '采用连接的采样参数，不切换主聊天。') :
-                p.mode === 'quiet' ? '酒馆会按静默预设另行组装上下文，可能附带聊天和世界书。' : '宿主可能另附自身设置。';
+                p.mode === 'quiet' ? '酒馆会按静默预设另行组装上下文，可能附带聊天和世界书。' :
+                target.omitReasoning ? '本次使用 Responses，省略推理强度。酒馆聊天设置保持不变。' : '宿主可能另附自身设置。';
             const ok = automatic ? automatic === routeSnapshot().stamp : await untilAborted(confirm({
                 title: independent(p) ? '交给独立模型' : '交给酒馆模型',
                 description: [manifest.name || app || '写作', '本次使用' + target.label + '，可能产生费用。', details,
@@ -290,8 +293,14 @@ export function createAI({ scope, manifest, assertActive, signal, confirm, setti
                 return value?.content;
             }
             if (p.mode === 'quiet') return await ctx.generateQuietPrompt({ quietPrompt: text, responseLength: p.maxTokens });
-            return await ctx.generateRaw({ prompt: text, responseLength: p.maxTokens });
-        } catch { throw failure('GENERATION', '酒馆生成失败。'); }
+            return await generateCurrent(ctx, text, p.maxTokens, stopped);
+        } catch (error) {
+            if (p.mode === 'current' && typeof error?.message === 'string' &&
+                /unknown name\s+["']reasoning["']|unsupported parameter:?\s*["']reasoning["']/iu.test(error.message)) {
+                throw failure('RESPONSES_REASONING', '接口拒绝了 reasoning 参数。请核对当前连接的附加请求参数或中转配置。未自动重试，原资料未改动。');
+            }
+            throw failure('GENERATION', '酒馆生成失败。');
+        }
     }
 
     const probeKinds = { plain:'普通文本',params:'当前采样参数',object:'JSON 对象',schema:'JSON Schema',stream:'流式收齐' };

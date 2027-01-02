@@ -1,5 +1,5 @@
 // The directory is the one registration point. Entry modules load on demand.
-const version = '0.8.3';
+const version = '0.8.4';
 function entry(id, name, description, category, color, permissions, load, loadModel, label, extra) {
     return {
         manifest: {
