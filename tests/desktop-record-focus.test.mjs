@@ -193,11 +193,13 @@ test('真实会话桌面搜索和磁贴产生的 ref 与 key 可直接定位，�
         const close = await session.mount(row.id, root, { focusId: row.key ?? row.ref });
         const name = row.id.split('.')[1];
         const by = id => root.querySelector('[data-testid="' + name + '-' + id + '"]');
-        if (name === 'scene') assert.equal(by('tab-clock').className, 'primary');
+        if (name === 'scene') assert.equal(by('tab-clock').getAttribute('aria-selected'), 'true');
         else assert.ok(by('focus'), name + ' ' + root.textContent.slice(0,120));
         if (name === 'status') {
-            assert.equal(by('value-1-0').closest('[hidden]'), null);
-            assert.ok(by('value-0-0').closest('[hidden]'));
+            assert.equal(by('tab-view').getAttribute('aria-selected'), 'true');
+            assert.equal(by('value-1-0').closest('details').open, true);
+            assert.equal(by('value-0-0').closest('details').open, false);
+            assert.equal(by('value-1-0').closest('[hidden],[data-amin-offpage]'), null);
         }
         if (name === 'copies') assert.equal(by('card-1').open, true);
         if (name === 'dice') assert.ok(by('receipt-13').closest('details').open);

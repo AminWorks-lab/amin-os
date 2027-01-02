@@ -24,11 +24,18 @@ def exercise(page):
         tid(name).click()
 
     def expand(name):
+        if name == 'progress-history':
+            click('status-tab-history')
         panel = tid(name)
         if not panel.evaluate('e=>e.open'):
             panel.locator('summary').first.click()
 
+    def balance(n):
+        click('status-tab-view')
+        expect(tid('status-value-0-0')).to_have_text(n)
+
     def amount(n):
+        click('status-tab-edit')
         tid('status-value-0-0').fill(str(n))
         click('progress-save')
         expect(tid('progress-notice')).to_contain_text('已保存到当前进度')
@@ -72,13 +79,15 @@ def exercise(page):
         click('progress-backup-open-0')
 
     def load_undo(previous):
+        expand('progress-history')
         click('progress-load-0')
         expect(tid('consent-preview')).to_contain_text('余额')
         click('consent-yes')
-        expect(tid('status-value-0-0')).to_have_value('100')
+        balance('100')
+        click('status-tab-edit')
         click('progress-undo')
         click('consent-yes')
-        expect(tid('status-value-0-0')).to_have_value(previous)
+        balance(previous)
 
     setup(100)
     expand('progress-history')
@@ -98,8 +107,9 @@ def exercise(page):
     click('open-status')
     expand('progress-history')
     expect(tid('progress-saved-note-0')).to_have_text(NOTE)
-    expect(tid('status-value-0-0')).to_have_value('70')
+    balance('70')
     print('PASS H01 保存、编辑、重开后纯文本备注与余额独立')
+    expand('progress-history')
     click('progress-versions')
     click('progress-filters')
     tid('progress-filter-speaker').select_option(label='角色 · 林岚')
@@ -115,7 +125,7 @@ def exercise(page):
     click('progress-latest')
     expect(tid('progress-results')).to_contain_text('第 1 条起')
     click('progress-back-editor')
-    expect(tid('status-value-0-0')).to_have_value('70')
+    balance('70')
     print('PASS H02 按发言人筛选、较早、较新、最新、返回编辑不改当前值')
     expand('progress-history')
     point, branch = export(), export(True)
@@ -128,7 +138,7 @@ def exercise(page):
     click('progress-backup-open-0')
     click('consent-yes')
     expect(tid('progress-saved-note-0')).to_have_text(NOTE)
-    expect(tid('status-value-0-0')).to_have_value('70')
+    balance('70')
     load_undo('70')
     print('PASS H03 下载真实单档，删除名称、取消、收纳、读回与撤销')
     room('b', '书房')
@@ -137,22 +147,22 @@ def exercise(page):
     expect(tid('progress-notice')).to_contain_text('归属')
     expect(tid('consent-yes')).to_have_count(0)
     expect(tid('progress-title-0')).to_have_count(0)
-    expect(tid('status-value-0-0')).to_have_value('45')
+    balance('45')
     inspect(branch)
     expect(tid('consent-yes')).to_have_text('收纳存档')
     click('consent-yes')
     expect(tid('progress-saved-note-0')).to_have_text(NOTE)
-    expect(tid('status-value-0-0')).to_have_value('45')
+    balance('45')
     load_undo('45')
     room('g', '海边')
     setup(12)
     inspect(branch)
     expect(tid('progress-notice')).to_contain_text('同一账号')
     expect(tid('progress-title-0')).to_have_count(0)
-    expect(tid('status-value-0-0')).to_have_value('12')
+    balance('12')
     room('a', '车站')
     click('open-status')
-    expect(tid('status-value-0-0')).to_have_value('70')
+    balance('70')
     print('PASS H04 普通档拒绝其他聊天，分支只在同角色收纳，群聊拒绝，源聊不变')
 
 

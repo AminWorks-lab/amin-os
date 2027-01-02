@@ -15,6 +15,10 @@ export function mountEditor(root, options) {
     let active = selected?.id ?? value.people[0]?.id, disposed = false, epoch = 0, frame, generation;
     let invalidate = () => {};
     const expanded = new Set();
+    const collapsed = new Set();
+    let panels, firstDraw = true;
+    const sectionPages = { traits: 'traits', experiences: 'traits', bindings: 'traits',
+        live: 'links', excerpts: 'links', permissions: 'manage', ai: 'manage', 'appearance-section': 'view' };
     function add(parent, tag, label, id, css = '') {
         const node = doc.createElement(tag);
         if (id) node.dataset.testid = 'characters-' + id;
@@ -33,11 +37,15 @@ export function mountEditor(root, options) {
         return () => live() && stamp === epoch;
     }
     const open = (parent, name, title) => {
+        if (panels && parent === page) parent = panels[sectionPages[name]];
         const box = add(parent, 'details', '', name);
         add(box, 'summary', title);
-        box.open = expanded.has(name);
+        box.open = expanded.has(name) || !!panels && !collapsed.has(name) &&
+            ['traits', 'live', 'permissions'].includes(name);
         box.ontoggle = () => {
-            if (live() && page.contains(box)) box.open ? expanded.add(name) : expanded.delete(name);
+            if (!live() || !page.contains(box)) return;
+            if (box.open) { expanded.add(name); collapsed.delete(name); }
+            else { expanded.delete(name); collapsed.add(name); }
         };
         return add(box, 'div', '', '', 'stack');
     };
@@ -292,9 +300,24 @@ export function mountEditor(root, options) {
             add(page, 'p', readOnly ? '当时还没有人物记录。' : '写下一个姓名即可保存。外观、经历和自定属性可以慢慢补充。', '', 'muted');
             return;
         }
+        const tabs = [['view', '档案'], ['traits', '属性经历'], ['links', '关联'], ['manage', '管理']];
+        panels = options.pages && Object.fromEntries(tabs.map(([key]) =>
+            [key, add(page, 'div', '', 'panel-' + key, 'stack')]));
+        const profile = panels?.view ?? page;
+        const main = add(profile, 'section', '', '', 'panel stack');
+        function update(key, text) {
+            p[key] = text;
+            const pos = value.people.indexOf(p);
+            picker.children[pos].textContent = label(p, pos);
+            changed();
+        }
+        field(main, '姓名', 'name', p.name, v => update('name', v));
+        if (!readOnly) check(main, '标记为主角', 'lead', p.lead, v => update('lead', v));
+        else if (p.lead) add(main, 'span', '主角', '', 'badge');
+        field(main, fields.status, 'status', p.status ?? '', v => update('status', v), 2);
         const routes = !readOnly && options.shortcuts?.list('person');
         if (routes?.length) {
-            const bar = add(page, 'div', '', 'shortcuts', 'row');
+            const bar = add(main, 'div', '', 'shortcuts', 'row');
             for (const {id, label} of routes) button(bar, label, 'shortcut-' + id, async () => {
                 const stillHere = ticket();
                 const saved = options.saved?.people.find(person => person.id === p.id);
@@ -327,18 +350,8 @@ export function mountEditor(root, options) {
                 }, 'quiet');
             }
         }
-        const main = add(page, 'section', '', '', 'panel stack');
-        function update(key, text) {
-            p[key] = text;
-            const pos = value.people.indexOf(p);
-            picker.children[pos].textContent = label(p, pos);
-            changed();
-        }
-        field(main, '姓名', 'name', p.name, v => update('name', v));
-        if (!readOnly) check(main, '标记为主角', 'lead', p.lead, v => update('lead', v));
-        else if (p.lead) add(main, 'span', '主角', '', 'badge');
         field(main, fields.age, 'age', p.age ?? '', v => update('age', v));
-        for (const key of ['identity', 'personality', 'status']) field(main, fields[key], key, p[key] ?? '', v => update(key, v), 2);
+        for (const key of ['identity', 'personality']) field(main, fields[key], key, p[key] ?? '', v => update(key, v), 2);
         let appearance;
         if (!readOnly || p.appearance || p.wear || p.skills) {
             const body = open(page, 'appearance-section', '外观、穿戴与技能');
@@ -373,9 +386,20 @@ export function mountEditor(root, options) {
                 const saved = preferences?.read();
                 advice(p, saved);
                 settings(p, saved);
-            } catch (error) { add(page, 'div', error.message, '', 'notice error'); }
-            remove(page, '删除此人物', 'delete', value.people, value.people.indexOf(p),
+            } catch (error) { add(panels?.manage ?? page, 'div', error.message, '', 'notice error'); }
+            remove(panels?.manage ?? page, '删除此人物', 'delete', value.people, value.people.indexOf(p),
                 () => '删除“' + (p.name || '未命名') + '”的当前档案及摘录，不修改其他应用。');
+        }
+        if (panels) {
+            const available = tabs.filter(([key]) => panels[key].children.length);
+            for (const panel of Object.values(panels)) panel.hidden = !panel.children.length;
+            const nav = available.length > 1 && options.pages(page, {
+                prefix: 'characters', label: '人物', initial: 'view',
+                tabs: available.map(([key, label]) => ({ key, label, panel: panels[key] })),
+                onChange() { epoch++; invalidate(); },
+            });
+            if (nav && (focus === 'name' || (firstDraw && options.focusId))) nav.select('view');
+            firstDraw = false;
         }
         if (focus) page.querySelector('[data-testid="characters-' + focus + '"]')?.focus();
     }

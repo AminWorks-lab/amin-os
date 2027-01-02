@@ -12,8 +12,8 @@ from unittest.mock import patch
 from playwright.sync_api import expect, sync_playwright
 
 sys.stdout.reconfigure(encoding='utf-8')
-base = runpy.run_path(str(Path(__file__).with_name('test-platform-browser.py')))
-ROOT, SOURCE = base['ROOT'], base['SOURCE']
+suite = runpy.run_path(str(Path(__file__).with_name('test-linkage-browser.py')))
+base = suite['base']
 
 
 def exercise(page):
@@ -33,6 +33,8 @@ def exercise(page):
     def expand(name):
         panel = tid(name)
         expect(panel).to_be_attached()
+        if name == 'progress-history' and tid('status-tab-history').count():
+            click('status-tab-history')
         if not panel.evaluate('el=>el.open'):
             panel.locator('summary').first.click()
 
@@ -45,6 +47,8 @@ def exercise(page):
     def app(name):
         click('nav-home')
         click('open-' + name)
+        if name == 'status':
+            click('status-tab-edit')
         expect(tid('progress-source')).to_be_visible()
 
     def room(key, label):
@@ -58,6 +62,7 @@ def exercise(page):
 
     def start(n):
         click('install-status')
+        click('status-tab-edit')
         click('status-add')
         tid('status-name-0-0').fill('余额')
         tid('status-type-0-0').select_option('number')
@@ -80,9 +85,11 @@ def exercise(page):
         click('nav-storage')
 
     def clear(name):
+        click('storage-tab-usage')
         click('clear-' + name)
         yes('永久清除')
         expect(tid('clear-' + name)).to_have_count(0)
+        click('storage-tab-backup')
 
     def export(button):
         with page.expect_download() as task:
@@ -152,6 +159,7 @@ def exercise(page):
     yes('核对状态差异')
     expect(tid('consent-preview')).to_contain_text('余额')
     yes('只恢复状态栏')
+    click('status-tab-edit')
     expect(amount).to_have_value('100')
     app('copies')
     expect(copy_text()).to_have_value(second)
@@ -171,6 +179,7 @@ def exercise(page):
     click('consent-cancel')
     expect(tid('progress-notice')).to_contain_text('未清空')
     recent(2, editor=True)
+    click('status-tab-edit')
     expect(amount).to_have_value('70')
     amount.fill('42')
     save()
@@ -251,12 +260,14 @@ def exercise(page):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--browser', default='C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe')
+    parser.add_argument('--workspace', action='store_true', help='Build a disposable offline preview')
     args = parser.parse_args()
-    digest = sha256(SOURCE.read_bytes()).hexdigest().upper()
-    print(SOURCE.name, digest)
     errors = []
-    with TemporaryDirectory(dir=ROOT / 'dist', prefix='.vault-edge-') as tmp, \
+    with suite['local_preview'](args.workspace) as source, \
+            TemporaryDirectory(dir=source.parent, prefix='.vault-edge-') as tmp, \
             patch.dict(os.environ, {'TMP': tmp, 'TEMP': tmp, 'TMPDIR': tmp}), sync_playwright() as p:
+        digest = sha256(source.read_bytes()).hexdigest().upper()
+        print(source.name, digest)
         browser = p.chromium.launch(executable_path=args.browser, headless=True, downloads_path=tmp,
             args=['--mute-audio', '--disable-extensions', '--disable-background-networking',
                   '--disable-sync', '--no-first-run', '--host-resolver-rules=MAP * ~NOTFOUND'])
@@ -272,10 +283,10 @@ def main():
             page = context.new_page()
             page.on('pageerror', lambda error: errors.append(str(error)))
             try:
-                page.goto(SOURCE.as_uri())
+                page.goto(source.as_uri())
                 exercise(page)
                 assert not errors, errors
-                assert sha256(SOURCE.read_bytes()).hexdigest().upper() == digest, 'Preview changed during run'
+                assert sha256(source.read_bytes()).hexdigest().upper() == digest, 'Preview changed during run'
                 print('PASS V08 预览哈希未变，无外发请求或页面异常')
             except Exception:
                 print(errors, page.locator('#amin-platform .window').inner_text(timeout=1000)[:1500])

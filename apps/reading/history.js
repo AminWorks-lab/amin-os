@@ -23,15 +23,15 @@ function describe(item) {
         version && '稿件 ' + version, item.temporary && '仅本次会话'].filter(Boolean).join(' · ');
 }
 
-export function mountHistory({ page, library = page, floor, voice, add, button, signal, run, active, stop }) {
+export function mountHistory({ page, floor, voice, add, button, signal, run, active, stop, paged }) {
     if (!voice?.history) return;
     const doc = page.ownerDocument;
     // host/floors.js uses numeric swipe positions when no stable marker exists.
     const marked = typeof floor?.candidateId === 'string' && !!floor.candidateId.trim() &&
         typeof floor.messageId === 'string' && !!floor.messageId.trim();
     let candidateOnly = marked, batch;
-    const details = add(library, 'details', '', '', 'history');
-    add(details, 'summary', '', marked ? '本条候选录音与本聊天音频库' : '本聊天的本机音频库');
+    const details = add(page, paged ? 'div' : 'details', paged ? 'stack' : '', '', 'history');
+    add(details, paged ? 'strong' : 'summary', '', marked ? '本条候选录音与本聊天音频库' : '本聊天的本机音频库');
     const layout = add(details, 'div', 'stack');
     if (marked) {
         const filters = add(layout, 'div', 'row');
@@ -78,13 +78,13 @@ export function mountHistory({ page, library = page, floor, voice, add, button, 
     receipt.setAttribute('role', 'status');
     const list = add(layout, 'div', 'stack');
     const more = button(layout, '显示更多', 'history-more', () => { limit += 15; show(); });
-    let items = [], generation = 0, limit = 15;
+    let items = [], generation = 0, limit = 15, visible = false;
     function ensure() {
         signal.throwIfAborted();
         active();
     }
     async function refresh() {
-        if (signal.aborted || !details.open) return;
+        if (signal.aborted || !visible) return;
         const token = ++generation;
         receipt.textContent = '正在读取音频库…';
         try {
@@ -97,10 +97,18 @@ export function mountHistory({ page, library = page, floor, voice, add, button, 
             if (token === generation && !signal.aborted) receipt.textContent = '本机音频库读取失败，请重试。';
         }
     }
-    details.ontoggle = () => {
-        if (details.open) refresh();
-        else { generation++; items = []; list.replaceChildren(); }
-    };
+    function enter() {
+        visible = true;
+        refresh();
+    }
+    function leave() {
+        visible = false;
+        generation++;
+        items = [];
+        list.replaceChildren();
+        if (paged) closeOther?.();
+    }
+    if (!paged) details.ontoggle = () => details.open ? enter() : leave();
     search.oninput = () => { limit = 15; show(); };
     function current() {
         if (signal.aborted) return false;
@@ -180,8 +188,8 @@ export function mountHistory({ page, library = page, floor, voice, add, button, 
             await refresh();
         } catch { if (!signal.aborted) receipt.textContent = '删除未确认，请刷新音频库核对。'; }
     }
-    mountOtherHistory({ page, voice, add, button, signal, run, active, stop });
-    return refresh;
+    const closeOther = mountOtherHistory({ page, voice, add, button, signal, run, active, stop });
+    return { refresh, enter, leave };
 }
 
 function mountOtherHistory({ page, voice, add, button, signal, run, active, stop }) {
@@ -210,8 +218,12 @@ function mountOtherHistory({ page, voice, add, button, signal, run, active, stop
         grant.hidden = false;
         close.hidden = true;
     }
-    details.ontoggle = () => { if (!details.open) reset(); };
+    details.ontoggle = () => { if (!details.open && controller) reset(); };
     signal.addEventListener('abort', reset, { once: true });
+    return () => {
+        details.open = false;
+        if (controller) reset();
+    };
     function valid(stamp) {
         if (stamp !== serial || signal.aborted || !details.open) return false;
         active();

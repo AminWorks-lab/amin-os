@@ -6,7 +6,8 @@ import { mountRangePresets } from './range-presets.js';
 import { verifyWorld } from './books.js';
 import { recoverEvents } from './recovery.js';
 
-function elements(root) {
+function elements(root, visible) {
+    let working = 0;
     function add(parent, tag, text, css = '', test = '') {
         const el = root.ownerDocument.createElement(tag);
         if (text !== undefined) el.textContent = text;
@@ -19,11 +20,12 @@ function elements(root) {
         const button = add(parent, 'button', label, css, test);
         button.type = 'button';
         button.onclick = () => {
-            if (button.disabled || !root.contains(button)) return;
+            if (button.disabled || !visible() || !root.contains(button)) return;
+            working++;
             button.disabled = true;
-            Promise.resolve().then(callback).catch(error => {
-                if (root.contains(button)) notice(error.message, true);
-            }).finally(() => { button.disabled = false; });
+            Promise.resolve().then(() => { if (visible()) return callback(); }).catch(error => {
+                if (visible() && root.contains(button)) notice(error.message, true);
+            }).finally(() => { working--; button.disabled = false; });
         };
         return button;
     }
@@ -36,12 +38,14 @@ function elements(root) {
         return field;
     }
     const message = add(root, 'div', '', 'notice', 'notice');
+    message.hidden = true;
     message.setAttribute('role', 'status');
     function notice(text, bad = false) {
         message.textContent = text;
+        message.hidden = !text;
         message.classList.toggle('error', bad);
     }
-    return { add, run, flag, notice };
+    return { add, run, flag, notice, busy: () => working > 0 };
 }
 
 const title = mode => ({ read: '只作参考', review: '每次核对', auto: '明确赋值时自动', skip: '不提供' }[mode]);
@@ -55,22 +59,25 @@ function fieldSelector(root, fields, ui, options) {
     const tools = add(root, 'div', '', 'row');
     const summary = add(root, 'small', '', 'muted', 'budget');
     const fieldsBox = add(root, 'div', '', 'stack');
+    options.groups = fieldsBox;
     const selected = new Map(), panels = new Map(), cards = new Map();
     function stats() {
         const needle = filter.value.toLocaleLowerCase().trim();
         let visible = 0, count = 0, chars = 0, hidden = 0;
-        const open = new Set();
+        const open = new Set(), counts = new Map();
         for (const [field, select] of selected) {
             const card = cards.get(field);
             card.hidden = ![field.name, field.title, field.value].some(s => s.toLocaleLowerCase().includes(needle));
             if (!card.hidden) { open.add(field.owner); visible++; }
             if (select.disabled || select.value === 'skip') continue;
             if (card.hidden) hidden++;
+            counts.set(field.owner, (counts.get(field.owner) ?? 0) + 1);
             count++;
             chars += field.value.length + field.title.length;
         }
         for (const [owner, panel] of panels) {
             panel.hidden = !open.has(owner);
+            panel.firstChild.textContent = panel.dataset.name + ' · 已选 ' + (counts.get(owner) ?? 0);
             if (needle && !panel.hidden) panel.open = true;
         }
         summary.textContent = '显示 ' + visible + ' 项，选中 ' + count + '/120 · 字段内容 ' + chars + ' 字符' +
@@ -82,6 +89,7 @@ function fieldSelector(root, fields, ui, options) {
     for (const [i, field] of fields.entries()) {
         if (!panels.has(field.owner)) {
             const section = add(fieldsBox, 'details', '', 'panel stack');
+            section.dataset.name = field.name;
             section.open = panels.size === 0;
             add(section, 'summary', field.name);
             panels.set(field.owner, section);
@@ -113,7 +121,8 @@ function fieldSelector(root, fields, ui, options) {
         }
         stats();
     }
-    run(tools, 'all', '全部设为核对', () => change('review'));
+    run(tools, 'all', '显示项设为核对', () => change('review'));
+    run(tools, 'readonly', '显示项只读', () => change('read'), 'quiet');
     run(tools, 'none', '全部不提供', () => change('skip'), 'quiet');
     if (!automatic) options.loadModes = modes => {
         filter.value = '';
@@ -228,7 +237,7 @@ function automaticBudget(pane, ui, host, saved, include, choices, picker) {
 }
 
 function review(root, job, ui, commit, discard) {
-    const { add, flag, run, notice } = ui;
+    const { add, flag, run } = ui;
     const { tx, events, source, recovery } = job;
     const selectedBatch = () => recovery ? recovery.selected() : selectedActions(events);
     const box = add(root, 'section', '', 'panel stack', 'review');
@@ -262,8 +271,7 @@ function review(root, job, ui, commit, discard) {
         const { commands } = selectedBatch();
         tx.validate(commands);
         if (await tx.commit(commands, '采纳第 ' + source.floor + ' 楼的剧情变化', { verify:job.verify })) {
-            commit();
-            notice('所选事件已一起保存。可在任一进度应用中撤销。');
+            commit('所选事件已一起保存。可在任一进度应用中撤销。');
         }
     }, 'primary');
     run(actions, 'ignore', '忽略本批', discard, 'quiet');
@@ -358,43 +366,78 @@ export function activate(ctx) {
             if (!disposed && !ctx.signal.aborted) ctx.notify(status);
         } finally { running = false; refresh?.(); }
     }
-    function mount(root, { viewSignal } = {}) {
+    function mount(root, { viewSignal, action } = {}) {
         if (disposed || ctx.signal.aborted || viewSignal?.aborted) return ()=>{};
         closeView?.();
         closeView=close;
         const page = root.ownerDocument.createElement('div');
         root.append(page);
         page.className = 'stack';
-        const tabs = root.ownerDocument.createElement('div');
-        tabs.className = 'row';
-        page.append(tabs);
-        const ui = elements(page);
-        const { add, run, flag, notice } = ui;
-        const area = add(page, 'div', '', 'stack');
-        let control, release, tab = 'manual';
-        const labels = { manual: '核对本楼', initial: '联合建档', automatic: '自动分析' };
-        const buttons = Object.entries(labels).map(([key, label]) => run(tabs, key, label, () => draw(key)));
-        function draw(next = tab) {
-            if (viewSignal?.aborted || ctx.signal.aborted) return;
-            tab = next;
-            control?.abort();
-            release?.();
-            release = null;
-            control = new AbortController();
-            const { signal } = control;
+        const labels = { view: '核对本楼', initial: '联合建档', automatic: '自动分析' };
+        const slots = new Map(), sessions = new Map();
+        const tabs = Object.entries(labels).map(([key, label]) => {
+            const panel = root.ownerDocument.createElement('div');
+            panel.className = 'stack';
+            slots.set(key, panel);
+            page.append(panel);
+            return { key, label, panel };
+        });
+        let tab, buttons, nav;
+        function drop(key) {
+            const job = sessions.get(key);
+            if (!job) return;
+            sessions.delete(key);
+            job.control.abort();
+            job.release?.();
+            job.body.remove();
+        }
+        function switchTo(key) {
+            if (viewSignal?.aborted || ctx.signal.aborted || closeView !== close) return;
+            const previous = sessions.get(tab);
+            // Keep edits private to this window. A request already in flight
+            // must never complete against a different panel or confirmation.
+            if (previous) {
+                if (!previous.verify || previous.busy() || previous.body.querySelector('fieldset:disabled')) drop(tab);
+                else previous.body.remove();
+            }
+            tab = key;
+            if (!nav) {
+                tabs.forEach(({ key, panel }, index) => {
+                    panel.hidden = key !== tab;
+                    buttons[index].className = key === tab ? 'primary' : '';
+                    buttons[index].setAttribute('aria-pressed', String(key === tab));
+                });
+            }
+            const draft = sessions.get(tab);
+            if (draft) {
+                try {
+                    ctx.assertActive();
+                    draft.verify?.();
+                    slots.get(tab).append(draft.body);
+                    return;
+                } catch { drop(tab); }
+            }
+            draw();
+            if (draft) sessions.get(tab)?.notice('候选或资料已变化，请重新选择。', true);
+        }
+        function draw() {
+            if (viewSignal?.aborted || ctx.signal.aborted || closeView !== close) return;
+            drop(tab);
+            const body = root.ownerDocument.createElement('div');
+            body.className = 'stack';
+            slots.get(tab).append(body);
+            const ui = elements(body, () => page.contains(body) && closeView === close);
+            const { add, run, flag, notice } = ui;
+            const area = add(body, 'div', '', 'stack');
+            const work = { body, busy: ui.busy, notice, control: new AbortController() };
+            sessions.set(tab, work);
+            const { signal } = work.control;
             const check = () => {
                 ctx.assertActive();
                 if (signal.aborted) throw Error('此页面已关闭。');
             };
-            area.replaceChildren();
-            buttons.forEach((b, i) => {
-                const active = Object.keys(labels)[i] === tab;
-                b.className = active ? 'primary' : '';
-                b.setAttribute('aria-pressed', String(active));
-            });
-            notice('');
             if (tab === 'initial') {
-                release = mountGeneration(area, { ctx, signal, notice });
+                work.release = mountGeneration(area, { ctx, signal, notice, bind: verify => { work.verify = verify; } });
                 return;
             }
             const automatic = tab === 'automatic';
@@ -408,14 +451,18 @@ export function activate(ctx) {
                         ' 字符执行。调整请重新授权。' : '已授权上限 · 每次 ' + saved.limit + ' 字符。','muted','auto-current');
                     add(area, 'p', saved.route + ' · ' + saved.fields.length + ' 个字段' +
                         (saved.includeUser ? ' · 带入相邻用户输入' : ' · 仅正文'));
-                    for (const field of saved.fields) add(area, 'small', field.title + ' · ' + title(field.mode), 'muted');
+                    const scope = add(area, 'details', '', 'stack', 'auto-fields');
+                    add(scope, 'summary', '已授权字段 · ' + saved.fields.length);
+                    for (const field of saved.fields) add(scope, 'small', field.title + ' · ' + title(field.mode), 'muted');
                     run(area, 'off', '撤销本聊天授权', async () => {
                         await ctx.analysis.disable();
+                        check();
                         pending = null;
                         status = '';
                         announce();
+                        drop('view');
                         draw();
-                        notice('已撤销，不会再发起自动分析。');
+                        sessions.get(tab)?.notice('已撤销，不会再发起自动分析。');
                     });
                 }
                 add(area, 'p', '默认由你确认所有变化。只有单条完整回复恰好为“组名 · 字段名=数值”，且这个状态数值已逐项授权，才允许自动保存。', 'muted');
@@ -424,12 +471,16 @@ export function activate(ctx) {
                 const job = currentJob();
                 if (status) notice(status,existed && !job);
                 if (job) {
-                    const clear = () => {
+                    work.verify = () => {
+                        if (currentJob() !== job) throw Error('本批建议已失效。');
+                    };
+                    const clear = text => {
                         if (pending !== job) return;
                         pending = null;
                         status = '';
                         announce();
                         refresh?.();
+                        if (text) sessions.get('view')?.notice(text);
                     };
                     const verify = () => {
                         check();
@@ -442,17 +493,30 @@ export function activate(ctx) {
                     review(area, { ...job, verify }, ui, clear, clear);
                     return;
                 }
-                add(area, 'h3', '从完成的回复中核对事实');
-                add(area, 'p', '挑选本次需要的字段，查看依据和改动，再决定是否一起保存。不会重写聊天。');
+                const overview = add(area, 'section', '', 'panel stack', 'summary');
+                try {
+                    const source = sourceOf(ctx.host.timeline());
+                    add(overview, 'strong', '第 ' + source.floor + ' 楼 · 当前回复');
+                    const text = source.reply.trim();
+                    add(overview, 'p', text.length > 130 ? text.slice(0, 130) + '…' : text, '', 'excerpt');
+                } catch (error) {
+                    add(overview, 'strong', '核对当前回复');
+                    add(overview, 'p', error.message, 'muted');
+                }
+                add(overview, 'small', '自动分析' + (saved?.paused ? '已暂停' :
+                    saved ? '已开启 · ' + saved.fields.length + ' 个字段' : '未开启'), 'muted');
+                work.overview = overview;
                 if (running) return;
             }
             const start = run(area, 'start', automatic ? '选择自动分析范围' : '选择本楼资料', async () => {
                 const tx = await ctx.batch.open({ signal });
                 check();
                 if (!tx) return;
+                work.verify = () => tx.assertActive();
                 const fields = fieldsOf(tx).filter(f=>!automatic || !f.manualOnly);
                 if (!fields.length) throw Error('没有可建议修改的字段。请先保存资料，或在人物与世界面板中开启建议权限。');
                 start.hidden = true;
+                if (work.overview) work.overview.hidden = true;
                 const pane = add(area, 'div', '', 'panel stack');
                 add(pane, 'strong', tx.label + ' · 版本 ' + tx.version);
                 if (!automatic) {
@@ -468,6 +532,7 @@ export function activate(ctx) {
                 const choices = fieldSelector(pane, fields, ui, picker);
                 const readBudget = automatic && automaticBudget(pane,ui,ctx.host,saved,include,choices,picker);
                 const actions = add(pane, 'div', '', 'row');
+                pane.insertBefore(actions, picker.groups);
                 run(actions, 'reset', '重新选择', () => draw(), 'quiet');
                 if (automatic) {
                     run(actions, 'authorize', '核对授权范围', async () => {
@@ -485,6 +550,7 @@ export function activate(ctx) {
                 const statusRules = fields.some(f => f.owner === 'amin.status' && !f.applied) ?
                     statusRulePicker(pane,tx,choices,ui,ensureActive,()=>refreshManual()) : undefined;
                 const rangeArea = ctx.rangePresets && add(pane,'div','','stack');
+                if (rangeArea) pane.insertBefore(rangeArea, picker.groups);
                 if (template) {
                     run(actions, 'template', '记住本聊天选项', async () => {
                         tx.assertActive();
@@ -497,7 +563,7 @@ export function activate(ctx) {
                             manual: { includeUser: include.checked, fields: items, options } }, template.version);
                         check();
                         draw();
-                        notice('已记住手动核对选项和字段标识，不保存参考正文或授权自动分析。');
+                        sessions.get(tab)?.notice('已记住手动核对选项和字段标识，不保存参考正文或授权自动分析。');
                     }, 'quiet');
                 }
                 let reference = null, refMessage, referenceEpoch = 0;
@@ -688,7 +754,12 @@ export function activate(ctx) {
                             throw error;
                         }
                         pane.hidden = true;
-                        const finish = () => { status = ''; draw(); };
+                        const finish = text => {
+                            if (signal.aborted) return;
+                            status = '';
+                            draw();
+                            if (text) sessions.get(tab)?.notice(text);
+                        };
                         review(area, { source, tx, events, recovery,
                             back() { pane.hidden=false; more.open=true; notice('已返回，未保存。'); },
                             async verify() {
@@ -721,17 +792,17 @@ export function activate(ctx) {
                 run(more, 'recover', '只核对完整事件', () => analyze(true,true), 'quiet');
                 add(more,'small','结果被截断或部分事件有误时可单独取回完整事件。不会补写残缺内容或自动勾选。','muted');
                 const go = run(actions, 'analyze', '分析本楼', () => analyze(false), 'primary');
+                actions.prepend(go);
                 const abort = add(actions, 'button', '停止等待', '', 'cancel');
                 abort.type = 'button';
                 abort.hidden = true;
             }, 'primary');
         }
-        refresh = () => { if (tab === 'manual') draw(); };
+        refresh = () => { if (tab === 'view') draw(); else drop('view'); };
         function close() {
             if (closeView !== close) return;
             closeView=null;
-            control?.abort();
-            release?.();
+            for (const key of sessions.keys()) drop(key);
             refresh = null;
             viewSignal?.removeEventListener('abort', close);
             ctx.signal.removeEventListener('abort',close);
@@ -739,7 +810,23 @@ export function activate(ctx) {
         }
         viewSignal?.addEventListener('abort', close, { once: true });
         ctx.signal.addEventListener('abort',close,{once:true});
-        draw();
+        nav = ctx.pages?.(page, { prefix: 'linkage', label: '联动', initial: 'view', tabs, onChange: switchTo });
+        if (!nav) {
+            const bar = root.ownerDocument.createElement('div');
+            bar.className = 'row';
+            page.prepend(bar);
+            buttons = tabs.map(({ key, label }) => {
+                const button = root.ownerDocument.createElement('button');
+                button.type = 'button';
+                button.textContent = label;
+                button.dataset.testid = 'link-' + (key === 'view' ? 'manual' : key);
+                button.onclick = () => switchTo(key);
+                bar.append(button);
+                return button;
+            });
+        }
+        if (nav && (pending || action === 'review')) nav.select('view');
+        if (!tab) switchTo(nav?.current ?? 'view');
         return close;
     }
     return { mount, afterReply, suggestions, dispose() { disposed=true; pending = null; closeView?.(); } };

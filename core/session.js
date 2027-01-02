@@ -4,6 +4,7 @@ import { checkPresets, editPresets, presetPlan } from './app-presets.js';
 import { bindCompletion } from '../host/completion.js';
 import { selection } from '../host/selection.js';
 import { registerBranchReceiver } from '../host/branch.js';
+import { pages } from '../ui/pages.js';
 
 // Keep a newly observed ambiguity through rapid A -> B -> A transitions,
 // including the interval before its small local transaction finishes.
@@ -1087,6 +1088,7 @@ export async function openSession({ scope, directory, contracts, storage, signal
         return Object.freeze({
             signal: control.signal, assertActive: active, scratch: drafts.get(id).memory,
             store: Object.freeze({ read, write }),
+            pages,
             analysis: m.permissions.includes('analysis') ? analysis(id, runtime) : undefined,
             rangePresets: m.permissions.includes('rangePresets') ? settingsLibrary(id, () => {
                 active();

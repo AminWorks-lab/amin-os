@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { activate } from '../apps/writing/index.js';
+import { pages } from '../ui/pages.js';
 
 const dom = await import('jsdom').catch(error => {
     if (error.code !== 'ERR_MODULE_NOT_FOUND') throw error;
@@ -67,6 +68,105 @@ function fixture(t) {
     }
     return {open,floor,app,ctx,prompts,spoken,input};
 }
+
+ui('写作与楼层窗口独立分页，首屏可编辑、生成和填回，切换不读原件或丢失表单', async t => {
+    const {ctx, open, floor, prompts} = fixture(t);
+    ctx.pages = pages;
+    let reads = 0;
+    const sources = ctx.host.listSources;
+    ctx.host.listSources = (...args) => {reads++;return sources(...args);};
+    const main = await open(), other = await open(floor('独立'), true);
+    const {by, click, edit} = main;
+    const visible = id => !by(id).closest('[hidden],[data-amin-offpage],details:not([open])');
+    assert.deepEqual([...by('tabs').children].map(el => el.textContent), ['写作','取材','文风','设置','存稿']);
+    for (const id of ['draft','generate','fill','expand-input','save','speak']) assert.ok(visible(id),id);
+    for (const id of ['load-world','mode','writing-preset','check-saved','undo']) assert.ok(!visible(id),id);
+    edit('draft','主稿');
+    await click('tab-material');
+    assert.ok(visible('load-world'));
+    assert.equal(reads,0);
+    assert.equal(other.by('tab-compose').getAttribute('aria-selected'),'true');
+    await click('tab-style');
+    edit('style','利落');
+    edit('writing-name','未保存文风');
+    await click('tab-settings');
+    edit('request','留有余地');
+    await click('tab-drafts');
+    assert.ok(visible('check-saved'));
+    await click('tab-style');
+    assert.equal(by('writing-name').value,'未保存文风');
+    assert.equal(by('style').value,'利落');
+    await click('tab-settings');
+    assert.equal(by('request').value,'留有余地');
+    await click('back');
+    assert.ok(visible('draft'));
+    assert.equal(by('draft').value,'主稿');
+    assert.deepEqual(prompts,[]);
+    assert.equal(reads,0);
+    assert.equal(ctx.store.read().version,0);
+    assert.equal(ctx.preferences.read().version,0);
+});
+
+ui('取材页可直接勾选和生成，普通翻页保留候选与撤销，重选后自动进入资料清单', async t => {
+    const {ctx, open, input, prompts} = fixture(t);
+    ctx.pages = pages;
+    const {by, click} = await open();
+    const current = key => assert.equal(by('tab-' + key).getAttribute('aria-selected'),'true');
+    await click('tab-material');
+    await click('load-character');
+    by('original-character-0').click();
+    await click('material-back');
+    current('compose');
+    await click('reference-note');
+    current('material');
+    assert.ok(by('reference-preview').open);
+    await click('material-generate');
+    current('compose');
+    assert.match(prompts[0],/陆地/);
+    await click('fill-0');
+    assert.equal(input.value,'甲');
+    await click('tab-style');
+    await click('tab-compose');
+    await click('undo');
+    assert.equal(input.value,'原文字句');
+    await click('retry-reference');
+    current('material');
+    assert.match(by('material-note').textContent,/已选 1 项/);
+    assert.equal(prompts.length,1);
+    await click('clear-reference');
+    await click('tab-compose');
+    assert.equal(by('reference-note').hidden,true);
+    assert.equal(by('undo').hidden,true);
+});
+
+ui('翻页不打断生成，任何页都可以停止等待；记住文风后回到写作，窗口接续后仍有草稿保护', async t => {
+    const {ctx, open, floor, spoken} = fixture(t);
+    ctx.pages = pages;
+    const main = await open(), branch = await open(floor('甲'),true);
+    main.edit('draft','跨窗口');
+    await main.click('tab-style');
+    main.edit('style','多用对白');
+    await main.click('style-remember');
+    assert.equal(main.by('tab-compose').getAttribute('aria-selected'),'true');
+    assert.equal(ctx.store.read().version,0);
+    assert.deepEqual(spoken,[]);
+    await branch.click('tab-drafts');
+    await branch.click('recover-refresh');
+    await branch.click('recover-load-1');
+    assert.equal(branch.by('tab-compose').getAttribute('aria-selected'),'true');
+    assert.equal(branch.by('draft').value,'跨窗口');
+    await branch.click('revert');
+    assert.equal(branch.by('draft').value,'');
+    const gate = Promise.withResolvers();
+    ctx.host.generate = async () => gate.promise;
+    const running = main.click('generate');
+    await main.click('tab-settings');
+    assert.equal(main.by('stop').closest('[hidden],[data-amin-offpage]'),null);
+    await main.click('stop');
+    gate.resolve('["迟到甲","迟到乙"]');
+    await running;
+    assert.equal(main.by('fill-0'),null);
+});
 
 ui('最新楼桌面入口与楼内按同一候选接续，拒绝重复窗口，主草稿及另一候选独立', async t => {
     const { open, floor } = fixture(t);

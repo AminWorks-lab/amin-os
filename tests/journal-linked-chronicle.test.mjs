@@ -110,6 +110,8 @@ test('编年史 · 沿用本聊已存要求，仅重读原始选中楼层，另�
     ui.value.records.push(old);
     await settings(ui);
     ui.fill('instruction','尚未保存的临时要求');
+    assert.equal(ui.el('retry-chronicle'),undefined);
+    await ui.click('organize');
     ui.host.generate=async prompt=>{
         assert.match(prompt,/聚焦对话/u);
         assert.match(prompt,/消息1"/u);

@@ -4,8 +4,10 @@ import {chronicleSettings} from './chronicle.js';
 import {generationSpec,applyGeneration,hookDue,references,readExcerpt} from './model.js';
 import {record,validate,kinds,statuses,knowledge,summary,reminders,sourceOf,sameSource,stillCurrent,nextRange,importFile,exportFile} from './model.js';
 
-const tabs={task:'任务与线索',memory:'事实与记忆',hook:'伏笔',chronicle:'编年史',prior:'前作背景',files:'导入导出'};
+const tabs={task:'任务线索',memory:'事实记忆',hook:'伏笔',chronicle:'编年史',prior:'前作',files:'导入导出'};
 const groups={task:['task','clue'],memory:['fact','memory'],hook:['hook'],chronicle:['chronicle'],prior:['prior']};
+// Keep only the location in this live workspace when a save remounts its editor.
+const navigation=new WeakMap();
 const tabFor=kind=>Object.keys(groups).find(k=>groups[k].includes(kind));
 const numeric=s=>/^\d+$/u.test(s.trim())?Number(s):NaN;
 const span=source=>source.length?'第 '+source[0].floor+'–'+source.at(-1).floor+' 楼':'无来源楼层';
@@ -20,7 +22,11 @@ export function mountEditor(root,options) {
     const ui=controls(root,options);
     const schedule=chronicleSettings(options);
     const {page,add,clear,mark,field,button,ask,note,row,card,dispose,timeline,source,generateDraft,active}=ui;
-    let selected='',tab='task',query='',refine='',drafting=false;
+    const prior=navigation.get(root);
+    const view=prior && options.signal && prior.signal===options.signal && prior.readOnly===!!readOnly ?
+        prior : {signal:options.signal,readOnly:!!readOnly,positions:{}};
+    navigation.set(root,view);
+    let selected='',tab=view.tab || tabFor(v.records[0]?.kind) || 'task',query='',refine='',drafting=false;
     let memoryFor='';
     if(!readOnly && !jump && options.shortcut?.id==='memory'){
         options.assertActive?.();
@@ -45,6 +51,18 @@ export function mountEditor(root,options) {
             tab=tabFor(current.kind);
         }
     }
+    function switchTab(key){
+        selected='';query=refine='';tab=key;drafting=false;draw();
+    }
+    // Reuse one panel. A category change invalidates stale requests and builds
+    // only the selected record, even when the archive has thousands of rows.
+    const categories=Object.entries(tabs).filter(([key])=>!readOnly||key!=='files');
+    page.setAttribute('role','tabpanel');
+    const nav=options.pages?.(ui.editor,{
+        prefix:'journal',label:'档案',initial:tab,
+        tabs:categories.map(([key,label])=>({key,label,panel:page})),
+        onChange(key){if(key!==tab && active())switchTab(key);},
+    });
     function apply(next){
         validate(next);Object.assign(v,next);mark();draw();notice('已更新档案草稿，请保存。');
     }
@@ -59,38 +77,39 @@ export function mountEditor(root,options) {
         if(v.records.length>=2000)throw Error('档案最多保存 2000 条。');
         v.records.unshift(r);mark();select(r);
     }
+    function fold(parent,label,id,css=''){
+        const panel=add(parent,'details','',css,id);
+        const heading=add(panel,'summary',label,'',id+'-toggle');
+        const content=add(panel,'div','','stack');
+        return {panel,heading,content};
+    }
     function draw(){
         clear();
-        note(page,summary(v),'summary');
-        const nav=row(page);
-        for(const [key,title] of Object.entries(tabs)){
-            if(readOnly&&key==='files')continue;
-            button(nav,title,'tab-'+key,()=>{selected='';query=refine='';tab=key;drafting=false;draw();},tab===key?'primary':'',true);
+        page.setAttribute('aria-label',tabs[tab]);
+        if(nav)nav.select(tab);
+        else{
+            const bar=add(page,'div','','row','tabs');
+            for(const [key,title] of categories){
+                const link=button(bar,title,'tab-'+key,()=>switchTab(key),'quiet',true);
+                link.setAttribute('aria-pressed',String(tab===key));
+            }
         }
         if(locating&&!selected){
             note(page,'当前候选中找不到这条可供工具查看的档案，或其归属已变化。请重新选择分类。','missing-focus');
+            button(page,'返回档案','back-from-missing',()=>switchTab(tab),'quiet',true);
             return;
         }
+        view.tab=tab;
         if(tab==='files'){files();return;}
         const rows=timeline();
         const floor=rows.at(-1)?.floor ?? (Number.isInteger(options.floor)?options.floor:0);
-        const due=v.records.filter(r=>hookDue(r,floor));
-        if(!readOnly && !drafting && schedule.valid()){
-            const range=nextRange(v,rows,schedule.current);
-            if(range.length){
-                const dueBar=row(page);
-                button(dueBar,'有一段可整理 · '+span(range),'available-range',()=>{
-                    selected='';query=refine='';tab='chronicle';drafting=true;draw();
-                },'quiet');
-                ui.generateRange(dueBar,'一键整理为待审稿','quick-chronicle',()=>range,chronicleAction());
-            }
+        if(drafting){
+            button(row(page),'返回编年史','organize',()=>{drafting=false;draw();},'quiet');
+            organize(rows);
+            return;
         }
-        if(due.length && !readOnly){
-            const list=card(page,'伏笔到期 · '+due.length);
-            for(const [i,r] of due.entries())button(list,r.title,'due-'+i,()=>select(r));
-        }
-        const bar=row(page);
-        for(const kind of groups[tab]){
+        const bar=!readOnly && row(page);
+        if(bar)for(const kind of groups[tab]){
             const person=kind==='memory' && memoryFor;
             button(bar,person?'为「'+person+'」新增记忆':'新增'+kinds[kind],'add-'+kind,()=>{
                 options.assertActive?.();
@@ -99,12 +118,32 @@ export function mountEditor(root,options) {
                 put(item);
             },'primary');
         }
-        if(tab==='chronicle' && !readOnly){
-            button(bar,drafting?'收起整理':'选段整理','organize',()=>{drafting=!drafting;draw();});
-            if(drafting)organize(rows);
+        const due=v.records.filter(r=>hookDue(r,floor));
+        if(bar && due.length){
+            const list=fold(bar,'到期伏笔 · '+due.length,'due').content;
+            for(const [i,r] of due.entries())button(list,r.title,'due-'+i,()=>select(r));
+        }
+        if(bar){
+            const range=schedule.valid()?nextRange(v,rows,schedule.current):[];
+            if(tab==='chronicle'){
+                const organizeButton=button(bar,'选段整理','organize',()=>{drafting=true;draw();});
+                if(range.length)add(organizeButton,'span',' · '+span(range),'','available-range');
+            }
+            if(range.length){
+                if(tab!=='chronicle')button(bar,'整理'+span(range),'available-range',()=>{
+                    query=refine=selected='';tab='chronicle';drafting=true;draw();
+                },'quiet');
+                ui.generateRange(bar,'一键整理为待审稿','quick-chronicle',()=>range,chronicleAction());
+            }
         }
         const records=v.records.filter(r=>groups[tab].includes(r.kind));
-        const focus=records.find(r=>r.id===selected)||records[0];
+        const focus=records.find(r=>r.id===(selected||view.positions[tab]))||records[0];
+        if(focus){
+            view.positions[tab]=selected=focus.id;
+            browse(records,focus,rows,floor);
+        }else{
+            note(page,'暂无'+tabs[tab]+'。');
+        }
         if(tab!=='prior' && tab!=='chronicle'){
             const current=focus && focus.kind!=='memory' && !focus.receipt ? ()=>({kind:focus.kind,title:focus.title,body:focus.body,time:focus.time}) : null;
             const spec=generationSpec();
@@ -118,9 +157,13 @@ export function mountEditor(root,options) {
                 return {next,id,preview:[kinds[r.kind]+' · '+r.title,r.time,r.body,span(r.source)].join('\n')};
             },proposal=>{selected=proposal.id;query=refine='';apply(proposal.next);});
         }
-        if(!records.length){note(page,'暂无'+tabs[tab]+'。');return;}
-        const current=records.find(r=>r.id===selected)||records[0];selected=current.id;
-        const search=field(page,'筛选本页档案','filter',query,x=>{query=x;filter();},'input',true);
+        note(page,summary(v),'summary');
+    }
+    function browse(records,current,rows,floor){
+        const bar=row(page);
+        const list=fold(bar,'目录与筛选','catalog','stretch');
+        const fields=add(list.content,'div','',tab==='prior'?'stack':'pair');
+        const search=field(fields,'筛选本页档案','filter',query,x=>{query=x;filter(0);},'input',true);
         search.placeholder='标题、正文、人物或关联名称';
         const groupsByStatus={
             task:[...Object.entries(statuses),['clue','仅线索']],
@@ -131,8 +174,8 @@ export function mountEditor(root,options) {
         };
         const choices=groupsByStatus[tab];
         if(!choices?.some(([key])=>key===refine))refine='';
-        if(choices)field(page,tab==='memory'?'按人物筛选':'按状态筛选','filter-by',refine,
-            x=>{refine=x;filter();},[['','全部'],...choices],true);
+        if(choices)field(fields,tab==='memory'?'按人物筛选':'按状态筛选','filter-by',refine,
+            x=>{refine=x;filter(0);},[['','全部'],...choices],true);
         function matchesFilter(r){
             if(!refine)return true;
             if(tab==='task')return refine==='clue'?r.kind==='clue':r.status===refine;
@@ -140,12 +183,23 @@ export function mountEditor(root,options) {
             if(tab==='chronicle')return r.draft===(refine==='draft');
             return refine.startsWith('by:')?r.kind==='memory' && r.person.trim()===refine.slice(3):r.kind===refine;
         }
-        const results=add(page,'div','','row');
-        function filter(start=0){
+        const results=row(list.content);
+        let matches,index;
+        const previous=button(bar,'上一条','previous',()=>select(matches[index-1],true),'quiet',true);
+        const next=button(bar,'下一条','next-record',()=>select(matches[index+1],true),'quiet',true);
+        function showSteps(){previous.hidden=next.hidden=list.panel.open||matches.length<2;}
+        list.panel.ontoggle=showSteps;
+        function filter(start){
             results.replaceChildren();
             const keyword=query.trim();
-            const matches=records.filter(r=>matchesFilter(r) && ([r.title,r.body,r.person,r.work].some(s=>s?.includes(keyword)) ||
+            matches=records.filter(r=>matchesFilter(r) && ([r.title,r.body,r.person,r.work].some(s=>s?.includes(keyword)) ||
                 r.links?.some(link=>link.label.includes(keyword))));
+            index=matches.indexOf(current);
+            showSteps();
+            previous.disabled=index<1;
+            next.disabled=index<0||index+1>=matches.length;
+            list.heading.textContent=(keyword||refine?'筛选结果':'目录与筛选')+' · '+(index>=0?(index+1)+' / ':'')+matches.length;
+            start??=Math.floor(Math.max(0,index)/12)*12;
             if(start>0)button(results,'上一页','previous-page',()=>filter(start-12),'',true);
             for(const [i,r] of matches.slice(start,start+12).entries()){
                 const status=r.draft?'待审核':r.kind==='task'?statuses[r.status]:kinds[r.kind];
@@ -156,7 +210,7 @@ export function mountEditor(root,options) {
             if(matches.length>start+12)button(results,'下一页','next-page',()=>filter(start+12),'',true);
             if(matches.length>12)note(results,(start+1)+'–'+Math.min(start+12,matches.length)+' / '+matches.length);
         }
-        filter(locating?Math.floor(records.indexOf(current)/12)*12:0);
+        filter();
         details(current,rows,filter,floor);
     }
     function pickName(parent, id, input) {
@@ -182,47 +236,59 @@ export function mountEditor(root,options) {
     function details(r,rows,filter,floor){
         const box=card(page,r.draft?'编年史 · 待审核':kinds[r.kind]);
         if(locating)focusBox=add(box,'span','已定位','badge','focus');
-        const set=(key,label,type='input',process=x=>x)=>{
-            const el=field(box,label,key,r[key],x=>{edit(r,key,process)(x);filter();clearPreview();},type);
-            return el;
-        };
+        const set=(key,label,type='input',process=x=>x,parent=box)=>
+            field(parent,label,key,r[key],x=>{edit(r,key,process)(x);filter();clearPreview();},type);
         const links=(kind,skip='不关联')=>[['',skip],...v.records.filter(x=>x.kind===kind).map((x,i)=>[x.id,(i+1)+' · '+x.title])];
         set('title','标题');
         set('body',({task:'任务目标',memory:'此人知道的内容或传闻',prior:'手动摘录的前作背景'})[r.kind]||'内容','textarea');
-        set('time','剧情时间（可选）');
         switch(r.kind){
-            case 'task':
-                set('status','任务状态',Object.entries(statuses)).disabled=!!readOnly || !!r.receipt;
-                set('progress','进度（0–100）','input',numeric).disabled=!!readOnly || !!r.receipt;
-                set('deadline','期限');
-                set('reward','奖励说明').disabled=!!readOnly || !!r.receipt;
-                note(box,r.receipt?'已领取奖励，不能再次发放。':'记录完成不自动发奖。领取时请使用行动结算。');
+            case 'task':{
+                const pair=add(box,'div','','pair');
+                set('status','任务状态',Object.entries(statuses),undefined,pair).disabled=!!readOnly || !!r.receipt;
+                set('progress','进度（0–100）','input',numeric,pair).disabled=!!readOnly || !!r.receipt;
                 break;
+            }
             case 'clue':
-                set('taskId','关联任务',links('task'));set('origin','线索来源');set('confidence','可信程度（0–100）','input',numeric);break;
+                set('taskId','关联任务',links('task'));break;
             case 'fact':
                 set('verified','已经证实','checkbox');
-                note(box,'事实和人物记忆分开引用。每个人可以有不同的理解。');
-                button(box,'为此事实新增人物记忆','new-memory',()=>put({...record(newId(),'memory'),factId:r.id}));
+                if(!readOnly)button(box,'为此事实新增人物记忆','new-memory',()=>put({...record(newId(),'memory'),factId:r.id}));
                 break;
-            case 'memory':
+            case 'memory':{
                 pickName(box,'person',set('person','人物'));
-                set('factId','关联事实（只供查找）',links('fact'));
-                set('knowledge','认知状态',Object.entries(knowledge));
-                set('confidence','可信程度（0–100）','input',numeric);set('learnedFrom','获知来源');set('learnedAt','获知时间');
-                note(box,'只引用这条记忆自己的文字，不展开关联事实。已遗忘的记忆不参与提醒和选段分享。');break;
+                const pair=add(box,'div','','pair');
+                set('factId','关联事实（只供查找）',links('fact'),undefined,pair);
+                set('knowledge','认知状态',Object.entries(knowledge),undefined,pair);
+                break;
+            }
             case 'hook':
                 set('at','从第几楼开始提醒（0 为关闭）','input',numeric);
                 set('resolved','已回收伏笔','checkbox');
-                note(box,'到指定楼层后，档案页才会提示，已勾选的正文提醒也从该楼生效。浏览不会标记为已回收。');break;
+                break;
             case 'prior':
                 set('work','作品名或出处');
                 note(box,'前作背景不会变成本聊天已经发生的事件。');break;
         }
         if(!r.draft)linkedRecords(box,r,ui,options,filter);
+        const extraTitle={task:'时间、期限与奖励',clue:'时间、来源与可信度',memory:'时间、获知来源与可信度'}[r.kind]||'剧情时间';
+        const extra=fold(box,extraTitle,'more-fields').content;
+        const addExtra=(key,title,type,process)=>set(key,title,type,process,extra);
+        addExtra('time','剧情时间（可选）');
+        if(r.kind==='task'){
+            addExtra('deadline','期限');
+            addExtra('reward','奖励说明').disabled=!!readOnly || !!r.receipt;
+            note(extra,r.receipt?'已领取奖励，不能再次发放。':'记录完成不自动发奖。领取时请使用行动结算。');
+        }
+        if(r.kind==='clue')addExtra('origin','线索来源');
+        if(r.kind==='memory'){
+            addExtra('learnedFrom','获知来源');
+            addExtra('learnedAt','获知时间');
+        }
+        if(r.kind==='memory'||r.kind==='clue')addExtra('confidence','可信程度（0–100）','input',numeric);
         if(r.kind!=='prior'){
             if(r.source.length){
-                note(box,span(r.source)+' · 候选编号 '+signature(r.source),'origin');
+                const origin=fold(box,'来源 · '+span(r.source),'sources');
+                note(origin.content,'候选编号 '+signature(r.source),'origin');
                 if(!readOnly&&!stillCurrent(r.source,rows))note(box,'无法核对来源，原消息或候选可能已变化。','stale');
             }
             if(!r.draft && !readOnly && rows.length){
@@ -243,7 +309,7 @@ export function mountEditor(root,options) {
             }
         }
         let clearPreview=()=>{};
-        if(r.draft){
+        if(r.draft && !readOnly){
             const actions=row(box);
             const siblings=v.records.filter(x=>x.kind==='chronicle' && x!==r && sameSource(x.source,r.source));
             if(siblings.length)note(box,'同一选段还有 '+siblings.length+' 份记录，采用或移除此稿不会覆盖其他记录。');
@@ -269,16 +335,20 @@ export function mountEditor(root,options) {
                 if(!siblings.length)next.ignored.push(r.source);
                 next.records=next.records.filter(x=>x.id!==r.id);apply(next);
             });
-        }else{
-            set('share','加入本候选正文提醒','checkbox');
-            set('tool','可供写作等工具手动选取','checkbox');
-            set('analysis','可供剧情分析选材与核对字段','checkbox');
-            note(box,'保存后按用途生效。是否投递正文、自动分析或写入由相应应用另行设置。下方可查看本页草稿中该用途的全部条目。');
-            const actions=row(box);
-            const preview=add(box,'textarea','','','reminders');
+        }else if(!r.draft){
+            const sharing=fold(box,'取材与预览','sharing');
+            const area=sharing.content;
+            set('share','加入本候选正文提醒','checkbox',undefined,area);
+            set('tool','可供写作等工具手动选取','checkbox',undefined,area);
+            set('analysis','可供剧情分析选材与核对字段','checkbox',undefined,area);
+            if(r.kind==='memory')note(area,'不展开关联事实。已遗忘的记忆不参与提醒或分享。');
+            if(r.kind==='hook')note(area,'到提醒楼层后，已开启的正文提醒才生效。浏览不会标记为已回收。');
+            note(area,'保存后生效。预览显示当前档案草稿中符合该用途的全部条目。');
+            const actions=row(area);
+            const preview=add(area,'textarea','','','reminders');
             preview.rows=5;preview.readOnly=true;preview.hidden=true;
             preview.setAttribute('aria-label','本应用取材预览');
-            const copy=button(box,'复制当前预览','copy-preview',async()=>{
+            const copy=button(area,'复制当前预览','copy-preview',async()=>{
                 if(!preview.value||preview.hidden)return;
                 const text=preview.value;
                 try {
@@ -289,7 +359,11 @@ export function mountEditor(root,options) {
                     preview.focus?.();preview.select?.();notice('无法自动复制，请手动复制已选文字。',true);
                 }
             },'',true);
-            clearPreview=()=>{preview.hidden=copy.hidden=true;preview.value='';preview.textContent='';};
+            clearPreview=()=>{
+                preview.hidden=copy.hidden=true;preview.value='';preview.textContent='';
+                const uses=[r.share&&'正文',r.tool&&'工具',r.analysis&&'分析'].filter(Boolean);
+                sharing.heading.textContent='取材与预览 · '+(uses.join('、')||'未开启');
+            };
             clearPreview();
             for(const [id,label] of [['reminders','正文'],['tool','工具'],['analysis','分析']]){
                 button(actions,'预览'+label,'preview-'+id,()=>{
@@ -300,7 +374,7 @@ export function mountEditor(root,options) {
                 },'',true);
             }
         }
-        button(box,'删除档案','delete',async()=>{
+        if(!readOnly)button(row(box),'删除档案','delete',async()=>{
             if(r.receipt)throw Error('已领奖任务需要保留领取记录。');
             if(v.records.some(x=>x.factId===r.id||x.taskId===r.id))throw Error('请先解除其他线索或人物记忆的关联。');
             if(await ask('删除档案',r.title,'删除',true)){
@@ -309,16 +383,20 @@ export function mountEditor(root,options) {
         },'danger-text');
     }
     function organize(rows){
-        const box=card(page,'按间隔整理');
+        const box=card(page,'编年史 · 选段整理');
         const config=schedule.current;
+        const range=schedule.valid()?nextRange(v,rows,config):[];
+        note(box,range.length?'下一个未整理片段 · '+span(range):'暂无完整新片段。也可手动选择。','range');
+        const rules=fold(box,'整理规则 · 第 '+config.start+' 楼起，每 '+config.every+' 楼一段','rules');
+        const fields=add(rules.content,'div','','pair');
         const interval=key=>text=>{
             config[key]=numeric(text);
             if(!schedule.persistent)edit(v,key,numeric)(text);
         };
-        field(box,'从第几楼开始','start',config.start,interval('start'));
-        field(box,'每段楼层数（1–20）','every',config.every,interval('every'));
-        field(box,'补充要求（可选）','instruction',config.instruction,x=>config.instruction=x,'textarea').maxLength=4000;
-        const bar=row(box);
+        field(fields,'从第几楼开始','start',config.start,interval('start'));
+        field(fields,'每段楼层数（1–20）','every',config.every,interval('every'));
+        field(rules.content,'补充要求（可选）','instruction',config.instruction,x=>config.instruction=x,'textarea').maxLength=4000;
+        const bar=row(rules.content);
         if(schedule.persistent){
             const save=button(bar,'保存本聊整理设置','save-chronicle',async()=>{
                 save.disabled=true;
@@ -329,11 +407,9 @@ export function mountEditor(root,options) {
                     notice(same?'已保存本聊天的开始楼层、间隔和整理要求。':'已保存先前设置，新修改尚未保存。');
                 }finally{save.disabled=false;}
             });
-            note(box,'本聊天的各候选共用设置。保存后不会自动请求 AI。下方手选的起止楼层仅用于本次。');
+            note(rules.content,'本聊天的各候选共用设置。保存后不会自动请求 AI。下方手选的起止楼层仅用于本次。');
         }
         button(bar,'查找下一段','next',()=>{schedule.check();draw();});
-        const range=schedule.valid()?nextRange(v,rows,config):[];
-        note(box,range.length?'下一个未整理片段 · '+span(range):'暂无完整新片段。也可手动选择。','range');
         source(box,rows,range.length?range:null,chronicleAction(),'生成待审核草稿');
     }
     function chronicleAction(original){

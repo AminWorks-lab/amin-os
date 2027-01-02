@@ -51,12 +51,24 @@ function mount(root, ctx,{reload:reset=false}={}) {
         return box;
     };
     const shell = add(root, 'div', '', 'stack');
-    const nav = group(shell);
+    const paged = typeof ctx.pages === 'function' && typeof shell.prepend === 'function';
+    const nav = paged ? null : group(shell);
     const status = add(shell, 'p', '', 'notice', 'notice');
     status.setAttribute('role','status');
-    const body = add(shell, 'div', '', 'stack');
     const controls = group(shell);
     const footer = add(shell, 'p', '', 'muted', 'state');
+    const content = add(shell,'div','','stack');
+    let body = content, navigation;
+    function fold(parent, title, id) {
+        const details = add(parent,'details','','panel stack',id);
+        add(details,'summary',title,'',id+'-toggle');
+        return details;
+    }
+    function fields(parent) {
+        const row = group(parent);
+        row.style.cssText = 'display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,10rem),1fr));align-items:end';
+        return row;
+    }
     function report(text = '', error = false) {
         if (life.signal.aborted) return;
         status.textContent = text;
@@ -79,6 +91,10 @@ function mount(root, ctx,{reload:reset=false}={}) {
             (scratch.draft?.missing ? ' 部分字段未暂存，请核对地址、参数或敏感文字并重新填写。' : '');
         save.disabled = busy || !changed || stale;
         reload.disabled = busy;
+        content.inert = busy;
+        if (navigation) navigation.bar.inert = busy;
+        controls.hidden = paged && !changed && !busy;
+        footer.hidden = paged && !changed && !stale;
     }
     function button(parent, id, title, action, cls = '') {
         const el = add(parent, 'button', title, cls, id);
@@ -122,9 +138,9 @@ function mount(root, ctx,{reload:reset=false}={}) {
         if (saved.version !== ctx.store.read().version) throw Error('已保存的地址或配置发生变化，请重读后确认。');
     }
     async function locked(work) {
-        busy = true; body.inert = true; update();
+        busy = true; update();
         try { await work(); }
-        finally { busy = false; body.inert = false; update(); }
+        finally { busy = false; update(); }
     }
     function useDraft(next) {
         assertCurrent();
@@ -190,7 +206,7 @@ function mount(root, ctx,{reload:reset=false}={}) {
         const input = secretInput = field(box, 'secret', '新密钥', '', null, 'password');
         input.autocomplete = 'off';
         input.spellcheck = false;
-        input.style.cssText = 'background:var(--card);border:1px solid var(--line);padding:10px;border-radius:10px';
+        input.style.cssText = 'background:var(--card);border:1px solid var(--line);padding:10px;border-radius:var(--desk-radius,0px)';
         const actions = group(box);
         button(actions, 'set-key', '应用到本页', () => {
             savedOnly();
@@ -226,19 +242,20 @@ function mount(root, ctx,{reload:reset=false}={}) {
                 if (input.value) throw Error('请先应用或清空新密钥。');
                 const password = pass.value;
                 pass.value = '';
-                busy = true; body.inert = true; update();
+                busy = true; update();
                 try {
                     if (unlock) await admin.unlock(p.id,password,life.signal);
                     else await admin.remember(p.id,password,life.signal);
                     assertCurrent();
                     render();
                     report(unlock ? '已解锁至本页。' : '已加密保存在本机。');
-                } finally { busy = false; body.inert = false; update(); }
+                } finally { busy = false; update(); }
             }
             if (local) button(controls,'unlock','解锁到本页',() => use(true));
             if (usable) button(controls,'remember',local?'用当前密钥重新加密':'加密保存本页密钥',() => use(false));
         } else note(box,'本机存储不可用，仍可只使用本页密钥。');
-        const tests = panel(target,'兼容性测试');
+        if (p.mode === 'direct') modelPicker(target,p,input);
+        const tests = fold(target,'兼容性测试与诊断','diagnostics');
         if (p.mode === 'relay') button(tests,'relay-info','检查 TT 通道（不发送）',() => {
             savedOnly();
             const info = admin.relayInfo(p.id);
@@ -270,14 +287,17 @@ function mount(root, ctx,{reload:reset=false}={}) {
         });
         const result = add(tests,'pre','','muted','probe-result');
         result.style.whiteSpace='pre-wrap';
-        if (p.mode === 'direct') modelPicker(target,p,input);
     }
     function profiles() {
         const p = current();
         const list = optionList(config.profiles);
-        const picker = panel(body, '本聊天的模型');
-        select(picker, 'default', '默认连接', list, config.defaultId, id => { config.defaultId = id; });
-        select(picker, 'profile', '编辑连接', list, selected, id => { selected = id; render(); }, false);
+        const picker = add(body,'section','','panel stack');
+        const choose = fields(picker);
+        select(choose, 'profile', '编辑连接', list, selected, id => { selected = id; render(); }, false);
+        const defaultField = select(choose, 'default', '本聊天默认', list, config.defaultId, id => {
+            config.defaultId = id;
+            setDefault.hidden = id===selected;
+        });
         const actions = group(picker);
         button(actions, 'new', '新建连接', () => {
             const item = admin.newProfile();
@@ -287,27 +307,34 @@ function mount(root, ctx,{reload:reset=false}={}) {
             selected = item.id;
             dirty(); render();
         });
-        button(actions, 'as-default', '设为默认', () => { config.defaultId = selected; dirty(); render(); });
+        const setDefault = button(actions, 'as-default', '设为默认', () => {
+            config.defaultId = defaultField.value = selected;
+            setDefault.hidden = true;
+            dirty();
+        });
+        setDefault.hidden = config.defaultId === selected;
         button(actions,'host-copy','读取酒馆地址与模型',()=>locked(async()=>{
             const draft = await admin.copyHost(config,life.signal);
             if (draft) useDraft(draft);
         }));
-        button(actions,'to-library','打开本机连接库',()=>{ page='library'; render(); });
-        button(actions, 'remove', '删除连接', () => {
+        if (!paged) button(actions,'to-library','打开本机连接库',()=>{ page='library'; render(); });
+        const remove = button(actions, 'remove', '删除连接', () => {
             if (config.defaultId === p.id || config.routes.some(r => r.id === p.id)) throw Error('请先更换默认连接和应用分配，避免请求误发。');
             config.profiles = config.profiles.filter(row => row !== p);
             selected = config.defaultId;
             dirty(); render();
         }, 'danger-text');
+        remove.hidden = config.profiles.length===1;
 
-        const editor = panel(body, '连接和输出');
-        field(editor, 'name', '名称', p.name, value => {
+        const editor = add(body,'section','','panel stack');
+        const identity = fields(editor);
+        field(identity, 'name', '名称', p.name, value => {
             p.name = value;
             for (const select of picker.querySelectorAll('select')) {
                 for (const option of select.options) if (option.value === p.id) option.textContent = value;
             }
         });
-        select(editor, 'mode', '生成通道', Object.entries(admin.modes), p.mode, mode => {
+        select(identity, 'mode', '生成通道', Object.entries(admin.modes), p.mode, mode => {
             p.mode = mode;
             if (!isAPI(p)) { p.base = ''; p.model = ''; }
             if (mode !== 'profile') p.connection = '';
@@ -332,24 +359,26 @@ function mount(root, ctx,{reload:reset=false}={}) {
             if (p.mode === 'relay') note(editor, admin.hasRelay() ? 'TT 后台需本页密钥与宿主授权。' : '未检测到 TT 后台通道，不会自动直连。');
             credentials(body, p);
         }
-        const limits = panel(body, '任务选项');
-        select(limits, 'use-preset', '消息预设', optionList(config.presets), p.preset, id => { p.preset = id; });
-        field(limits, 'tokens', '输出上限（1–131072）', p.maxTokens, value => { p.maxTokens = Number(value); }).inputMode = 'numeric';
-        field(limits, 'timeout', '等待上限（秒，含排队）', p.timeout, value => { p.timeout = Number(value); }).inputMode = 'numeric';
+        const limits = panel(body, '生成选项');
+        const options = fields(limits);
+        select(options, 'use-preset', '消息预设', optionList(config.presets), p.preset, id => { p.preset = id; });
+        field(options, 'tokens', '输出上限（1–131072）', p.maxTokens, value => { p.maxTokens = Number(value); }).inputMode = 'numeric';
+        field(options, 'timeout', '含排队等待（秒）', p.timeout, value => { p.timeout = Number(value); }).inputMode = 'numeric';
         if (p.mode !== 'quiet') check(limits, 'parallel', '允许本聊天内该连接并行请求', p.parallel, v => { p.parallel = v; });
         if (isAPI(p)) {
             check(limits, 'stream', '流式接收，收齐后交付', p.stream, v => { p.stream = v; });
             check(limits, 'structured', '请求 JSON 对象或应用指定的结构', p.structured, v => { p.structured = v; });
             note(limits, '结构化输出取决于模型支持。需要纯文本或数组时请关闭。不自动降级重发。');
-            const params = field(limits, 'params', '自定义采样参数（JSON）',
+            const advanced = fold(body,'自定义采样参数','advanced');
+            const params = field(advanced, 'params', '采样参数（JSON）',
                 typeof p.params === 'string' ? p.params : JSON.stringify(p.params,null,2), value => { p.params = value; }, 'area');
-            note(limits, '可填 temperature、top_p、seed、frequency_penalty、presence_penalty、reasoning_effort、stop。null 删除选项。');
-            button(limits, 'format', '校验并格式化', () => {
+            note(advanced, '可填 temperature、top_p、seed、frequency_penalty、presence_penalty、reasoning_effort、stop。null 删除选项。');
+            button(advanced, 'format', '校验并格式化', () => {
                 p.params = admin.parameters(params.value);
                 params.value = JSON.stringify(p.params, null, 2);
                 dirty(); report('参数格式有效。');
             });
-            const row = group(limits);
+            const row = group(advanced);
             const param = select(row,'param-name','删除覆盖项',
                 ['temperature','top_p','seed','frequency_penalty','presence_penalty','reasoning_effort','stop'].map(id=>[id,id]),
                 'temperature',()=>{},false);
@@ -455,10 +484,11 @@ function mount(root, ctx,{reload:reset=false}={}) {
             savedOnly,locked,useDraft,signal:life.signal,
             choose(id,message) { selectedEntry=id;render();if(message)report(message); },
         });
+        if (paged) defaults(fold(body,'本机默认模板与密钥清理','defaults'));
     }
-    function defaults() {
-        button(body,'defaults-library','打开多份命名配置库',()=>{page='library';render();});
-        const box = panel(body,'同账号的本机默认连接模板');
+    function defaults(parent=body) {
+        if (!paged) button(parent,'defaults-library','打开多份命名配置库',()=>{page='library';render();});
+        const box = panel(parent,'同账号的本机默认连接模板');
         note(box,'只共享一条连接及其请求选项。不会包含密钥、预设正文或应用分配，不会自动应用。复制时会新增连接并设为本聊天默认，消息预设只包含本次要求。');
         let previous;
         try { previous = admin.template(); }
@@ -477,13 +507,17 @@ function mount(root, ctx,{reload:reset=false}={}) {
             if (await admin.publish(life.signal)) { render(); report('已保存模板。其他聊天保持原样。'); }
         }));
         button(box,'template-clear','删除本机模板',() => { admin.clearTemplate(); render(); report('本机模板已删除。'); });
-        const keys = panel(body,'本聊天密钥');
+        const keys = panel(parent,'本聊天密钥');
         button(keys,'erase-all','清除本聊天全部本页及本机密钥',() => {
             admin.eraseAll(); render(); report('已清除本聊天密钥并取消等待中的请求。');
         });
     }
     const pages = { profiles, presets, routes, tasks, defaults, library };
-    const tabs = Object.entries({profiles:'连接', library:'配置库', presets:'预设', routes:'应用分配', defaults:'本机模板', tasks:'任务'}).map(([id,title]) =>
+    const labels = {profiles:'连接', library:'配置库', presets:'预设', routes:'分配', tasks:'任务'};
+    const panels = {};
+    const tabKey = id => id==='profiles'?'view':id;
+    const pageId = key => key==='view'?'profiles':key;
+    const tabs = paged ? [] : Object.entries({...labels,defaults:'本机模板'}).map(([id,title]) =>
         [id,button(nav, id, title, () => { page = id; render(); })]);
     function render() {
         assertCurrent();
@@ -496,6 +530,10 @@ function mount(root, ctx,{reload:reset=false}={}) {
         secretInput = null;
         for (const [id,tab] of tabs) tab.setAttribute('aria-pressed', String(id === page));
         body.replaceChildren();
+        if (navigation) {
+            if (navigation.current !== tabKey(page)) navigation.select(tabKey(page));
+            body = panels[page];
+        }
         pages[page]();
         remember();
         update();
@@ -508,7 +546,7 @@ function mount(root, ctx,{reload:reset=false}={}) {
         }
         const next = admin.read(config);
         const before = admin.read(saved.value);
-        busy = true; body.inert = true; update();
+        busy = true; update();
         try {
             const outcome = await ctx.store.write(next, saved.version);
             assertCurrent();
@@ -523,7 +561,7 @@ function mount(root, ctx,{reload:reset=false}={}) {
             changed = false;
             render();
             report('已保存到本聊天。');
-        } finally { busy = false; body.inert = false; update(); }
+        } finally { busy = false; update(); }
     }, 'primary');
     const reload = button(controls, 'reload', '放弃修改并重读', () => {
         saved = ctx.store.read();
@@ -536,6 +574,23 @@ function mount(root, ctx,{reload:reset=false}={}) {
         changed = false;
         render();
     }, 'quiet');
+    if (paged) {
+        if (page==='defaults') page='library';
+        const tabs = Object.entries(labels).map(([id,label])=>{
+            const panel = panels[id] = add(content,'div','','stack');
+            return {key:tabKey(id),label,panel};
+        });
+        body = panels[page];
+        navigation = ctx.pages(shell,{prefix:'ai',label:'AI 设置',initial:tabKey(page),tabs,
+            onChange(key) {
+                if (page===pageId(key) || life.signal.aborted) return;
+                page = pageId(key);
+                report();
+                render();
+            },
+        });
+        if (!pending) page = pageId(navigation.current);
+    }
     render();
     if (pending) report(stale ? '其他窗口更新过设置，请核对旧草稿。' : '已恢复本聊天的临时草稿。密钥和口令输入框不会恢复。',stale);
     function close() {
@@ -545,6 +600,7 @@ function mount(root, ctx,{reload:reset=false}={}) {
         if (passInput) passInput.value = '';
         if (secretInput) secretInput.value = '';
         ctx.signal.removeEventListener('abort', close);
+        navigation?.dispose?.();
         shell.remove();
     }
     ctx.signal.addEventListener('abort', close, {once:true});

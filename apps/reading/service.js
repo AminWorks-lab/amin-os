@@ -12,10 +12,10 @@ const localURL = provider => 'http://127.0.0.1:' + (provider === 'mimo' ? 9884 :
 
 // Credentials go from their password controls into the current service session.
 // Never serialize this form into app settings, a draft, or the history list.
-export function mountService({ panel, voice, add, button, signal, applied, preferences }) {
+export function mountService({ panel, voice, add, button, signal, applied, preferences, paged }) {
     if (!voice?.settings || !voice.configure) return;
-    const details = add(panel, 'details', '', '', 'service');
-    add(details, 'summary', '', '语音方案、服务与声线');
+    const details = paged ? panel : add(panel, 'details', '', '', 'service');
+    if (!paged) add(details, 'summary', '', '语音方案、服务与声线');
     const body = add(details, 'div', 'stack');
     const info = add(body, 'div', 'muted', '', 'service-status');
     info.setAttribute('role', 'status');
@@ -23,7 +23,8 @@ export function mountService({ panel, voice, add, button, signal, applied, prefe
     let loaded = false, loading = false, pending = false;
     let dispose = () => {};
     signal.addEventListener('abort', () => dispose(), { once: true });
-    details.ontoggle = () => { if (details.open && !loaded) load(); };
+    if (!paged) details.ontoggle = () => { if (details.open && !loaded) load(); };
+    return () => { if (!loaded) load(); };
     async function load(notice = '') {
         if (loading || signal.aborted) return;
         loading = true;
@@ -37,7 +38,7 @@ export function mountService({ panel, voice, add, button, signal, applied, prefe
             loaded = true;
             const source = config.source === 'session' ? '本次会话' : config.source === 'legacy' ? '已有配置' : '尚未配置';
             info.textContent = notice + source + ' · ' + (config.configured ? '参数可用，尚未测试连接。' : '请补充参数。');
-        } catch { if (!signal.aborted) info.textContent = '无法读取服务设置，请关闭后重新展开。'; }
+        } catch { if (!signal.aborted) info.textContent = '无法读取服务设置，请重新打开服务方案。'; }
         finally { loading = false; }
     }
     function fields(config) {

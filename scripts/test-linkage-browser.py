@@ -1,5 +1,7 @@
 """Run the shipped file offline in disposable Edge contexts. No live API or user profile."""
 import argparse
+from contextlib import contextmanager
+from tempfile import TemporaryDirectory
 import json
 from pathlib import Path
 import runpy
@@ -12,6 +14,18 @@ base = runpy.run_path(str(Path(__file__).with_name('test-platform-browser.py')))
 ROOT, SOURCE, VERSION = base['ROOT'], base['SOURCE'], base['VERSION']
 
 
+@contextmanager
+def local_preview(workspace):
+    if not workspace:
+        yield SOURCE
+        return
+    build = runpy.run_path(str(Path(__file__).with_name('package-platform.py')))
+    with TemporaryDirectory(prefix='amin-linkage-test-') as folder:
+        build['preview'].__globals__['DIST'] = Path(folder)
+        build['preview'](dict(build['files']()))
+        yield Path(folder) / (build['BASENAME'] + '-preview.html')
+
+
 def open_room(page, room='j'):
     page.locator('[data-room="' + room + '"]').click()
     expect(page.get_by_test_id('chat-name')).to_contain_text(
@@ -21,6 +35,10 @@ def open_room(page, room='j'):
 def app(page, name):
     page.get_by_test_id('nav-home').click()
     page.get_by_test_id('open-' + name).click()
+    if name == 'status':
+        expect(page.get_by_test_id('status-tab-view')).to_have_attribute('aria-selected', 'true')
+        fits(page)
+        page.get_by_test_id('status-tab-edit').click()
 
 
 def shot(page, label, capture):
@@ -111,7 +129,7 @@ def harbor(page, capture):
     yes()
     expect(tid('progress-prompt')).to_contain_text('已开')
     app(page, 'linkage')
-    click('link-automatic')
+    click('linkage-tab-automatic')
     click('link-start')
     yes()
     tid('link-field-0').select_option('auto')
@@ -126,11 +144,15 @@ def harbor(page, capture):
     app(page, 'status')
     expect(tid('status-value-0-0')).to_have_value('3')
     swipe()
+    expect(tid('status-tab-view')).to_have_attribute('aria-selected', 'true')
+    click('status-tab-edit')
     expect(tid('status-value-0-0')).to_have_value('2')
     swipe()
+    expect(tid('status-tab-view')).to_have_attribute('aria-selected', 'true')
+    click('status-tab-edit')
     expect(tid('status-value-0-0')).to_have_value('3')
     app(page, 'linkage')
-    click('link-automatic')
+    click('linkage-tab-automatic')
     click('link-off')
     expect(tid('link-off')).to_have_count(0)
     app(page, 'scene')
@@ -187,7 +209,9 @@ def smoke(page, capture):
         expect(page.locator('#amin-platform .content')).not_to_contain_text('无法打开')
         expect(page.locator('#amin-platform .content')).not_to_contain_text('进度暂不可编辑')
         if name not in ('writing', 'reading', 'worldbooks', 'ai', 'linkage', 'extensions'):
-            expect(tid('progress-save')).to_be_visible()
+            expect(tid('progress-source')).to_be_visible()
+            expect(tid('progress-save')).to_be_disabled()
+            expect(tid('progress-save')).to_be_hidden()
         fits(page)
     tid('nav-home').click()
     fits(page)
@@ -201,12 +225,17 @@ def initialize(page):
     yes = lambda: click('consent-yes')
     open_room(page)
     app(page, 'linkage')
-    click('link-initial')
+    click('linkage-tab-initial')
     click('init-open')
     yes()
     tid('init-amin.scene').check()
     tid('init-amin.inventory').check()
     tid('init-instruction').fill('请整理北站与笔记。')
+    click('linkage-tab-view')
+    expect(tid('link-excerpt')).to_contain_text('船票')
+    click('linkage-tab-initial')
+    expect(tid('init-instruction')).to_have_value('请整理北站与笔记。')
+    expect(tid('init-amin.scene')).to_be_checked()
     click('init-persona')
     click('init-preview')
     expect(tid('init-status')).to_contain_text('未调用模型')
@@ -275,7 +304,7 @@ def verify_permissions(page):
     click('link-start')
     yes()
     expect(tid('link-budget')).to_contain_text('选中 1/120')
-    click('link-automatic')
+    click('linkage-tab-automatic')
     click('link-start')
     yes()
     expect(tid('link-budget')).to_contain_text('选中 0/120')
@@ -289,8 +318,10 @@ def verify_permissions(page):
     app(page, 'status')
     expect(tid('status-value-0-0')).to_have_value('2')
     click('nav-link')
+    click('link-tab-analysis')
     click('revoke-analysis')
     expect(tid('revoke-analysis')).to_have_count(0)
+    click('link-tab-prompts')
     click('revoke-prompt-scene')
     expect(tid('revoke-prompt-scene')).to_have_count(0)
     app(page, 'linkage')
@@ -317,7 +348,10 @@ def panels(page):
     open_room(page)
     app(page, 'copies')
     for i in ['0', '1']:
-        visible(i)
+        click('copies-tab-manage')
+        manage = tid('copies-manage-' + i)
+        if not manage.evaluate('el=>el.open'):
+            manage.locator('summary').first.click()
         tid('copies-rules-' + i).locator('summary').first.click()
         tid('copies-propose-' + i).check()
         if i == '0':
@@ -370,6 +404,7 @@ def panels(page):
     visible(1)
     assert '喜好：海风' in tid('copies-text-0').input_value()
     assert '状态：通航' in tid('copies-text-1').input_value()
+    click('copies-tab-import')
     click('copies-import-world')
     tid('copies-as-person-0').check()
     click('copies-source-0')
@@ -509,6 +544,7 @@ def recover(page):
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument('--workspace', action='store_true')
     parser.add_argument('--screenshots', action='store_true')
     desktop_checks = {'desktop': ('desktop', 'L07'), 'appearance': ('desktop-appearance', 'L13'),
                       'compact': ('desktop-appearance', 'L14'), 'empty': ('desktop-onboarding', 'L15'),
@@ -519,7 +555,7 @@ def main():
     parser.add_argument('--browser', default='C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe')
     args = parser.parse_args()
     errors = []
-    with sync_playwright() as p:
+    with local_preview(args.workspace) as source, sync_playwright() as p:
         browser = p.chromium.launch(executable_path=args.browser, headless=True,
             args=['--mute-audio', '--disable-extensions', '--disable-background-networking', '--disable-sync'])
         try:
@@ -538,7 +574,7 @@ def main():
                 page = context.new_page()
                 page.on('pageerror', lambda error: errors.append(str(error)))
                 try:
-                    page.goto(SOURCE.as_uri())
+                    page.goto(source.as_uri())
                     expect(page.get_by_test_id('install-writing')).to_be_visible()
                     if case == 'harbor':
                         harbor(page, args.screenshots)

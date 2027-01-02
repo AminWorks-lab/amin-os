@@ -2,6 +2,8 @@
 import argparse
 import json
 import os
+import runpy
+import tempfile
 import time
 from pathlib import Path
 from playwright.sync_api import expect, sync_playwright
@@ -52,6 +54,8 @@ def exercise(page, url, capture):
 
     def link(on):
         click('nav-link')
+        if tid('link-tab-apps').count():
+            click('link-tab-apps')
         if on:
             click('allow-writing')
             click('consent-yes')
@@ -152,6 +156,8 @@ def exercise(page, url, capture):
     click('open-reading')
     expect(tid('reading-text')).to_have_value('')
     click('nav-link')
+    if tid('link-tab-apps').count():
+        click('link-tab-apps')
     expect(tid('allow-writing')).to_be_visible()
     room('g')
     expect(tid('install-reading')).to_be_visible()
@@ -250,6 +256,8 @@ def exercise(page, url, capture):
     click('enable-reading')
     click('open-reading')
     click('nav-link')
+    if tid('link-tab-apps').count():
+        click('link-tab-apps')
     expect(tid('allow-writing')).to_be_visible()
     link(True)
     click('nav-market')
@@ -259,12 +267,15 @@ def exercise(page, url, capture):
     click('open-writing')
     expect(draft).to_have_value('车站 · 重开后')
     click('nav-link')
+    if tid('link-tab-apps').count():
+        click('link-tab-apps')
     expect(tid('allow-writing')).to_be_visible()
     click('nav-market')
     click('uninstall-writing')
     click('consent-yes')
     expect(tid('install-writing')).to_be_visible()
     click('nav-storage')
+    click('storage-tab-usage')
     click('clear-writing')
     click('consent-yes')
     expect(tid('clear-writing')).to_have_count(0)
@@ -320,8 +331,10 @@ def exercise(page, url, capture):
     assert len(messages) == 1 and '覆盖' in messages[0]
     expect(draft).to_have_value('第一窗口有未保存修改')
     page.once('dialog', choose)
+    click('writing-tab-drafts')
     click('writing-restore')
     assert len(messages) == 2 and '放弃' in messages[1]
+    click('writing-tab-compose')
     expect(draft).to_have_value('另一窗口新版本')
     draft.fill('不应复活')
     room('b')
@@ -406,6 +419,8 @@ def exercise(page, url, capture):
     expect(auto).to_have_attribute('aria-pressed', 'false')
     assert not page.evaluate('speechSynthesis.speaking')
     click('nav-link')
+    if tid('link-tab-apps').count():
+        click('link-tab-apps')
     expect(tid('allow-writing')).to_be_visible()
     print('PASS 10 floor preferences, unrelated metadata, in-place grants, failed put, retry speaks once')
 
@@ -528,6 +543,7 @@ def exercise(page, url, capture):
     expect(draft).to_have_value('正常聊天仍可保存')
     expect(tid('writing-state')).to_have_text('已保存')
     recovery = tid('writing-floor-recovery')
+    click('writing-tab-drafts')
     recovery.locator('summary').click()
     old_floor = recovery.locator('.panel').filter(has_text='第 257 楼')
     expect(old_floor).to_have_count(1)
@@ -541,6 +557,7 @@ def exercise(page, url, capture):
     expect(draft).to_have_value('正常聊天仍可保存')
     page.once('dialog', lambda dialog: dialog.accept())
     load.click()
+    click('writing-tab-compose')
     expect(draft).to_have_value('长聊天中的临时草稿')
     expect(tid('writing-state')).to_contain_text('未保存')
     page.reload()
@@ -548,6 +565,7 @@ def exercise(page, url, capture):
     click('open-writing')
     expect(draft).to_have_value('正常聊天仍可保存')
     expect(tid('writing-state')).to_have_text('已保存')
+    click('writing-tab-drafts')
     recovery.locator('summary').click()
     expect(recovery).to_contain_text('当前没有其他暂存')
     print('PASS 13 258 floors, edit cancels consent and isolates drafts, delete stops speech, explicit recovery is session-only')
@@ -567,11 +585,13 @@ def local_speech(browser, url):
         tid = page.get_by_test_id
         tid('install-reading').click()
         expect(tid('reading-availability')).to_contain_text('下次使用', timeout=10000)
+        tid('reading-tab-sound').click()
         for key in ['volume', 'dialogueVolume']:
             tid('reading-' + key).evaluate("""el => {
                 el.value=0;
                 el.dispatchEvent(new Event('input', {bubbles:true}));
             }""")
+        tid('reading-tab-play').click()
         tid('reading-text').fill('车站。“书房。”')
         tid('reading-save').click()
         expect(tid('reading-receipt')).to_contain_text('已保存')
@@ -612,27 +632,34 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--browser', default=os.environ.get('AMIN_BROWSER'))
     parser.add_argument('--screenshots', action='store_true')
+    parser.add_argument('--workspace', action='store_true', help='Build a disposable offline preview')
     parser.add_argument('--local-speech', action='store_true', help='Also verify real muted local voices when installed')
     args = parser.parse_args()
     edge = Path('C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe')
     errors, network = [], []
-    with sync_playwright() as p:
+    with tempfile.TemporaryDirectory(prefix='amin-platform-test-') as temp, sync_playwright() as p:
+        source = SOURCE
+        if args.workspace:
+            build = runpy.run_path(str(Path(__file__).with_name('package-platform.py')))
+            build['preview'].__globals__['DIST'] = Path(temp)
+            build['preview'](dict(build['files']()))
+            source = Path(temp) / (build['BASENAME'] + '-preview.html')
         browser = p.chromium.launch(headless=True, executable_path=args.browser or (str(edge) if edge.exists() else None),
                                     args=['--mute-audio','--disable-background-networking','--disable-sync','--disable-extensions'])
         try:
-            context = browser.new_context(viewport={'width':1366,'height':900})
+            context = browser.new_context(offline=True, viewport={'width':1366,'height':900})
             context.set_default_timeout(5500)
             context.add_init_script(SPEECH)
             context.on('page', lambda page: page.on('pageerror', lambda err: errors.append(str(err))))
             for pattern in ['https://**/*','http://**/*']:
                 context.route(pattern, lambda route: (network.append(route.request.url), route.abort()))
             page = context.new_page()
-            exercise(page, SOURCE.as_uri(), args.screenshots)
+            exercise(page, source.as_uri(), args.screenshots)
             assert not network and not errors, (network, errors)
             print('PASS zero external requests and zero uncaught page errors')
             context.close()
             if args.local_speech:
-                local_speech(browser, SOURCE.as_uri())
+                local_speech(browser, source.as_uri())
         finally:
             browser.close()
 

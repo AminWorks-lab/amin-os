@@ -19,6 +19,8 @@ def exercise(page, source):
     def app(name):
         click('nav-home')
         click('open-' + name)
+        if name == 'status':
+            click('status-tab-edit')
         expect(tid('progress-source')).to_be_visible()
 
     def install():
@@ -98,12 +100,18 @@ def exercise(page, source):
     print('PASS D03 quota failure, retry, reload without reroll')
 
     draft.fill('保留开头')
+    click('dice-tab-history')
     tid('dice-select-0').check()
+    click('dice-tab-roll')
+    expect(tid('dice-select-0')).to_be_hidden()
+    click('dice-tab-history')
+    expect(tid('dice-select-0')).to_be_checked()
     tid('dice-select-1').check()
     click('dice-append-selected')
     assert draft.input_value() == '保留开头\n' + original + '\n\n' + pending
     click('dice-undo')
     expect(draft).to_have_value('保留开头')
+    click('dice-tab-roll')
     click('dice-append')
     draft.fill('手动修改')
     click('dice-undo')
@@ -111,6 +119,7 @@ def exercise(page, source):
     expect(draft).to_have_value('手动修改')
     click('dice-append')
     page.locator('#send').click()
+    click('dice-tab-history')
     click('dice-link-0')
     expect(tid('dice-match-0')).to_contain_text('已核对')
     page.evaluate("""() => {
@@ -132,7 +141,7 @@ def exercise(page, source):
     install()
     click('dice-quick-20')
     saved = fixed()
-    click('dice-settlement')
+    click('dice-tab-settle')
     click('dice-connect')
     click('consent-yes')
     click('dice-template-travel')
@@ -151,9 +160,13 @@ def exercise(page, source):
             expect(tid('dice-receipts')).to_have_count(0)
         else:
             click('consent-' + decision)
+    expect(tid('dice-receipts')).to_have_count(1)
+    expect(tid('dice-tab-settle')).to_have_attribute('aria-selected', 'true')
     click('dice-receipts')
     expect(tid('dice-receipt-0')).to_contain_text('67')
+    click('dice-tab-roll')
     click('dice-append')
+    click('dice-tab-settle')
     click('dice-append-action-0')
     expect(tid('progress-notice')).to_contain_text('已有所选记录')
     click('dice-undo')
@@ -171,7 +184,7 @@ def exercise(page, source):
     print('PASS D06 cancel, quota retry, append receipt once and undo across dice and status')
 
     tid('dice-mode').select_option('dnd')
-    click('dice-settlement')
+    click('dice-tab-settle')
     click('dice-connect')
     click('consent-yes')
     click('dice-bound')
@@ -181,6 +194,7 @@ def exercise(page, source):
     expect(tid('consent-preview')).to_contain_text('总修正 30')
     click('consent-yes')
     expect(tid('dice-history-1')).to_have_text(saved)
+    expect(tid('dice-tab-roll')).to_have_attribute('aria-selected', 'true')
     assert fixed() != saved
     expect(tid('dice-modifier')).to_have_value('30')
     app('status')
@@ -190,7 +204,7 @@ def exercise(page, source):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--from-source', action='store_true')
+    parser.add_argument('--from-source', '--workspace', action='store_true')
     parser.add_argument('--browser', default=os.getenv('AMIN_BROWSER', 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'))
     args = parser.parse_args()
     package = runpy.run_path(str(Path(__file__).with_name('package-platform.py')))

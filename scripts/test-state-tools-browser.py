@@ -29,11 +29,18 @@ def exercise(page):
     base['open_room'](page, 'j')
     click('nav-home')
     click('open-status')
+    expect(app('status-editor')).to_be_visible()
+    status_pages = app('status-tab-view').count() > 0
+    if status_pages:
+        expect(app('status-tab-view')).to_have_attribute('aria-selected', 'true')
+        click('status-tab-edit')
     balance = app('status-value-0-0')
     expect(balance).to_have_value('2')
     balance.fill('3')
     save()
     balance.fill('51')
+    if status_pages:
+        click('status-tab-history')
     expand(app('status-floor-records'))
     label = app('status-record-label')
     body = app('status-record-body')
@@ -43,16 +50,21 @@ def exercise(page):
     expect(label).to_contain_text('第 1 楼')
     expect(body).to_contain_text('人数 · 2')
     expect(app('status-record-previous')).to_be_disabled()
-    expect(balance).to_have_value('51')
+    if not status_pages:
+        expect(balance).to_have_value('51')
     click('status-record-next')
     expect(body).to_contain_text('人数 · 3')
     click('status-record-previous')
     click('status-record-latest')
     expect(body).to_contain_text('人数 · 3')
     app('status-floor-records').locator('summary').first.click()
+    if status_pages:
+        click('status-tab-edit')
     expect(balance).to_have_value('51')
     click('progress-discard')
     yes()
+    if status_pages:
+        click('status-tab-edit')
     expect(balance).to_have_value('3')
     print('PASS ST01 older, next and latest floor projections preserve a live status draft and saved head')
 
@@ -71,6 +83,8 @@ def exercise(page):
     app('dice-mode').select_option('dnd')
     click('dice-roll')
     expect(app('dice-fixed')).to_have_text('已保存')
+    if app('dice-tab-history').count():
+        click('dice-tab-history')
     fixed = app('dice-history-0').inner_text()
     expect(tid('switch-app')).to_contain_text('能力面板')
     click('switch-app')
@@ -109,6 +123,8 @@ def exercise(page):
     click('open-characters')
     click('characters-add')
     app('characters-name').fill('小舟')
+    if app('characters-tab-traits').count():
+        click('characters-tab-traits')
     expand(app('characters-traits'))
     click('characters-add-traits')
     app('characters-traits-0').fill('观察')
@@ -123,6 +139,36 @@ def exercise(page):
     expect(app('dice-latest')).to_have_count(0)
     base['fits'](page)
     print('PASS ST03 saved character attribute reaches D20 without importing another chat roll or rolling automatically')
+
+    base['open_room'](page, 'j')
+    click('nav-home')
+    click('open-inventory')
+    expect(app('inventory-add-item')).to_be_visible()
+    if app('inventory-tabs').count():
+        page.set_viewport_size({'width': 360, 'height': 740})
+        click('inventory-add-item')
+        app('inventory-owner').fill('旅客')
+        app('inventory-new-name').fill('行李牌')
+        click('inventory-tab-accounts')
+        click('inventory-account-0-open')
+        app('inventory-account-0-amount').fill('12')
+        click('inventory-tab-items')
+        expect(app('inventory-new-name')).to_have_value('行李牌')
+        click('inventory-tab-accounts')
+        expect(app('inventory-account-0-amount')).to_have_value('12')
+        base['fits'](page)
+        click('nav-home')
+        click('open-scene')
+        expect(app('scene-name')).to_have_value('钟楼')
+        click('scene-tab-clock')
+        app('scene-amount').fill('9')
+        click('scene-tab-plans')
+        click('scene-tab-clock')
+        expect(app('scene-amount')).to_have_value('9')
+        expand(app('scene-calendar-panel'))
+        expect(app('scene-calendar')).to_be_visible()
+        base['fits'](page)
+        print('PASS ST04 narrow inventory and clock tabs retain unsubmitted inputs without applying transactions')
 
 
 def main():

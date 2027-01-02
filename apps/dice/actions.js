@@ -4,9 +4,9 @@ import { rollName, replay } from './model.js';
 export function actionPanel(root, ui, options, editor) {
     const { add, button, field, check, live, say, fold } = ui;
     const { value, saved, batch, signal, newId } = options;
-    const box = fold(root, 'settlement', '属性检定与行动结算');
+    const box = options.pages ? root : fold(root, 'settlement', '属性检定与行动结算');
+    if (options.pages) add(box, 'strong', '', '属性检定与行动结算', 'settlement');
     add(box, 'p', 'muted', '按需读取已启用应用的可操作字段。先保存编辑，再预览所有变更。');
-    const data = add(box, 'div', 'stack');
     let current;
     button(box, 'connect', '选择可用资料', async () => {
         if (saved && JSON.stringify(value) !== JSON.stringify(saved)) throw Error('请先保存固定骰点和楼层关联。');
@@ -17,6 +17,7 @@ export function actionPanel(root, ui, options, editor) {
         data.replaceChildren();
         render(tx, source);
     });
+    const data = add(box, 'div', 'stack');
 
     function render(tx, source) {
         const fields = [...source.fields.values()];
@@ -29,14 +30,15 @@ export function actionPanel(root, ui, options, editor) {
                 ['modifier','D20 · 直接用作修正值'], ['coc','CoC 7 · 直接用作技能值'],
             ]);
             const adjust = field(binding, 'bound-extra', '额外修正', '0');
-            add(binding, 'p', 'muted', '先在上方选择 D20 或 CoC 7 并设置目标和规则。这里替换其总修正或技能值，只掷骰，不消耗资源。');
+            const where = options.pages ? '「掷骰」页' : '上方';
+            add(binding, 'p', 'muted', '先在' + where + '选择 D20 或 CoC 7 并设置目标和规则。这里替换其总修正或技能值，只掷骰，不消耗资源。');
             function config() {
                 tx.assertActive();
                 if (!selected.value || !mode.value) throw Error('请先选择来源和检定方式。');
                 const sourceField = source.fields.get(selected.value);
                 const settings = editor.config();
                 if (settings.mode !== (mode.value === 'coc' ? 'coc' : 'dnd')) {
-                    throw Error('请在上方选择与检定方式相符的规则。');
+                    throw Error('请在' + where + '选择与检定方式相符的规则。');
                 }
                 return checkConfig(sourceField, { ...settings, conversion: mode.value, extra: adjust.value });
             }

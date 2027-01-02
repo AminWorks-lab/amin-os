@@ -257,7 +257,7 @@ export function mountEditor(root, options) {
     if (jump && rollPage < 0 && receiptPage < 0) {
         add(page, 'p', 'notice', '当前候选找不到这条已保存的骰点或结算记录。', 'missing-focus');
     }
-    const latest = add(page, 'div', 'stack');
+    const latest = add(page, 'div', 'stack', '', 'result');
     const toolbar = add(page, 'div', 'row');
     const undoButton = canAppend && button(toolbar, 'undo', '撤销上次追加', () => {
         undoAppend(host, undo);
@@ -279,6 +279,7 @@ export function mountEditor(root, options) {
         if (save) await save();
         if (live()) feedback.textContent = '尚未确认保存。请使用上方“保存修改”重试，固定结果不会重掷。';
     }
+    let nav;
     async function roll(config) {
         if (busy || !live() || readOnly) return;
         if (!clean()) throw Error('上次编辑尚未保存，请先点“保存修改”或放弃编辑。');
@@ -294,13 +295,28 @@ export function mountEditor(root, options) {
             const record = makeRoll(value, config, newId());
             value.rolls.push(record);
             offset = 0;
+            nav?.select('roll');
             await storeEdit();
         } finally { busy = false; }
     }
-    const editor = !readOnly && configuration(page, ui, options, roll);
-    if (!readOnly && options.batch) actionPanel(page, ui, options, editor);
-    const records = add(page, 'div', 'stack');
-    const actions = add(page, 'div', 'stack');
+    const form = !readOnly && add(page, 'div', 'stack', '', 'form');
+    const editor = form && configuration(form, ui, options, roll);
+    const settle = !readOnly && options.batch && add(page, 'div', 'stack', '', 'action-form');
+    if (settle) actionPanel(settle, ui, options, editor);
+    const records = add(page, 'div', 'stack', '', 'records');
+    const actions = add(page, 'div', 'stack', '', 'actions');
+    if (form && options.pages) {
+        const tabs = [
+            { key:'roll', label:'掷骰', panel:[latest,form] },
+            { key:'history', label:'历史', panel:records },
+        ];
+        if (settle || value.actions.length) tabs.push({
+            key:'settle', label:'结算', panel:settle ? [settle,actions] : actions,
+        });
+        const initial = rollPage >= 0 ? 'history' : receiptPage >= 0 ? 'settle' : 'roll';
+        nav = options.pages(page, {prefix:'dice', label:'骰子', initial, tabs});
+        if (jump || options.shortcut?.id === 'check') nav?.select(initial);
+    }
     const fmt = at => new Date(at).toLocaleString('zh-CN', { hour12: false });
     const timeline = () => {
         if (readOnly) return [];
@@ -344,6 +360,7 @@ export function mountEditor(root, options) {
         }
         if (!value.rolls.length) {
             add(latest, 'p', 'muted', '还没有骰点。' + (readOnly ? '' : '单掷只掷一枚，不使用下方公式。'));
+            if (nav) add(records, 'p', 'muted', '当前候选没有骰点。');
             return;
         }
         const rolls = value.rolls.slice().reverse();
@@ -353,7 +370,9 @@ export function mountEditor(root, options) {
         add(row, 'strong', 'stretch', rollName(recent));
         add(row, 'span', 'badge', fixed.has(recent.id) ? '已保存' : '待保存', 'fixed');
         add(result, 'h2', '', results.map(r => r.total).join(' / '), 'latest');
-        add(result, 'div', 'sub', results.map(r => r.breakdown).join('\n'), 'breakdown').style.whiteSpace = 'pre-wrap';
+        const breakdown = results.map(r => r.breakdown).join('\n');
+        const detail = results.length > 3 || breakdown.length > 220 ? fold(result, 'detail', '查看掷骰明细') : result;
+        add(detail, 'div', 'sub', breakdown, 'breakdown').style.whiteSpace = 'pre-wrap';
         if (canAppend && fixed.has(recent.id)) button(result, 'append', '追加本批到输入框',
             () => appendBlocks([replay(recent).text]));
         add(records, 'h3', '', '固定历史 · ' + rolls.length);
@@ -398,6 +417,7 @@ export function mountEditor(root, options) {
             if (!readOnly) {
                 button(buttons, 'settings-' + i, '载入设置', () => {
                     editor.set(record.settings);
+                    nav?.select('roll');
                     say('已载入，未掷骰。');
                 });
                 button(buttons, 'reroll-' + i, '同设置再掷', () => roll(record.settings), 'quiet');

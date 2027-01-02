@@ -63,6 +63,7 @@ export function panel(parent, context) {
         };
     }
     const ui = { ...context, typed, add, button, input, check, select, guard, rule, suggestNames };
+    const tools = context.settingsParent ?? parent;
     const sheet = item.sheet;
     if (!sheet) {
         pendingView(parent, ui);
@@ -77,21 +78,25 @@ export function panel(parent, context) {
             update();
             redraw();
         });
-        settings(parent, ui);
+        settings(tools, ui);
         assistant(parent, ui);
         return;
     }
-    add(parent, 'h3', roles[rule.role] + (rule.enabled ? ' · 允许指定人物改写' : ''));
+    if (tools === parent || rule.enabled) add(parent, 'h3', roles[rule.role] + (rule.enabled ? ' · 允许指定人物改写' : ''));
     const toolbar = add(parent, 'div', undefined, 'row');
     const search = input(toolbar, '搜索键值', 'query');
     const only = check(toolbar, '只看变化', 'changes', false);
     const edit = !readOnly && check(toolbar, '编辑结构', 'edit', false);
     const defaultBy = typeof saved?.ask?.by === 'string' ? saved.ask.by : '';
-    const actor = !readOnly && input(parent, '本次改写署名（留空为用户手动，不授予权限）', 'by', typed.by ?? defaultBy);
+    const signature = tools !== parent ? add(parent, 'details') : parent;
+    const signer = signature !== parent && add(signature, 'summary');
+    const actor = !readOnly && input(signature, '本次改写署名（留空为用户手动，不授予权限）', 'by', typed.by ?? defaultBy);
     if (actor) {
         actor.maxLength = 100;
-        actor.oninput = () => { if (active()) typed.by = actor.value; };
-        suggestNames(parent, actor, 'by-name');
+        const show = () => { if (signer) signer.textContent = '改写署名 · ' + (actor.value.trim() || '用户手动'); };
+        show();
+        actor.oninput = () => { if (active()) { typed.by = actor.value; show(); } };
+        suggestNames(signature, actor, 'by-name');
         ui.actor = actor;
         ui.preferAppend = saved?.ask?.story === true;
     }
@@ -243,9 +248,9 @@ export function panel(parent, context) {
     draw();
     pendingView(parent, { ...ui, changeFields, canWrite });
     if (readOnly) return;
-    settings(parent, ui);
+    settings(tools, ui);
     assistant(parent, { ...ui, actor, changeFields, canWrite });
-    button(parent, '转回纯文本', 'unstructure', async () => {
+    button(tools, '转回纯文本', 'unstructure', async () => {
         const ok = await approve({ title: '转回纯文本？', description: '保留当前正文，移除分区、改动记录和初始对照。再次分区需重新授权。',
             preview: item.text, dangerous: true, accept: '转回纯文本' });
         if (!ok || !active()) return;

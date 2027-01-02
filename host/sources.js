@@ -54,22 +54,29 @@ function collector(kind) {
         if (!present(text)) return;
         const id = JSON.stringify(parts);
         ensure(!seen.has(id), 'SOURCE_ID', '同一来源包含重复编号，请检查原件后再导入。');
-        if (rows.length >= limits.rows || text.length > limits.text ||
-            (total += text.length + title.length + source.length + id.length) > limits.total) throw tooLarge();
+        const size = text.length + title.length + source.length + id.length;
+        if (rows.length >= limits.rows || text.length > limits.text || total + size > limits.total) throw tooLarge();
+        total += size;
         seen.add(id);
         rows.push({ id, kind, title, text, source });
     }
     return { rows, add };
 }
 
-function characters(cards, add, wanted) {
+const cardFields = [['description', '描述'], ['personality', '性格'], ['scenario', '情境']];
+const statusFields = [...cardFields, ['first_mes', '开场白'], ['mes_example', '对话示例']];
+// Preserve ordinary dialogue placeholders, never expand them or copy a
+// command block from a greeting into the default status material.
+const statusText = text => plain(text) && !/^\s*\/[a-z]|\{\{(?!\s*(?:user|char)\s*\}\})/im.test(text);
+
+function characters(cards, add, wanted, status = false) {
     for (const card of cards) {
         if (wanted && !wanted.has(JSON.stringify(['character', card.avatar]))) continue;
-        const title = name(card.data?.name) || name(card.name) || name(card.avatar);
+        const title = name(card.data?.name) || name(card.name) || (status ? '未命名角色' : name(card.avatar));
         const lines = [];
-        for (const [field, label] of [['description', '描述'], ['personality', '性格'], ['scenario', '情境']]) {
+        for (const [field, label] of status ? statusFields : cardFields) {
             const text = card.data?.[field] ?? card[field];
-            if (plain(text)) lines.push(label + '\n' + text);
+            if (status ? statusText(text) : plain(text)) lines.push(label + '\n' + text);
         }
         add(['character', card.avatar], title, lines.join('\n\n'), '角色卡 · ' + card.avatar);
     }
@@ -77,18 +84,22 @@ function characters(cards, add, wanted) {
 
 // Re-resolve bindings during asynchronous reads. A change in group membership
 // or the chat's bound book does not necessarily trigger CHAT_CHANGED.
-function bindings(ctx, wi) {
+function bindings(ctx, wi, cards = activeCards(ctx), link) {
     const files = new Set(), embedded = [];
-    const cards = activeCards(ctx);
     const lore = cards.length ? characterLore(ctx, wi) : undefined;
-    const bind = value => { if (present(value)) files.add(identity(value)); };
-    bind(ctx.chatMetadata?.world_info);
+    const bind = (value, label, owner) => {
+        if (!present(value)) return;
+        const file = identity(value);
+        files.add(file);
+        link?.(file, label, owner);
+    };
+    bind(ctx.chatMetadata?.world_info, '本聊天');
     for (const card of cards) {
         const primary = card.data?.extensions?.world;
-        bind(primary);
+        bind(primary, '主书', card.avatar);
         const file = card.avatar.replace(/\.[^.]+$/, '');
         const extras = lore?.find?.(item => item?.name === file)?.extraBooks;
-        if (Array.isArray(extras)) extras.forEach(bind);
+        if (Array.isArray(extras)) for (const extra of extras) bind(extra, '附加', card.avatar);
         // A linked book supersedes the often stale export embedded in the card.
         const book = !present(primary) && card.data?.character_book;
         if (book && Object.hasOwn(book, 'entries')) embedded.push(card);
@@ -218,6 +229,12 @@ export async function listSourceBooks(kind, { context, assertActive, signal = ne
     check();
     const selected = resolve(context(), wi);
     if (kind === 'world-persona') personaRevision(context, selected.stamp);
+    const books = bookNames(selected);
+    check();
+    return books;
+}
+
+function bookNames(selected) {
     const books = [...selected.files].map(file => ({ key: JSON.stringify(['world', file]), name: file }));
     const labels = selected.embedded.map(card => name(card.data.character_book.name) || '内嵌世界书');
     const counts = new Map();
@@ -228,8 +245,150 @@ export async function listSourceBooks(kind, { context, assertActive, signal = ne
         books.push({ key: JSON.stringify(['embedded', card.avatar]),
             name: duplicate ? label + ' · 卡内 · ' + card.avatar : label });
     }
-    check();
     return books;
+}
+
+// Status defaults are metadata, not a grant to read unbound books. Versions
+// are scoped to one host instance. Never put a persona avatar, chat ID,
+// member list, or the text of another card into a returned binding.
+const statusVersions = new WeakMap();
+function statusIdentity(ctx, cards) {
+    const group = identifier(ctx.groupId);
+    const members = group && ctx.groups?.find(g => g && String(g.id) === String(ctx.groupId))?.members;
+    const identities = cards.map(card => [card.avatar, identifier(card.create_date) ? card.create_date : null]);
+    return JSON.stringify([ctx.chatMetadata?.integrity, group ? ctx.groupId : ctx.characterId, members, identities]);
+}
+
+function statusStart(ctx) {
+    const cards = activeCards(ctx);
+    return JSON.stringify([statusIdentity(ctx, cards), personaBook(ctx).stamp, bindings(ctx, undefined, cards).stamp]);
+}
+
+export async function statusContext({ context, assertActive, signal = new AbortController().signal }) {
+    const check = () => { checkLive(signal); assertActive(); };
+    check();
+    const start = context();
+    const request = worldModule('world', start, signal);
+    const before = request && statusStart(start);
+    const wi = request && await request;
+    check();
+    const ctx = request ? context() : start;
+    ensure(!request || statusStart(ctx) === before, 'SOURCE_CHANGED', '聊天、角色或绑定已变化，请重新打开状态助手。');
+    const { result, next } = readStatus(ctx, wi, statusVersions.get(context));
+    check();
+    statusVersions.set(context, next);
+
+    // Keep an immutable comparison target independent of the public rows.
+    // The final send guard must stay synchronous and may not load a module,
+    // fetch a book or re-read the text of an unchecked card or persona.
+    const expected = Object.fromEntries(['characters','personas','books'].map(kind =>
+        [kind, new Map(result[kind].map(row => [row.id ?? row.key, row.binding]))]));
+    const changed = () => failure('SOURCE_CHANGED', '角色、用户资料或世界书绑定已变化，请点「重读」后核对。');
+    function assertCurrent(selection) {
+        check();
+        const picked = {};
+        if (!selection || typeof selection !== 'object' || Array.isArray(selection) ||
+            Object.keys(selection).some(kind => !Object.hasOwn(expected, kind))) throw changed();
+        for (const [kind, versions] of Object.entries(expected)) {
+            const ids = selection[kind] === undefined ? [] : selection[kind];
+            if (!Array.isArray(ids)) throw changed();
+            picked[kind] = new Set(ids);
+            for (const id of picked[kind]) if (!versions.has(id)) throw changed();
+        }
+        const ids = [...picked.characters, ...picked.personas, ...picked.books];
+        if (!ids.length) return;
+        const previous = statusVersions.get(context);
+        const live = context();
+        let current;
+        try {
+            current = readStatus(live, wi, previous, picked).next;
+        } catch {
+            check();
+            // A temporarily unreadable binding must not silently become
+            // valid again when a subsequent check sees its original name.
+            const invalid = new Map(previous);
+            for (const id of ids) invalid.delete(id);
+            statusVersions.set(context, invalid);
+            throw changed();
+        }
+        check();
+        statusVersions.set(context, current);
+        for (const [kind, selected] of Object.entries(picked)) {
+            for (const id of selected) if (current.get(id)?.token !== expected[kind].get(id)) throw changed();
+        }
+    }
+    Object.defineProperty(result, 'assertCurrent', { value:assertCurrent });
+    return result;
+}
+
+function readStatus(ctx, wi, previous, picked) {
+    const next = new Map(picked ? previous : undefined);
+    if (picked) for (const ids of Object.values(picked)) for (const id of ids) next.delete(id);
+    function revision(key, stamp, { title, text } = {}) {
+        const prior = previous?.get(key);
+        const same = prior && prior.stamp === stamp && prior.title === title && prior.text === text;
+        const token = same ? prior.token : String(++bindingSequence);
+        next.set(key, { stamp, token, title, text });
+        return token;
+    }
+    const books = !picked || picked.books.size > 0;
+    const needProfiles = !picked || picked.characters.size > 0;
+    const needUser = !picked || picked.personas.size > 0;
+    const needCards = books || needProfiles;
+    const cards = needCards ? activeCards(ctx) : [];
+    const partyVersion = needCards && revision('party', statusIdentity(ctx, cards));
+    const persona = (books || needUser) && personaBook(ctx);
+    const personaVersion = persona && revision('status-persona', persona.stamp);
+    const profiles = collector('character'), user = collector('persona');
+    const notices = new Set();
+    function collect(label, read) {
+        try { read(); }
+        catch (error) {
+            if (error.code !== 'SOURCE_LIMIT') throw error;
+            notices.add(label + '超出读取上限，已略过超限项。其他资料仍可选用。');
+        }
+    }
+    if (needProfiles) {
+        for (const card of cards) collect('角色资料', () => characters([card], profiles.add, picked?.characters, true));
+    }
+    if (needUser) collect('用户人设', () => {
+        const text = ctx.powerUserSettings?.persona_description;
+        if (!statusText(text)) return;
+        const title = name(ctx.name1) || '当前用户';
+        user.add(['persona', title], title, text, '当前用户人设');
+    });
+    const rows = (list, stamp) => list.filter(row => !picked || picked.characters.has(row.id) || picked.personas.has(row.id))
+        .map(({ id, title, source, text }) => ({ id, title, source, text, binding:revision(id, stamp, {title, text}) }));
+    const result = {
+        characters:rows(profiles.rows, partyVersion), personas:rows(user.rows, personaVersion),
+        books:[], group:identifier(ctx.groupId),
+        ...(notices.size ? {notices:[...notices]} : {}),
+    };
+    if (!books) return { result, next };
+
+    const routes = new Map();
+    function link(file, label, avatar) {
+        if (!routes.has(file)) routes.set(file, []);
+        routes.get(file).push([label, avatar]);
+    }
+    const bound = bindings(ctx, wi, cards, link);
+    const files = new Set(bound.files);
+    for (const file of persona.files) {
+        files.add(file);
+        link(file, '当前人设');
+    }
+    for (const { key, name } of bookNames({ files, embedded:bound.embedded })) {
+        if (picked && !picked.books.has(key)) continue;
+        const [type, owner] = JSON.parse(key);
+        const embedded = type === 'embedded';
+        const paths = embedded ? [['卡内', owner]] : routes.get(owner);
+        const labels = [...new Set(paths.map(([label]) => label))];
+        const kind = embedded || bound.files.has(owner) ? 'world' : 'world-persona';
+        const stamp = JSON.stringify([name, paths, kind === 'world' && partyVersion,
+            labels.includes('当前人设') && personaVersion]);
+        result.books.push({key, name, kind, labels, binding:revision(key, stamp)});
+    }
+    return { result, next };
 }
 
 export async function listSources(kind, { context, assertActive, signal = new AbortController().signal, ids, bookKey }) {

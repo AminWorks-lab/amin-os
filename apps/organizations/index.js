@@ -30,6 +30,7 @@ export function mountEditor(root,options) {
     const hit=jump && (options.saved??value).entries.some(e=>e.id===jump) && value.entries.find(e=>e.id===jump);
     const ui=controls(root,options,renderPage);
     const { page,el,section,row,note,body,button,input,ask,writePrefs,prefs,draw,changed,stop,fresh }=ui;
+    let nav;
     let chosen=jump?hit?.id:value.entries[0]?.id, comparison='', relation='member', other='', selection=null;
     let locating=!!jump, focusBox;
     let mode='update', instruction='', pending=null, privateText='', privateBasis='';
@@ -37,7 +38,7 @@ export function mountEditor(root,options) {
     const books=options.sourcePicker?.(pickerControls(ui,false),()=>{pending=null;});
     const material=books?.materials?.(options,()=>{pending=null;});
     const bulkBooks=options.sourcePicker?.(pickerControls(ui,true),()=>bulk.invalidate());
-    const bulk=generation(options,ui,bulkBooks,id=>{select(id);changed();});
+    const bulk=generation(options,ui,bulkBooks,id=>{select(id);changed();nav?.select('view');});
     const notes=new Map();
     let query='', category='';
     const prior=filters.get(root);
@@ -72,10 +73,10 @@ export function mountEditor(root,options) {
         try { validate(next); } catch(err) { draw();throw err; }
         e[key]=v;update();
     }
-    function toggle(to,e,key) {
+    function toggle(to,e,key,label='') {
         if(!preferences||readOnly)return;
         const id=targetId(e,key);
-        button(to,'lock-'+key,locked(e,key)?'解除锁定':'锁定',async()=>{
+        button(to,'lock-'+key,(locked(e,key)?'解除锁定':'锁定')+label,async()=>{
             await writePrefs(d=>{
                 const keys=new Set(d.locked??[]);
                 if(keys.has(id))keys.delete(id);else keys.add(id);
@@ -83,30 +84,33 @@ export function mountEditor(root,options) {
             });
         });
     }
-    function basic(to,e,k,label,multi=false) {
+    function basic(to,settings,e,k,label,multi=false) {
         const box=input(to,k,label,e[k],s=>{
             if(locked(e,k))throw Error('此项已锁定。');
             if(k==='source')selection=null;
             e[k]=s;update(false);
         },multi);
         if(locked(e,k))box.disabled=true;
-        toggle(to,e,k);
+        toggle(settings,e,k,label);
     }
-    function connections(e) {
-        const group=section(), available=value.entries.filter(x=>x.id!==e.id);
+    function visit(id){
+        select(id);draw();nav?.select('view');
+    }
+    function connections(e,parent) {
+        const group=section(parent), available=value.entries.filter(x=>x.id!==e.id);
         el(group,'h3','从属与往来');
         const parents=available.filter(x=>(x.kind==='region')===(e.kind==='region'));
         input(group,'parent','上级',e.parent,v=>setEntry(e,'parent',v),{'':'无上级',...dictionary(parents)});
-        if(e.parent)button(group,'go-parent','查看上级',()=>{select(e.parent);draw();},'',true);
+        if(e.parent)button(group,'go-parent','查看上级',()=>visit(e.parent),'',true);
         const all=dictionary(value.entries);
         for(const [i,l] of e.links.entries()) {
             const line=row(group);
             el(line,'p',relations[l.type]+' · '+all[l.to]);
-            button(line,'go-'+i,'查看关联对象',()=>{select(l.to);draw();},'',true);
+            button(line,'go-'+i,'查看关联对象',()=>visit(l.to),'',true);
             button(line,'unlink-'+i,'解除',()=>{e.links.splice(i,1);update();});
         }
         for(const [i,r] of incoming(value,e.id).entries())
-            button(group,'from-'+i,'查看 '+r.title,()=>{select(r.from);draw();},'',true);
+            button(group,'from-'+i,'查看 '+r.title,()=>visit(r.from),'',true);
         if(readOnly||e.kind==='region')return;
         input(group,'relation','新增关系',relation,v=>{other='';relation=v;draw();},relations);
         const choices=available.filter(x=>x.kind===(relation==='member'?'alliance':'region'));
@@ -115,8 +119,8 @@ export function mountEditor(root,options) {
         input(group,'other','关联对象',other,v=>{other=v;},dictionary(choices));
         button(group,'link','建立关联',()=>setEntry(e,'links',[...e.links,{type:relation,to:other}]));
     }
-    function metrics(e) {
-        const group=section();
+    function metrics(e,parent) {
+        const group=section(parent);
         el(group,'h3','分项指标');
         note(group,'数值精确排行。范围按 10~20 填写，未知值保持空白。');
         for(const m of e.metrics) {
@@ -145,28 +149,28 @@ export function mountEditor(root,options) {
             e.metrics.push({...metric(newId()),name:'新指标 '+(e.metrics.length+1)});update();
         });
     }
-    function ranking() {
+    function ranking(parent) {
         const choices=new Map();
         for(const m of value.entries.flatMap(e=>e.metrics)) {
             const name=m.name.trim(),unit=m.unit.trim();
             if(name)choices.set(JSON.stringify([name,unit]),name+' · '+(unit||'无单位'));
         }
         if(!choices.size)return;
-        const box=section();
+        const box=section(parent);
         el(box,'h3','同单位排行');
         if(!choices.has(comparison))comparison=choices.keys().next().value;
         input(box,'ranking','指标与单位',comparison,v=>{comparison=v;draw();},Object.fromEntries(choices),true);
         try {
             const [name,unit]=JSON.parse(comparison), result=rank(value,name,unit);
             for(const [i,r] of result.rows.entries())
-                button(box,'rank-'+i,r.place+'　'+r.name+'　'+r.value+' '+unit,()=>{select(r.id);draw();},'',true);
+                button(box,'rank-'+i,r.place+'　'+r.name+'　'+r.value+' '+unit,()=>visit(r.id),'',true);
             for(const r of result.excluded)note(box,r.name+' · '+r.reason);
         } catch { note(box,'请先核对数值格式。'); }
         button(box,'rerank','按最新输入刷新',draw,'',true);
     }
 
-    function evaluation(e) {
-        const box=section();
+    function evaluation(e,parent) {
+        const box=section(parent);
         el(box,'h3','私人评估');
         note(box,'不提供给正文、引用或联动。编辑公开资料后需重新核对。');
         if(e.assessment) {
@@ -189,9 +193,9 @@ export function mountEditor(root,options) {
             }
         });
     }
-    function assistance(e) {
+    function assistance(e,parent) {
         if(readOnly)return;
-        const box=section();
+        const box=section(parent);
         el(box,'h3','资料依据与建议');
         if(options.references?.pick)button(box,'pick','选取本地资料',async()=>{
             const check=fresh(), picked=await options.references.pick({floor:options.floor,signal});
@@ -245,7 +249,7 @@ export function mountEditor(root,options) {
             });
         }
     }
-    function catalog(){
+    function catalog(page){
         const box=el(page,'details','','stack');
         box.open=!!(query||category);
         el(box,'summary','查找势力 · '+value.entries.length);
@@ -273,34 +277,49 @@ export function mountEditor(root,options) {
     function renderPage() {
         const e=value.entries.find(x=>x.id===chosen);
         if(locating&&!e) el(page,'p','当前候选中找不到这条势力资料，请重新选择。','notice','missing-focus');
-        note(page,'改名后关联保持。旧版本可从存档与历史查看。');
         if(value.entries.length) {
-            catalog();
             const choices=dictionary(value.entries);
             if(!e) choices['']='请选择对象';
             input(page,'select','当前对象',e?.id??'',id=>{select(id);draw();},choices,true);
         }
-        const add=row(page);
+        const view=section(page,'stack'), links=section(page,'stack'), stats=section(page,'stack');
+        const advice=section(page,'stack'), batch=section(page,'stack');
+        function tabs(){
+            const tabs=[{key:'view',label:'资料',panel:view},{key:'links',label:'从属',panel:links},
+                {key:'metrics',label:'指标',panel:stats},{key:'advice',label:'评估',panel:advice},
+                {key:'bulk',label:'补齐',panel:batch}];
+            for(const tab of tabs)if(!tab.panel.children.length)tab.panel.hidden=true;
+            nav=options.pages?.(page,{prefix:'organizations',label:'势力',initial:'view',tabs:tabs.filter(t=>!t.panel.hidden)});
+        }
+        if(value.entries.length)catalog(view);
+        const add=readOnly?null:row(view);
         for(const [kind,label] of Object.entries(kinds)) button(add,'new-'+kind,'新建'+label,()=>{
             if(value.entries.length>=300)throw Error('最多 300 条记录。');
             const item={...blank(newId()),kind,name:'新'+label+' '+(value.entries.length+1)};
             value.entries.push(item);select(item.id);changed();
         });
-        bulk.render();
-        if(!e)return;
-        const box=section();
+        bulk.render(batch);
+        if(!e){
+            if(!value.entries.length)note(view,readOnly?'当前没有势力资料。':'先建立组织、联盟或地区。');
+            tabs();return;
+        }
+        const box=section(view);
         if(locating)focusBox=el(box,'span','已定位 · '+e.name,'badge','focus');
-        basic(box,e,'name','名称');basic(box,e,'date','资料时间');
-        basic(box,e,'situation','局势',true);basic(box,e,'source','资料依据或摘录',true);
+        const settings=readOnly?null:el(view,'details');
+        if(settings)el(settings,'summary','锁定与管理');
+        const locks=settings&&row(settings);
+        const identity=section(box,'pair');
+        basic(identity,locks,e,'name','名称');basic(identity,locks,e,'date','资料时间');
+        basic(box,locks,e,'situation','局势',true);basic(box,locks,e,'source','资料依据或摘录',true);
         if(preferences&&!readOnly) {
             const on=prefs().remind?.includes(e.id);
-            button(box,'remind',on?'停止正文提醒':'启用正文提醒',async()=>{
+            button(settings,'remind',on?'停止正文提醒':'启用正文提醒',async()=>{
                 if(!on&&!await ask('正文提供公开资料',describeEntry(value,e),'启用',false,'本聊天各候选共用偏好。只提供已保存的公开资料，另需正文授权。')) return;
                 await writePrefs(d=>{d.remind=(d.remind??[]).filter(id=>id!==e.id);if(!on)d.remind.push(e.id);});
             });
         }
-        connections(e); metrics(e); ranking(); evaluation(e); assistance(e);
-        button(page,'delete','删除当前对象',async()=>{
+        connections(e,links);metrics(e,stats);ranking(stats);evaluation(e,advice);assistance(e,advice);
+        button(settings,'delete','删除当前对象',async()=>{
             const keys=['name','source','date','situation',...e.metrics.map(m=>'metric:'+m.id)];
             if(keys.some(key=>locked(e,key)))throw Error('请先解除本条的所有锁定。');
             if(await ask('删除对象及其关联',describeEntry(value,e),'删除',true,'将解除上级、联盟、控制和经营关联，保留其他对象。')) {
@@ -308,9 +327,11 @@ export function mountEditor(root,options) {
                 value.entries=remove(value,e.id).entries;
                 select(value.entries[0]?.id);changed();
             }
-        });
+        },'danger-text');
+        tabs();
     }
     draw();
+    if(jump)nav?.select('view');
     focusBox?.scrollIntoView?.({block:'center'});
     return ()=>{
         if(!readOnly&&signal&&!signal.aborted)

@@ -77,7 +77,8 @@ function mount(root, viewSignal, ctx) {
         if (ctx.scratch.draft?.id === id) delete ctx.scratch.draft;
         if (op === 'install') importText = '';
         if (op === 'save') edit(id);
-        else directory();
+        else directory(op === 'install' && data.entries.find(row=>row.pkg.id===id)?.state === 'enabled'
+            ? 'view' : 'manage');
         report(op === 'save' ? '表单已保存到当前聊天。' : '已更新当前聊天的扩展工坊。');
     }
     function preview() {
@@ -101,14 +102,10 @@ function mount(root, viewSignal, ctx) {
             (previous ? '相同 ID 会沿用已有内容，更新前请核对来源和字段含义。' : ''));
         const row = add(body, 'div', 'row');
         button(row, verb, 'install', () => write('install', pkg.id, pkg), 'primary');
-        button(row, '返回检查', 'cancel', directory);
+        button(row, '返回检查', 'cancel', () => directory('install'));
     }
-    function directory() {
-        begin();
-        const top = add(body, 'div', 'row');
-        add(top, 'strong', 'stretch', '本聊天的小应用');
-        button(top, '重读', 'reload', () => { read(); directory(); }, 'quiet');
-        const box = add(body, 'div', 'panel stack');
+    function installPanel(parent) {
+        const box = add(parent, 'div', 'panel stack');
         const file = add(add(box, 'label', 'field', '从本机选择 JSON 包'), 'input', '', '', 'file');
         file.type = 'file';
         file.accept = '.json,application/json';
@@ -117,7 +114,10 @@ function mount(root, viewSignal, ctx) {
         paste.maxLength = MAX_BYTES;
         paste.value = importText;
         paste.placeholder = '仅接受 amin.form/1 格式，最多 32 KiB';
-        paste.oninput = () => { importText = paste.value; };
+        const stamp = generation;
+        paste.oninput = () => {
+            if (!signal.aborted && !busy && generation===stamp) importText = paste.value;
+        };
         const row = add(box, 'div', 'row');
         button(row, '预览安装或更新', 'preview', preview, 'primary');
         add(row, 'span', 'muted', '只在本机解析');
@@ -131,10 +131,36 @@ function mount(root, viewSignal, ctx) {
             paste.value = importText = text;
             preview();
         });
-        if (!data.entries.length) add(body, 'div', 'muted', '尚未安装。选择本地包后可先查看名称、版本和表单字段。');
+    }
+    function directory(preferred) {
+        begin();
+        const enabled = data.entries.filter(row=>row.state==='enabled');
+        const view = add(body,'div','stack');
+        const install = add(body,'div','stack');
+        const manage = add(body,'div','stack');
+        const initial = preferred ?? (enabled.length ? 'view' : data.entries.length ? 'manage' : 'install');
+        let nav;
+        if (!enabled.length) {
+            add(view,'p','muted',data.entries.length ? '没有启用的小应用。' : '还没有安装小应用。');
+            if (ctx.pages) button(view,data.entries.length ? '管理小应用' : '从本机安装','start',
+                () => nav.select(data.entries.length ? 'manage' : 'install'),'primary');
+        }
+        for (const {pkg,values} of enabled) {
+            const card = add(view,'div','panel stack');
+            const header = add(card,'div','row');
+            add(header,'strong','stretch',pkg.name);
+            button(header,'打开','open-'+pkg.id,()=>edit(pkg.id),'primary');
+            if (pkg.description) add(card,'div','sub',pkg.description);
+            const filled = pkg.fields.filter(f=>f.type==='check' ? values[f.id] : String(values[f.id] ?? '').trim()).length;
+            add(card,'small','muted',pkg.version+' · 已填写或勾选 '+filled+' / '+pkg.fields.length+' 项');
+        }
+        installPanel(install);
+        const top = add(manage,'div','row');
+        add(top,'strong','stretch','本聊天已保留 '+data.entries.length+' / 24');
+        button(top,'重读','reload',()=>{read();directory('manage');},'quiet');
         for (const { pkg, state } of data.entries) {
             const id = pkg.id;
-            const card = add(body, 'div', 'panel stack');
+            const card = add(manage, 'div', 'panel stack');
             const header = add(card, 'div', 'row');
             add(header, 'strong', 'stretch', pkg.name);
             add(header, 'span', 'badge', { enabled: '已启用', disabled: '已停用', removed: '已卸载 · 保留资料' }[state]);
@@ -144,10 +170,8 @@ function mount(root, viewSignal, ctx) {
             const cmd = (name, text, style) => button(row, text, name + '-' + id, () => write(name, id), style);
             if (state === 'removed') cmd('restore', '重新安装', 'primary');
             else {
-                if (state === 'enabled') {
-                    button(row, '打开', 'open-' + id, () => edit(id), 'primary');
-                    cmd('disable', '停用');
-                } else cmd('enable', '启用', 'primary');
+                if (state === 'enabled') cmd('disable', '停用');
+                else cmd('enable', '启用', 'primary');
                 cmd('uninstall', '卸载并保留资料', 'quiet');
             }
             const label = state === 'removed' ? '彻底移除包和资料' : '清空表单';
@@ -156,6 +180,12 @@ function mount(root, viewSignal, ctx) {
                     return write('clear', id);
             }, 'danger-text');
         }
+        nav = ctx.pages?.(body,{prefix:'extensions',label:'扩展工坊',initial,tabs:[
+            {key:'view',label:'应用',panel:view},
+            {key:'install',label:'安装',panel:install},
+            {key:'manage',label:'管理',panel:manage},
+        ]});
+        if (preferred) nav?.select(preferred);
     }
     function edit(id) {
         const entry = data.entries.find(e => e.pkg.id === id && e.state === 'enabled');
@@ -171,7 +201,7 @@ function mount(root, viewSignal, ctx) {
                 if (!doc.defaultView.confirm('放弃未保存的填写内容并返回工坊？')) return;
                 delete ctx.scratch.draft;
             }
-            directory();
+            directory('view');
         }, 'quiet');
         add(header, 'strong', 'stretch', pkg.name);
         add(header, 'span', 'badge', pkg.version);

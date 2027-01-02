@@ -304,12 +304,12 @@ def source_scope_case(page):
         control.click()
 
     routes = {
-        'writing': ['writing-load-world'],
-        'status': ['status-books-world'],
-        'copies': ['copies-import-world'],
-        'linkage': ['link-initial','init-open','consent-yes','init-load-world'],
-        'information': ['information-new','information-load-world'],
-        'organizations': ['organizations-new-organization','organizations-load-world'],
+        'writing': ['writing-tab-material','writing-load-world'],
+        'status': ['status-tab-generate'],
+        'copies': ['copies-tab-import','copies-import-world'],
+        'linkage': ['linkage-tab-initial','init-open','consent-yes','init-load-world'],
+        'information': ['information-new','information-tab-source','information-load-world'],
+        'organizations': ['organizations-new-organization','organizations-tab-advice','organizations-load-world'],
     }
     for app, controls in routes.items():
         tid('nav-home').click()

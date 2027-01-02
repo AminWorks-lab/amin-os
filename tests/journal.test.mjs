@@ -221,5 +221,5 @@ test('仅选定范围发送，飞行期间换候选、关闭编辑器或改草�
         else d.dispose();
         gate.resolve('测试');await job;assert.equal(d.value.records.length,0);
     }
-    const ro=view({readOnly:true});await ro.click('add-task');assert.equal(ro.changes.length,0);
+    const ro=view({readOnly:true});assert.equal(ro.el('add-task'),undefined);assert.equal(ro.changes.length,0);
 });

@@ -42,7 +42,36 @@ def writing(page):
     inside = panel.get_by_test_id
     base['open_room'](page, 't')
     click('open-writing')
+    expect(tid('writing-tab-compose')).to_have_attribute('aria-selected', 'true')
+    expect(tid('writing-generate')).to_be_visible()
+    expect(tid('writing-fill')).to_be_visible()
+    for field in ('originals','mode','style','floor-recovery'):
+        expect(tid('writing-' + field)).to_be_hidden()
+    page.set_viewport_size({'width':320, 'height':640})
+    for field in ('generate','draft','fill'):
+        expect(tid('writing-' + field)).to_be_in_viewport(ratio=0.95)
+    for key in ('material','style','settings','drafts','compose'):
+        click('writing-tab-' + key)
+        assert shell.locator('.content').evaluate('el=>el.scrollWidth <= el.clientWidth + 1'), key
+    page.set_viewport_size({'width':1160, 'height':900})
     draft.fill('独立主稿')
+    click('writing-tab-material')
+    expect(tid('writing-load-world')).to_be_visible()
+    expect(draft).to_be_hidden()
+    click('writing-tab-style')
+    tid('writing-style').fill('用于切页验证')
+    click('writing-tab-settings')
+    expect(tid('writing-count')).to_be_visible()
+    tid('writing-request').fill('暂存要求')
+    click('writing-tab-style')
+    expect(tid('writing-style')).to_have_value('用于切页验证')
+    tid('writing-style').fill('')
+    click('writing-tab-settings')
+    expect(tid('writing-request')).to_have_value('暂存要求')
+    tid('writing-request').fill('')
+    click('writing-back')
+    expect(draft).to_have_value('独立主稿')
+    print('PASS WR0 compose and fill visible at 320px, sources are direct, forms and drafts survive page changes')
     click('nav-home')
     click('desktop-edit')
     tid('latest-writing').evaluate('el=>el.closest("details").open=true')
@@ -56,8 +85,10 @@ def writing(page):
     click('minimize')
     floor_button.click()
     expect(inside('writing-draft')).to_have_value('甲候选楼层稿')
+    inside('writing-tab-drafts').click()
     expand(inside('writing-floor-recovery'))
     inside('writing-recover-load-1').click()
+    expect(inside('writing-tab-compose')).to_have_attribute('aria-selected', 'true')
     expect(inside('writing-draft')).to_have_value('独立主稿')
     inside('writing-revert').click()
     expect(inside('writing-draft')).to_have_value('甲候选楼层稿')
@@ -78,13 +109,14 @@ def writing(page):
     expect(draft).to_have_value('独立主稿')
     print('PASS WR2 A/B/A keeps draft text separate and closes the old candidate window')
 
-    click('writing-reference')
+    click('writing-tab-material')
+    click('writing-pick-material')
     for i in range(3):
         tid('consent-choice-' + str(i)).check()
     yes()
     expand(tid('writing-reference-preview'))
     click('writing-reference-remove-1')
-    expect(tid('writing-reference-note')).to_contain_text('2 项')
+    expect(tid('writing-material-note')).to_contain_text('2 项')
 
     def material():
         expect(preview_text).to_contain_text('JSON')
@@ -93,9 +125,12 @@ def writing(page):
     def selected():
         return [item['内容'] for item in material()['本次参考']]
 
-    click('writing-generate')
+    click('writing-material-generate')
     assert selected() == ['70', '已发车']
     yes()
+    expect(tid('writing-fill-0')).to_contain_text('70元')
+    click('writing-tab-style')
+    click('writing-tab-compose')
     expect(tid('writing-fill-0')).to_contain_text('70元')
     click('writing-repeat-reference')
     expect(preview_text).to_contain_text('已发车')
@@ -107,12 +142,14 @@ def writing(page):
     click('writing-retry-reference')
     expect(preview_text).to_contain_text('已发车')
     yes()
+    expect(tid('writing-tab-material')).to_have_attribute('aria-selected', 'true')
     click('writing-reference-remove-0')
-    click('writing-generate')
+    click('writing-material-generate')
     assert selected() == ['已发车']
     click('consent-cancel')
     click('writing-retry-reference')
     yes()
+    click('writing-material-back')
     click('writing-generate')
     assert selected() == ['已发车']
     yes()
@@ -130,6 +167,9 @@ def writing(page):
     expect(tid('writing-restyle-original')).to_contain_text('只转这句话')
     click('writing-edit-0')
     tid('writing-edit-result-0').fill('微调后的句子')
+    click('writing-tab-drafts')
+    click('writing-tab-compose')
+    expect(tid('writing-edit-result-0')).to_have_value('微调后的句子')
     click('writing-speak-0')
     expect(preview_text).to_have_text('微调后的句子')
     click('consent-cancel')

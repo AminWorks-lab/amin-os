@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { activate } from '../apps/reading/index.js';
 import { createVoiceService } from '../services/voice/index.js';
 
-function fixture(t, { floor, rows = [], preferences } = {}) {
+function fixture(t, { floor, rows = [], preferences, pages, voice } = {}) {
     const life = new AbortController();
     const calls = [];
     const doc = {
@@ -21,7 +21,7 @@ function fixture(t, { floor, rows = [], preferences } = {}) {
     function all(el) { return [el, ...el.children.flatMap(all)]; }
     const get = id => all(root).find(el => el.dataset.testid === 'reading-' + id);
     const app = activate({
-        scratch: {}, preferences, signal: life.signal, assertActive: () => life.signal.throwIfAborted(),
+        scratch: {}, pages, preferences, signal: life.signal, assertActive: () => life.signal.throwIfAborted(),
         store: { read: () => ({ version: 1, value: null }) },
         voice: {
             history: async () => rows,
@@ -29,6 +29,7 @@ function fixture(t, { floor, rows = [], preferences } = {}) {
             configure: async config => calls.push(config),
             available: () => true,
             replay: async id => { calls.push(id); },
+            ...voice,
         },
     });
     const close = app.mount(root, { floor });
@@ -46,6 +47,87 @@ function fixture(t, { floor, rows = [], preferences } = {}) {
     }
     return { calls, get, change, open, close };
 }
+
+function tabFixture(t, options) {
+    let nav, definition;
+    const ui = fixture(t, { ...options, pages(parent, spec) {
+        definition = spec;
+        let current = spec.initial;
+        function draw() {
+            for (const { key, panel } of spec.tabs) {
+                for (const node of [panel].flat()) {
+                    if (key === current) delete node.dataset.aminOffpage;
+                    else node.dataset.aminOffpage = '';
+                }
+            }
+        }
+        draw();
+        nav = { select(key) {
+            if (key === current) return;
+            const previous = current;
+            current = key;
+            draw();
+            spec.onChange(key, previous);
+        } };
+        return nav;
+    } });
+    return { ...ui, definition, select: nav.select };
+}
+
+test('朗读页签首屏只准备朗读，切页保持草稿和表单且不播放、不提交', async t => {
+    const loads = [];
+    const ui = tabFixture(t, { voice: {
+        settings: async () => { loads.push('service'); return { provider: 'azuma' }; },
+        history: async () => { loads.push('history'); return []; },
+    } });
+    assert.equal(ui.definition.prefix, 'reading');
+    assert.equal(ui.definition.initial, 'play');
+    assert.deepEqual(ui.definition.tabs.map(tab => tab.key), ['play', 'sound', 'service', 'history']);
+    assert.equal(ui.get('play').dataset.aminOffpage, undefined);
+    assert.equal(ui.get('settings').dataset.aminOffpage, '');
+    assert.deepEqual(loads, []);
+    ui.change('text', '保留草稿');
+    ui.select('sound');
+    assert.equal(ui.get('play').dataset.aminOffpage, '');
+    ui.change('dialogueRate', '1.3');
+    ui.select('service');
+    await new Promise(resolve => setImmediate(resolve));
+    ui.change('provider', 'mimo-direct');
+    ui.change('voice-prompt', '保留未应用声线');
+    ui.select('history');
+    ui.select('service');
+    ui.select('play');
+    assert.deepEqual(loads, ['service', 'history']);
+    assert.equal(ui.get('voice-prompt').value, '保留未应用声线');
+    assert.equal(ui.get('engine').value, 'local');
+    assert.equal(ui.get('text').value, '保留草稿');
+    assert.equal(Number(ui.get('dialogueRate').value), 1.3);
+    assert.deepEqual(ui.calls, []);
+});
+
+test('离开录音页撤销跨聊临时访问，丢弃上一次迟到的录音列表', async t => {
+    const old = Promise.withResolvers();
+    let grants = 0, reads = 0, closed = 0;
+    const ui = tabFixture(t, { voice: {
+        history: async () => ++reads === 1 ? old.promise : [],
+        otherChats: async () => { grants++; return [{ id: 'test', label: '授权录音' }]; },
+        closeOther() { closed++; },
+    } });
+    ui.select('history');
+    assert.equal(grants, 0);
+    await ui.open('other-history');
+    await ui.get('other-grant').onclick();
+    assert.equal(grants, 1);
+    ui.select('play');
+    assert.equal(closed, 1);
+    assert.equal(ui.get('other-history').open, false);
+    ui.select('history');
+    old.resolve([{ id: 'stale', text: '过时录音' }]);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(ui.get('history-status').textContent, /还没有/);
+    assert.equal(ui.get('replay-0'), undefined);
+    assert.equal(grants, 1);
+});
 const source = { messageId: 'msg', candidateId: 'candidate-a', floorIndex: 0 };
 const rows = [
     { id: 'other', source: { ...source, candidateId: 'candidate-b' } },

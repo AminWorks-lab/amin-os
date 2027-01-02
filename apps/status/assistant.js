@@ -1,17 +1,19 @@
 import { describe, types, asText, valueError } from './model.js';
 import { applyTemplate } from './templates.js';
 import { mountBooks } from './books.js';
+import { mountMaterials } from './materials.js';
 import { applySuggestions, buildPrompt, explain, parseSuggestion, selectedFields } from './suggestions.js';
 
 export function mountAssistant({ section, add, button, control, check, bind, show, selectText,
-    host = {}, references, floor, data, value, saved, active, confirm, newId, apply, signal, notice }) {
+    host = {}, references, floor, data, value, saved, active, confirm, newId, apply, signal, notice, generator }) {
     let selected, recent, characters, personas, task, round = 0;
     const choices = new Map();
-    const context = section('场景、关系与其他资料', 'context');
+    const root = generator ? add(generator, 'div', 'stack status-generator', 'assistant') : section('手动生成与更新', 'assistant');
+    const context = section('场景、关系与其他资料', 'context', generator ? root : undefined);
     add(context, 'p', 'muted', '', '按需查看位置、行政归属、时间、天气或关系。只显示本次选取的资料，不写入状态。');
     const summary = add(context, 'div', 'stack');
     if (references?.pick) {
-        button(context, '选取已存资料', 'pick', async () => {
+        button(context, generator ? '为本次生成选取资料' : '选取已存资料', 'pick', async () => {
             invalidate();
             const token = round;
             const pick = await references.pick({ floor, signal });
@@ -31,19 +33,23 @@ export function mountAssistant({ section, add, button, control, check, bind, sho
                     await pick.open(item.owner);
                 }, 'quiet');
             }
-            include.checked = false;
+            include.checked = !!generator && !!pick.items.length;
         });
         button(context, '清除参考', 'clear', clearReferences, 'quiet');
     } else add(context, 'span', 'muted', '', '未启用资料选择。');
 
-    const root = section('手动生成与更新', 'assistant');
-    add(root, 'p', 'muted', '', '仅使用本次填写和勾选的内容，请先核对发送预览。结果进入草稿后仍需保存。');
+    if (!generator) add(root, 'p', 'muted', '', '仅使用本次填写和勾选的内容，请先核对发送预览。结果进入草稿后仍需保存。');
     const mode = control(root, '任务', 'mode', 'select', [
         ['update', '按剧情更新已存字段'], ['fill', '补充缺少的分组和字段'], ['replace', '重新建档'],
     ]);
-    if (!saved.groups.length) mode.value = 'fill';
-    const role = control(root, '角色名称 · 匹配专属规则', 'role');
-    const roleChoices = add(root, 'div', 'stack');
+    if (!saved.groups.length) {
+        mode.value = 'fill';
+        if (generator) mode.parentElement.hidden = true;
+    }
+    const custom = generator ? section('称呼、人设补充和类型设置', 'custom', root) : root;
+    const role = control(custom, '角色名称 · 匹配专属规则', 'role');
+    const roleChoices = add(custom, 'div', 'stack');
+    let roleTyped = false, userTyped = false;
     function renderRoles() {
         roleChoices.replaceChildren();
         const roles = [...new Set(data.rules.map(row => row.role).filter(Boolean))];
@@ -53,26 +59,45 @@ export function mountAssistant({ section, add, button, control, check, bind, sho
         bind(pick, 'onchange', () => {
             if (!pick.value) return;
             invalidate();
+            roleTyped = true;
             role.value = pick.value === 'common' ? '' : roles[Number(pick.value)];
             pick.value = '';
         });
     }
     renderRoles();
-    const user = control(root, '用户称呼', 'user');
-    const persona = control(root, '手填人设补充（选填）', 'persona', 'textarea');
+    const user = control(custom, '用户称呼', 'user');
+    const persona = control(custom, '手填人设补充（选填）', 'persona', 'textarea');
     const instructions = control(root, '本次要求（选填）', 'instructions', 'textarea');
-    const include = check(root, '加入上方选取的资料', 'include');
+    if (generator) instructions.rows = 2;
+    const include = check(generator ? context : root, '附上选取的应用资料', 'include');
     include.disabled = !references?.pick;
-    const allow = check(root, '允许本次更新提出类型变更，应用前逐项核对', 'allow-type');
-    for (const node of [role, user, persona, instructions]) bind(node, 'oninput', invalidate);
+    const allow = check(custom, '允许本次更新提出类型变更，应用前逐项核对', 'allow-type');
+    bind(role, 'oninput', () => { roleTyped = true; invalidate(); });
+    bind(user, 'oninput', () => { userTyped = true; invalidate(); });
+    for (const node of [persona, instructions]) bind(node, 'oninput', invalidate);
+    const choiceArea = generator && add(root, 'div', 'stack status-options');
+    const defaults = generator && host.statusContext && mountMaterials({
+        root: choiceArea, host, add, button, check, control, bind, show, active, floor, invalidate,
+        names(character, persona) {
+            if (!roleTyped) role.value = character;
+            if (!userTyped) user.value = persona;
+        },
+    });
+    const latest = generator && saved.groups.length && host.recent && check(choiceArea,
+        '附上最新一条发言', 'include-latest');
+    if (latest) bind(latest, 'onchange', () => {
+        invalidate();
+        const row = recent?.boxes.at(-1);
+        if (row) row.node.checked = latest.checked;
+    });
     for (const node of [include, allow, mode]) bind(node, 'onchange', invalidate);
 
     function pickRows(kind, id, title, load, render) {
         const area = section(title, id, root);
         const shortcuts = add(area, 'div', 'row');
         const rows = add(area, 'div', 'stack');
-        async function loadRows(last = 0) {
-            invalidate();
+        async function loadRows(last = 0, firstLook = false) {
+            if (!firstLook) invalidate();
             const token = round;
             const items = await load();
             if (!active() || token !== round) return;
@@ -89,34 +114,58 @@ export function mountAssistant({ section, add, button, control, check, bind, sho
                 const detail = add(rows, 'details');
                 add(detail, 'summary', '', '', '查看原文');
                 show(detail, item.text);
-                bind(node, 'onchange', invalidate);
+                bind(node, 'onchange', () => {
+                    invalidate();
+                    if (kind === 'recent' && latest && i === items.length - 1) latest.checked = node.checked;
+                });
                 return { node, label, text: item.text };
             });
             const source = { items, boxes, load, kind };
-            if (kind === 'recent') recent = source;
+            if (kind === 'recent') {
+                if (latest && boxes.length) {
+                    if (!last && latest.checked) boxes.at(-1).node.checked = true;
+                    latest.checked = boxes.at(-1).node.checked;
+                }
+                recent = source;
+            }
             else if (kind === 'persona') personas = source;
             else characters = source;
         }
-        button(shortcuts, '载入并挑选', id + '-load', () => loadRows());
+        button(shortcuts, generator ? '重读' : '载入并挑选', id + '-load', () => loadRows());
+        if (generator) {
+            const panel = area.parentElement;
+            bind(panel, 'ontoggle', () => {
+                if (panel.open && !rows.childElementCount) return loadRows(0, true);
+            });
+        }
         if (kind === 'recent') {
             for (const n of [1, 3, 20]) button(shortcuts, '选最近 ' + n + ' 条', 'recent-last-' + n, () => loadRows(n), 'quiet');
             button(shortcuts, '清空发言选择', 'recent-none', () => {
                 invalidate();
+                if (latest) latest.checked = false;
                 for (const { node } of recent?.boxes ?? []) node.checked = false;
             }, 'quiet');
         }
     }
     if (host.recent) pickRows('recent', 'recent', '选择近 20 条发言', () => host.recent(20, floor?.index),
         (item, i, n) => '倒数第 ' + (n - i) + ' 条 · ' + (item.name || (item.isUser ? '本人' : '角色')));
-    if (host.listSources) pickRows('character', 'character', '选择角色卡原文', () => host.listSources('character'),
+    if (!defaults && host.listSources) pickRows('character', 'character', '选择角色卡原文', () => host.listSources('character'),
         item => item.title + ' · ' + item.source);
-    if (host.listSources) pickRows('persona', 'identity', '选取酒馆用户人设 · 仅本次请求', () => host.listSources('persona'),
+    if (!defaults && host.listSources) pickRows('persona', 'identity', '选取酒馆用户人设 · 仅本次请求', () => host.listSources('persona'),
         item => item.title + ' · ' + item.source);
     const books = host.listSourceBooks && host.listSources ? mountBooks({
-        root, host, section, add, button, control, check, bind, show, active, invalidate, floor,
+        root, host, section, add, button, control, check, bind, show, active, invalidate, floor, extraOnly: !!defaults,
     }) : null;
 
-    const fields = section('已存字段 · 选取作为参考或更新目标', 'source', root);
+    const fields = section('已存字段 · 选取作为参考或更新目标', 'source', choiceArea || root);
+    let firstFields = true;
+    function fieldCount() {
+        if (!generator) return;
+        const heading = fields.parentElement.querySelector('summary');
+        const total = [...choices.values()].filter(box => box.checked).length;
+        heading.textContent = '已存字段 · 已选 ' + total + ' / ' + choices.size;
+        fields.parentElement.hidden = !choices.size;
+    }
     const all = add(fields, 'div', 'row');
     const boxes = add(fields, 'div', 'stack');
     function renderFields() {
@@ -131,6 +180,7 @@ export function mountAssistant({ section, add, button, control, check, bind, sho
                     const checked = available.some(node => !node.checked);
                     invalidate();
                     for (const node of available) node.checked = checked;
+                    fieldCount();
                 }, 'quiet');
             }
             for (const field of group.fields) {
@@ -138,17 +188,20 @@ export function mountAssistant({ section, add, button, control, check, bind, sho
                 const label = group.title + ' · ' + field.name + '（' + types[field.type] + '） ' + (asText(field) || '空白');
                 const node = check(boxes, label + (locked ? ' · 已锁定' : ''), 'source-' + i++);
                 node.disabled = locked;
-                node.checked = previous.has(field.id) && !locked;
-                bind(node, 'onchange', invalidate);
+                node.checked = !locked && ((firstFields && !!generator) || previous.has(field.id));
+                bind(node, 'onchange', () => { invalidate(); fieldCount(); });
                 choices.set(field.id, node);
             }
         }
+        firstFields = false;
+        fieldCount();
         if (!choices.size) add(boxes, 'p', 'muted', '', '请先保存字段或选择建档。');
     }
     renderFields();
     for (const checked of [true, false]) button(all, checked ? '全选可用' : '全不选', checked ? 'all' : 'none', () => {
         invalidate();
         for (const node of choices.values()) node.checked = checked && !node.disabled;
+        fieldCount();
     });
 
     const actions = add(root, 'div', 'row');
@@ -162,7 +215,12 @@ export function mountAssistant({ section, add, button, control, check, bind, sho
         generate.disabled = true;
         add(root, 'p', 'muted', '', '未启用模型服务，仍可预览提示词。');
     }
-    const output = add(root, 'div', 'stack');
+    const output = add(root, 'div', 'stack', 'result');
+    if (generator) {
+        actions.prepend(generate);
+        root.prepend(mode.parentElement, actions, budget, output, choiceArea, instructions.parentElement);
+        root.append(context.parentElement, custom.parentElement);
+    }
     function invalidate() {
         round++;
         task?.abort();
@@ -178,34 +236,49 @@ export function mountAssistant({ section, add, button, control, check, bind, sho
         include.checked = false;
         summary.replaceChildren();
     }
-    function prepare() {
+    async function prepare(token) {
+        function assertActive() {
+            if (!active() || token !== round) throw Error('当前生成任务已失效。');
+            floor?.assertActive?.();
+        }
+        assertActive();
         if (JSON.stringify(value) !== JSON.stringify(saved)) throw Error('请先保存或放弃本次编辑，再按已存进度生成。');
+        const primary = defaults ? await defaults.snapshot(assertActive) : null;
+        assertActive();
         const reference = include.checked ? selected : null;
         if (include.checked && !reference) throw Error('请先在上方选取资料。');
         const sources = reference?.items.map(({ title, text }) => ({ title, text })) ?? [];
         if (persona.value.trim()) sources.push({ title: '本次人设', text: persona.value.trim() });
         const used = [];
+        if (latest?.checked && !recent?.boxes.length) {
+            const load = () => host.recent(1, floor?.index);
+            const items = await load();
+            assertActive();
+            if (!items.length) throw Error('没有可附上的发言，请取消勾选。');
+            used.push({ load, items });
+            sources.push({ title: '最新一条发言', text: items[0].text });
+        }
         for (const source of [personas, characters, recent]) {
             const checked = source?.boxes.filter(row => row.node.checked);
             if (!checked?.length) continue;
             used.push(source);
             for (const row of checked) sources.push({ title: row.label, text: row.text });
         }
-        const materials = books?.snapshot();
+        if (primary) sources.push(...primary.sources);
+        const materials = books?.snapshot(primary?.ids);
         if (materials) sources.push(...materials.sources);
         const ids = new Set([...choices].filter(([, node]) => node.checked).map(([id]) => id));
         const rows = selectedFields(saved, ids, data.locked);
         const config = { mode: mode.value, allowType: allow.checked, role: role.value.trim(), user: user.value.trim(),
             rows, rules: data.rules, sources, instructions: instructions.value.trim() };
         const prompt = buildPrompt(config);
-        const token = round;
-        function assertActive() {
-            if (!active() || token !== round) throw Error('当前生成任务已失效。');
-            floor?.assertActive?.();
+        function checkRequest() {
+            assertActive();
+            primary?.check();
             reference?.assertActive();
         }
         async function verify() {
-            assertActive();
+            checkRequest();
             if (reference) await reference.verify();
             if (materials) await materials.verify(assertActive);
             for (const source of used) {
@@ -214,27 +287,30 @@ export function mountAssistant({ section, add, button, control, check, bind, sho
                     throw Error('参考发言、用户人设或角色原文已变更，请重新载入。');
                 }
             }
-            assertActive();
+            if (primary) await primary.verify();
+            checkRequest();
         }
-        return { prompt, config, assertActive, verify, token };
+        return { prompt, config, assertActive: checkRequest, verify, token };
     }
     async function begin(send) {
         invalidate();
-        const request = prepare();
-        const { prompt, config, assertActive, verify, token } = request;
-        const over = prompt.length > 80000;
-        budget.hidden = false;
-        budget.className = over ? 'notice error' : 'muted';
-        budget.textContent = config.rows.length + ' 个字段 · ' + config.sources.length + ' 份材料 · ' +
-            prompt.length + ' / 80000 字符（不含额外预设，不代表模型用量）。' +
-            (over ? '请减少参考或缩短内容，未自动删减。' : '');
-        if (over && send) throw Error('状态请求超过 8 万字符，未发送。请先预览并缩小范围。');
+        const token = round;
         const controller = new AbortController();
         task = controller;
         cancel.hidden = false;
         generate.disabled = true;
         add(output, 'span', 'muted', '', send ? '正在核对资料并请求生成…' : '正在核对资料…');
         try {
+            const request = await prepare(token);
+            const { prompt, config, assertActive, verify } = request;
+            assertActive();
+            const over = prompt.length > 80000;
+            budget.hidden = false;
+            budget.className = over ? 'notice error' : 'muted';
+            budget.textContent = config.rows.length + ' 个字段 · ' + config.sources.length + ' 份材料 · ' +
+                prompt.length + ' / 80000 字符（不含额外预设，不代表模型用量）。' +
+                (over ? '请减少参考或缩短内容，未自动删减。' : '');
+            if (over && send) throw Error('状态请求超过 8 万字符，未发送。请先预览并缩小范围。');
             await verify();
             assertActive();
             if (!send) {
@@ -360,5 +436,5 @@ export function mountAssistant({ section, add, button, control, check, bind, sho
             apply(result);
         });
     }
-    return { invalidate, renderFields, renderRoles, dispose: invalidate };
+    return { invalidate, renderFields, renderRoles, dispose: invalidate, open: defaults?.open };
 }

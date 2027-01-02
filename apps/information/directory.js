@@ -51,10 +51,10 @@ export function linkDirectory(options, ui) {
         }
         button(target,'hide-'+link.id,'收起检查结果',()=>target.replaceChildren());
     }
-    return function renderDirectory() {
+    return function renderDirectory(parent=page) {
         const list=value.links??[];
-        const box=el(page,'details','','panel');
-        box.open=expanded;
+        const box=el(parent,'details','','panel');
+        box.open=!!options.pages||expanded;
         box.ontoggle=()=>{if(page.contains(box)) expanded=box.open;};
         el(box,'summary','关联目录 · '+list.length);
         note(box,'只保存来源标识与说明。改名仍按标识查找，解除关联不删除原件。');

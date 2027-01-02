@@ -8,9 +8,9 @@ function same(a, b) {
     return b && a.title === b.title && a.text === b.text && a.source === b.source && a.binding === b.binding;
 }
 
-export function mountBooks({ root, host, section, add, button, control, check, bind, show, active, invalidate, floor }) {
-    const area = section('选取世界书条目 · 仅本次请求', 'books', root);
-    add(area, 'p', 'muted', '', '先选来源，再点书名查看条目。可跨书勾选，发送后清空选择。');
+export function mountBooks({ root, host, section, add, button, control, check, bind, show, active, invalidate, floor, extraOnly }) {
+    const area = section(extraOnly ? '从全局世界书补选条目' : '选取世界书条目 · 仅本次请求', 'books', root);
+    add(area, 'p', 'muted', '', extraOnly ? '这里只附加本次勾选的全局条目。' : '先选来源，再点书名查看条目。可跨书勾选，发送后清空选择。');
     const tabs = add(area, 'div', 'row');
     const shelf = add(area, 'div', 'row');
     const summary = add(area, 'div', 'stack');
@@ -30,7 +30,9 @@ export function mountBooks({ root, host, section, add, button, control, check, b
         const bar = add(summary, 'div', 'row');
         add(bar, 'span', 'muted', 'book-count', '本次已选 ' + selected.size + ' 条');
         button(bar, '清空选择', 'books-clear', () => { invalidate(); clear(); }, 'quiet');
-        const list = add(summary, 'div', 'row');
+        const details = add(summary, 'details');
+        add(details, 'summary', '', '', '核对与移除');
+        const list = add(details, 'div', 'row');
         let i = 0;
         for (const [id, { kind, item }] of selected) {
             button(list, '移除 · ' + scopes.get(kind) + ' · ' + item.source + ' · ' + item.title,
@@ -90,23 +92,32 @@ export function mountBooks({ root, host, section, add, button, control, check, b
             render();
         });
     }
-    for (const [kind, label] of scopes) button(tabs, label, 'books-' + kind, async () => {
+    async function listBooks(kind) {
         const ticket = ++token;
         rows = [];
         page.replaceChildren();
         shelf.replaceChildren();
-        add(shelf, 'strong', '', '', label);
+        if (!extraOnly) add(shelf, 'strong', '', '', scopes.get(kind));
         const books = await host.listSourceBooks(kind);
         if (!current(ticket)) return;
         if (!books.length) add(shelf, 'span', 'muted', '', '没有可用的世界书。');
-        const choices = books.map((book, i) => button(shelf, book.name, 'book-open-' + i, () => open(kind, book)));
+        const choices = books.map((book, i) => button(shelf, book.name, (extraOnly ? 'global-' : '') + 'book-open-' + i, () => open(kind, book)));
         host.mountBookSearch?.(choices);
-    });
+    }
+    if (extraOnly) {
+        const panel = area.parentElement;
+        button(tabs, '刷新书目', 'books-world-global', () => listBooks('world-global'), 'quiet');
+        bind(panel, 'ontoggle', () => {
+            if (panel.open && !shelf.childElementCount) return listBooks('world-global');
+        });
+    } else {
+        for (const [kind, label] of scopes) button(tabs, label, 'books-' + kind, () => listBooks(kind));
+    }
 
-    function snapshot() {
-        const picked = [...selected.values()];
+    function snapshot(omit) {
+        const picked = [...selected.values()].filter(({ item }) => !omit?.has(item.id));
         return {
-            sources: picked.map(({ item }) => ({ title: item.source + ' · ' + item.title, text: item.text })),
+            sources: picked.map(({ item }) => ({ title: (extraOnly ? '全局世界书' : item.source) + ' · ' + item.title, text: item.text })),
             async verify(assertActive) {
                 for (const kind of scopes.keys()) {
                     const items = picked.filter(row => row.kind === kind).map(row => row.item);

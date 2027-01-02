@@ -8,7 +8,7 @@ import runpy
 from playwright.sync_api import expect, sync_playwright
 
 suite = runpy.run_path(str(Path(__file__).with_name('test-linkage-browser.py')))
-SOURCE, VERSION = suite['SOURCE'], suite['VERSION']
+VERSION = suite['VERSION']
 app, room, fits = suite['app'], suite['open_room'], suite['fits']
 
 
@@ -34,16 +34,21 @@ def ticket(page):
     tid = page.get_by_test_id
     room(page, 't')
     app(page, 'status')
+    tid('status-tab-edit').click()
     amount = tid('status-value-0-0')
     expect(amount).to_have_value('70')
     swipe(page, 2)
+    tid('status-tab-edit').click()
     expect(amount).to_have_value('100')
     swipe(page, 1)
+    tid('status-tab-edit').click()
     expect(amount).to_have_value('70')
-    tid('progress-history').locator('summary').first.click()
+    tid('status-tab-history').click()
+    expect(tid('progress-load-0')).to_be_visible()
     tid('progress-load-0').click()
     expect(tid('consent-preview')).to_contain_text('初识')
     tid('consent-yes').click()
+    tid('status-tab-edit').click()
     expect(amount).to_have_value('100')
     tid('progress-undo').click()
     tid('consent-yes').click()
@@ -231,11 +236,12 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--browser',default='C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe')
     parser.add_argument('--case',choices=['ticket','harbor','fresh','all'],default='all')
+    parser.add_argument('--workspace', action='store_true', help='Build a disposable offline preview')
     args = parser.parse_args()
-    digest = lambda: hashlib.sha256(SOURCE.read_bytes()).hexdigest()
-    initial = digest()
-    print('Preview',VERSION,initial,flush=True)
-    with sync_playwright() as p:
+    with suite['local_preview'](args.workspace) as source, sync_playwright() as p:
+        digest = lambda: hashlib.sha256(source.read_bytes()).hexdigest()
+        initial = digest()
+        print('Preview',VERSION,initial,flush=True)
         browser = p.chromium.launch(executable_path=args.browser, headless=True,
             args=['--mute-audio','--disable-extensions','--disable-background-networking','--disable-sync'])
         try:
@@ -252,7 +258,7 @@ def main():
                 page=context.new_page()
                 page.on('pageerror',lambda error:faults.append(str(error)))
                 try:
-                    page.goto(SOURCE.as_uri())
+                    page.goto(source.as_uri())
                     expect(page.get_by_test_id('install-writing')).to_be_visible()
                     case(page)
                     assert not faults,faults

@@ -1,6 +1,7 @@
 import { icon } from './icons.js';
 import { createBrandMark } from './brand.js';
 import { createDialog } from './dialog.js';
+import { pages } from './pages.js';
 import { promptPresets } from './prompt-presets.js';
 import { readDesktop, visual, colors } from './home.js';
 import { desktopView } from './home-view.js';
@@ -41,6 +42,7 @@ export function createShell({ document, directory, retry, exportRaw, getLatestFl
     let open = preview, messageTimer, detached = false, activeFloor = false;
     let desktop, editor, editBase, presetView, wide, saving = false, filter = emptyFilter();
     const catalog = directory.list();
+    const sections = new Map();
     const entry = id => catalog.find(item => item.id === id);
     const element = (tag, className, text) => {
         const node = document.createElement(tag);
@@ -358,9 +360,14 @@ export function createShell({ document, directory, retry, exportRaw, getLatestFl
             const visit = route?.(id);
             if (visit) line.append(button('related-' + visual(id), target.name, visit, 'quiet'));
         }
-        if (line.childElementCount) { area.prepend(line); line.scrollLeft = scroll; }
+        if (line.childElementCount) {
+            if (line.querySelector('[data-testid="return-source"]')) area.prepend(line);
+            else area.append(line);
+            line.scrollLeft = scroll;
+        }
     }
     function clearView() {
+        sections.clear();
         desktop?.dispose();
         desktop = editor = editBase = null;
         presetView = null;
@@ -717,14 +724,19 @@ export function createShell({ document, directory, retry, exportRaw, getLatestFl
         });
         pendingStart = null;
     }
+    function sectionsFor(prefix, label, tabs) {
+        const group = box('stack');
+        content.append(group);
+        for (const { panel } of tabs) group.append(panel);
+        if (tabs.length > 1) pages(group, { prefix, label, tabs }, sections);
+    }
     function links(items) {
-        title('应用联动', '单次分享逐次确认。自动规则只在当前聊天生效。');
+        title('应用联动', '授权只在本聊天生效。');
+        const analysis = box('stack'), prompts = box('stack'), automation = box('stack');
         const counts = box('sub');
         counts.dataset.testid = 'prompt-last';
         counts.style.whiteSpace = 'pre-line';
         counts.setAttribute('role', 'status');
-        content.append(counts);
-        showCounts();
         for (const source of items.filter(item => item.enabled && item.permissions?.includes('analysis'))) {
             const row = box('panel stack');
             row.append(element('h3', '', '正文完成后分析'),
@@ -734,7 +746,7 @@ export function createShell({ document, directory, retry, exportRaw, getLatestFl
             if (source.analysisCount) {
                 row.append(transactionButton('revoke-analysis', '撤销自动分析', target => target.revoke(source.id, 'analysis')));
             }
-            content.append(row);
+            analysis.append(row);
         }
         for (const source of items.filter(item => item.enabled && item.scanCount)) {
             const row = box('panel stack');
@@ -742,7 +754,7 @@ export function createShell({ document, directory, retry, exportRaw, getLatestFl
                 element('p', 'sub', '本聊天已授权 ' + source.scanCount + ' 项条目开关。只影响生成时的扫描，原书保持不变。'),
                 button('review-scan', '查看' + source.name, () => openApp(source.id)),
                 transactionButton('revoke-scan', '撤销生成快照', target => target.revoke(source.id, 'scan')));
-            content.append(row);
+            prompts.append(row);
         }
         const eligible = items.filter(item => item.enabled && item.compatible && (item.promptSource || item.promptEnabled));
         const senders = eligible.filter(item => item.promptEnabled);
@@ -786,7 +798,7 @@ export function createShell({ document, directory, retry, exportRaw, getLatestFl
                     ...remaining.map(showSource));
                 box1.append(more);
             }
-            content.append(box1);
+            prompts.prepend(box1);
         }
         for (const source of items.filter(item => item.automation)) {
             const spec = source.automation;
@@ -804,8 +816,16 @@ export function createShell({ document, directory, retry, exportRaw, getLatestFl
                 for (const target of providers) row.append(transactionButton('allow-' + visual(source.id), '允许发送给' + target.name,
                     active => active.configureLink(source.id, target.id), 'primary'));
             }
-            content.append(row);
+            automation.append(row);
         }
+        const tabs = [
+            { key: 'prompts', label: '正文资料', panel: prompts },
+            { key: 'analysis', label: '剧情分析', panel: analysis },
+            { key: 'apps', label: '应用互联', panel: automation },
+        ].filter(tab => tab.panel.childElementCount);
+        if (prompts.childElementCount) prompts.prepend(counts);
+        sectionsFor('link', '应用联动', tabs);
+        showCounts();
     }
     function download(value) {
         const url = URL.createObjectURL(new Blob([JSON.stringify(value, null, 2)], { type: 'application/json' }));
@@ -817,8 +837,9 @@ export function createShell({ document, directory, retry, exportRaw, getLatestFl
     }
     function storage(items) {
         title('本聊天的数据', '资料留在当前浏览器或酒馆设备，不随聊天文件同步。清除站点数据前请导出。');
+        const usage = box('stack'), backup = box('stack');
         const data = items.filter(item => item.hasData);
-        if (!data.length) content.append(element('p', 'muted', '还没有已保存的应用资料。'));
+        if (!data.length) usage.append(element('p', 'muted', '还没有已保存的应用资料。'));
         for (const item of data) {
             const card = box('panel stack');
             const row = box('row');
@@ -839,9 +860,9 @@ export function createShell({ document, directory, retry, exportRaw, getLatestFl
                         '此操作无法撤销，可先取消并导出。',
                     accept: '永久清除', signal: life })) await target.manage(item.id, 'clear');
             }, 'danger-text'));
-            content.append(card);
+            usage.append(card);
         }
-        if (session.canExport?.() ?? data.length) content.append(transactionButton('export', '导出本聊天应用资料', async target => {
+        if (session.canExport?.() ?? data.length) backup.append(transactionButton('export', '导出本聊天应用资料', async target => {
             const output = await target.exportAll();
             if (session !== target) return;
             const warning = [output.warning, ...(output.omitted ?? [])].filter(Boolean).join(' ');
@@ -873,7 +894,7 @@ export function createShell({ document, directory, retry, exportRaw, getLatestFl
             const panel = box('panel stack');
             panel.append(element('h3', '', '应用资料'),
                 element('p', 'muted', '应用资料文件可恢复本聊天的写作、文风与内容风格库、朗读和已保存的剧情。导入普通应用资料不改变候选进度，剧情请在下方单独恢复。文件不含模型连接、授权、录音和桌面外观。'), choose, file);
-            content.append(panel);
+            backup.append(panel);
         }
         if (items.some(item => item.stores.includes('progress'))) {
             const target = session, file = element('input');
@@ -896,7 +917,7 @@ export function createShell({ document, directory, retry, exportRaw, getLatestFl
             panel.append(element('h3', '', '找回进度'),
                 element('p', 'muted', '完整备份限本聊，单份存档先收纳。同账号同角色或群组下的另一聊天可收纳专用分支副本。写作和朗读资料不变。'),
                 choose, file);
-            content.append(panel);
+            backup.append(panel);
             if (target.protect && target.backups) {
                 const alive = () => target === session && !detached && panel.isConnected;
                 void import('./progress.js').then(({ mountRecovery }) => {
@@ -904,7 +925,11 @@ export function createShell({ document, directory, retry, exportRaw, getLatestFl
                 }).catch(() => { if (alive()) report({ error: true, text: '近期备份暂时无法载入，请重试。' }); });
             }
         }
-        content.append(button('reload', '重新载入本聊天', retry, 'quiet'));
+        backup.append(button('reload', '重新载入本聊天', retry, 'quiet'));
+        sectionsFor('storage', '本聊天的数据', [
+            { key: 'backup', label: '备份与恢复', panel: backup },
+            { key: 'usage', label: '用量与清理', panel: usage },
+        ]);
     }
 
     function drawSystem() {

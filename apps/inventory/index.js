@@ -27,7 +27,7 @@ export function mountEditor(root, options) {
         add(card, 'span', '关联来源', 'badge', 'focus');
         focusCard = card;
     }
-    const active = () => !closed && !signal?.aborted && root.contains(page);
+    const active = () => !closed && !signal?.aborted && root.contains(editor);
     function add(parent, tag, text = '', cls = '', key = '') {
         const node = doc.createElement(tag);
         if (key) node.dataset.testid = 'inventory-' + key;
@@ -36,7 +36,8 @@ export function mountEditor(root, options) {
         parent.append(node);
         return node;
     }
-    const page = add(root, 'div', '', 'stack', 'editor');
+    const editor = add(root, 'div', '', 'stack', 'editor');
+    let page = editor, nav;
     function button(parent, id, title, run, cls = '') {
         const node = add(parent, 'button', title, cls, id);
         node.type = 'button';
@@ -112,8 +113,9 @@ export function mountEditor(root, options) {
     function lock(row, key, it) {
         button(row, key + '-lock', it.locked ? '解除联动锁定' : '锁定联动', () => run({ type: 'lock', id: it.id }), 'quiet');
     }
-    function props(form, key, item, template = false) {
+    function props(form, key, item, template = false, compact = false) {
         const name = field(form, key + '-name', '名称', item.name);
+        if (compact) form = details(form, '外观、穿戴与行动（选填）', key + '-more');
         const slot = field(form, key + '-slot', '穿戴部位（可空）', item.slot);
         const layer = field(form, key + '-layer', '层次（如内层、外层）', item.layer);
         const condition = !template && field(form, key + '-condition', '湿污情况', item.condition ?? '');
@@ -145,7 +147,7 @@ export function mountEditor(root, options) {
         const update = () => { charges.parentNode.hidden = mode.value !== 'charges'; };
         mode.onchange = update;
         update();
-        const read = props(form, 'new', item, template);
+        const read = props(form, 'new', item, template, !!nav && !editing && !template);
         const bar = add(form, 'div', '', 'row');
         button(bar, 'create-ok', editing ? '应用修改' : template ? '加入模板' : '加入背包', () => {
             const data = { ...read(), mode: mode.value, charges: mode.value === 'charges' ? units(charges.value) : 0 };
@@ -157,7 +159,7 @@ export function mountEditor(root, options) {
             if (!template) owner = '';
             commit(next, template ? 'templates' : 'items');
         }, 'primary');
-        button(bar, 'create-cancel', '取消', draw, 'quiet');
+        button(bar, 'create-cancel', '取消', redrawSection, 'quiet');
     }
     function templates() {
         if (!readOnly) button(page, 'add-template', '新建道具模板', () => create(fresh, true));
@@ -300,7 +302,7 @@ export function mountEditor(root, options) {
     function accounts(person) {
         if (!readOnly) {
             const form = details(page, '开设账户', 'add-account');
-            if (person) form.parentNode.open = true;
+            if (person || (nav && !value.accounts.length)) form.parentNode.open = true;
             const holder = field(form, 'account-owner', '持有人', person || owner);
             pickName(form, 'account-owner', holder);
             const name = field(form, 'account-name', '账户名称');
@@ -336,7 +338,12 @@ export function mountEditor(root, options) {
                 button(body, key + '-transfer', '转账', () => operation('transfer', to.value));
             }
             const bar = add(card, 'div', '', 'row');
-            button(bar, key + '-history', '查看流水', () => { setTab('journal'); filter = id; draw(); }, 'quiet');
+            button(bar, key + '-history', '查看流水', () => {
+                setTab('journal');
+                filter = id;
+                if (nav) nav.select(tab);
+                redrawSection();
+            }, 'quiet');
             lock(bar, key, a);
             if (!a.balance) button(bar, key + '-close', '删除账户', () => destructive('删除空账户？',
                 a.owner + ' · ' + a.name + ' 的流水仍保留。', { type: 'close', id }), 'danger-text');
@@ -364,14 +371,14 @@ export function mountEditor(root, options) {
             if (!active() || busy) return;
             filter = select.value;
             limit = 30;
-            draw();
+            redrawSection();
         };
         let shown = 0;
         for (let i = value.journal.length - 1; i >= 0; i--) {
             const row = value.journal[i];
             if (filter && filter !== row.source && filter !== '@' + row.type) continue;
             if (++shown > limit) {
-                button(page, 'more', '查看更多', () => { limit += 30; draw(); });
+                button(page, 'more', '查看更多', () => { limit += 30; redrawSection(); });
                 break;
             }
             const card = panel((i + 1) + '. ' + entryText(row), 'entry-' + i);
@@ -385,27 +392,69 @@ export function mountEditor(root, options) {
         }
         if (!shown) add(page, 'p', '当前没有流水。', 'muted');
     }
+    function redrawSection() {
+        if (!nav) return draw();
+        page.replaceChildren();
+        renderSection();
+    }
     function draw(accountFor) {
         if (!active()) return;
-        page.replaceChildren();
-        const nav = add(page, 'div', '', 'row');
-        for (const [id, label] of Object.entries(labels)) {
-            const link = button(nav, 'tab-' + id, label, () => { setTab(id); draw(); }, 'quiet');
-            link.setAttribute('aria-pressed', String(tab === id));
+        editor.replaceChildren();
+        page = editor;
+        if (options.pages) {
+            const holders = new Map();
+            const panels = Object.fromEntries(Object.keys(labels).map(key =>
+                [key, add(editor, 'div', '', 'stack', 'panel-' + key)]));
+            // Build each section on first visit. Switching back retains unsubmitted
+            // fields, while an applied transaction rebuilds the cards from its result.
+            nav = options.pages(editor, {
+                prefix: 'inventory', label: '背包', initial: tab,
+                tabs: Object.entries(labels).map(([key, label]) => ({key, label, panel: panels[key]})),
+                onChange(key, prev) {
+                    if (!active() || !editor.contains(panels[key])) return;
+                    if (busy && tab !== key) return nav.select(tab);
+                    holders.set(prev, owner);
+                    owner = holders.get(key) ?? owner;
+                    tab = key;
+                    sections.set(root, key);
+                    page = panels[key];
+                    if (!page.children.length) renderSection();
+                },
+            });
+            if (nav) {
+                page = panels[tab];
+                // Account shortcuts, search jumps and use→journal override the last tab.
+                nav.select(tab);
+                if (page.children.length) page.replaceChildren();
+            } else editor.replaceChildren();
         }
+        if (!nav) {
+            const bar = add(page, 'div', '', 'row');
+            for (const [id, label] of Object.entries(labels)) {
+                const link = button(bar, 'tab-' + id, label, () => { setTab(id); draw(); }, 'quiet');
+                link.setAttribute('aria-pressed', String(tab === id));
+            }
+        }
+        renderSection(accountFor);
+    }
+    function renderSection(accountFor) {
         if (tab === 'accounts' || tab === 'items') {
             const holders = [...new Set([...value.items, ...value.accounts].map(it => it.owner))];
             if (!holders.includes(owner)) owner = '';
-            if (holders.length) {
-                const select = field(page, 'holder', '查看持有人', owner, [['', '所有人'], ...holders.map(it => [it, it])]);
-                select.onchange = () => { if (active() && !busy) { owner = select.value; draw(); } };
+            if (holders.length > 1 || !nav && holders.length) {
+                const select = field(page, nav && tab === 'accounts' ? 'account-holder' : 'holder',
+                    '查看持有人', owner, [['', '所有人'], ...holders.map(it => [it, it])]);
+                select.onchange = () => {
+                    if (active() && !busy && page.contains(select)) { owner = select.value; redrawSection(); }
+                };
             }
         }
         if (tab === 'items') {
             if (!readOnly) button(page, 'add-item', '登记物品', () => create(fresh));
             if (!value.items.length) add(page, 'p', '登记随身物品，或在模板中选择常用道具。', 'muted');
             if (value.items.length) {
-                const query = field(page, 'search', '查找物品、持有人、部位或外观', search);
+                const query = field(page, 'search', '查找物品', search);
+                query.placeholder = '名称、持有人、部位或外观';
                 const count = add(page, 'span', '', 'muted', 'matches');
                 const cards = value.items.map(itemCard);
                 query.oninput = () => {
@@ -420,6 +469,7 @@ export function mountEditor(root, options) {
                         if (!card.hidden) matches++;
                     });
                     count.textContent = '匹配 ' + matches + ' 条记录';
+                    count.hidden = !term && matches > 0;
                 };
                 query.oninput();
             }
@@ -431,6 +481,7 @@ export function mountEditor(root, options) {
     if (request) options.assertActive?.();
     if (request?.id === 'item') {
         tab = 'items';
+        if (options.pages) draw();
         create(fresh, false, false, request.name);
     } else if (request?.id === 'account') {
         tab = 'accounts';
@@ -441,6 +492,7 @@ export function mountEditor(root, options) {
     return () => {
         if (mounted.get(root)?.active === active) mounted.delete(root);
         closed = true;
-        page.remove();
+        nav?.dispose?.();
+        editor.remove();
     };
 }

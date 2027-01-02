@@ -61,7 +61,7 @@ export function drawGraph(container, value, view, focus, select) {
         if (positions.has(id)) positions.set(id, { x: clamp(item.x, 46, width - 46), y: clamp(item.y, 22, height - 22) });
     }
     const scroll = doc.createElement('div');
-    scroll.style.cssText = 'overflow:auto;max-height:48dvh;max-width:100%;border-radius:12px;background:var(--paper)';
+    scroll.style.cssText = 'overflow:auto;max-height:48dvh;max-width:100%;border-radius:var(--desk-radius,0px);background:var(--paper)';
     container.append(scroll);
     function svg(parent, tag, attributes, text) {
         const el = doc.createElementNS('http://www.w3.org/2000/svg', tag);

@@ -58,9 +58,10 @@ export function combinedReference(progress, rows, host, active) {
     return { items, assertActive: check, verify };
 }
 
-export function originalPicker({ add, button }, parent, { host, active, signal, changed }) {
+export function originalPicker({ add, button }, parent, { host, active, signal, changed, expanded = false }) {
     const chosen = new Map();
     const panel = add(parent, 'details', '', '', 'originals');
+    panel.open = expanded;
     const heading = add(panel, 'summary');
     const body = add(panel, 'div', 'stack');
     add(body, 'span', 'muted', '点来源才读取当前原件。仅勾选的标题和正文用于下一次生成。原件不随楼层回退。');

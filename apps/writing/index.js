@@ -101,8 +101,23 @@ function mount(root, ctx, floor, views, inline, editing, identity, enqueue) {
     }
 
     const page = add(root, 'div', 'stack');
+    const notice = add(page, 'div', 'notice', '', 'notice');
+    notice.setAttribute('role', 'status');
+    const conflict = add(page, 'div', 'panel stack', '', 'settings-conflict');
+    conflict.hidden = true;
+    const stop = button(page, '停止等待', 'stop', () => {
+        cancelWaiting();
+        report('已停止等待，宿主请求可能仍在进行。');
+    }, 'quiet');
+    const compose = add(page, 'div', 'stack', '', 'compose');
+    const material = add(page, 'div', 'stack', '', 'material');
+    const styles = add(page, 'div', 'stack', '', 'styles');
+    const settings = add(page, 'div', 'stack', '', 'settings');
+    const stored = add(page, 'div', 'stack', '', 'stored');
+    let nav;
+    const back = () => nav?.select('compose');
     if (floor) {
-        const source = add(page, 'details', '', '', 'floor');
+        const source = add(compose, 'details', '', '', 'floor');
         add(source, 'summary', '', '参考上限 · 第 ' + (floor.index + 1) + ' 楼' + (temporary ? ' · 不自动恢复' : ''));
         if (inline) add(source, 'p', temporary ? 'notice' : 'muted', temporary ?
             '暂时无法区分候选，本次不自动恢复。关闭后可从写作主窗口找回未存正文。保存会更新本聊天的共用草稿。' :
@@ -110,29 +125,27 @@ function mount(root, ctx, floor, views, inline, editing, identity, enqueue) {
         const excerpt = add(source, 'div', 'muted', floor.text.slice(0, 100) + (floor.text.length > 100 ? '…' : ''));
         excerpt.style.overflowWrap = 'anywhere';
     }
-    const shortcuts = add(page, 'div', 'stack');
-    const aiActions = add(page, 'div', 'row');
+    const aiActions = add(compose, 'div', 'row');
     const suggest = button(aiActions, '生成回复候选', 'generate', () => generate('reply'), 'primary');
     const expandInput = button(aiActions, '扩写输入框', 'expand-input', () => generate('input'));
     const restyle = button(aiActions, '只转文风', 'restyle', () => generate('style'));
     restyle.title = '只用聊天输入框正文和文风，不附加摘录、资料或应用草稿。';
-    const stop = button(aiActions, '停止等待', 'stop', () => {
-        cancelWaiting();
-        report('已停止等待，宿主请求可能仍在进行。');
-    }, 'quiet');
-    const notice = add(page, 'div', 'notice', '', 'notice');
-    notice.setAttribute('role', 'status');
-    const reuse = add(page, 'div', 'row');
+    const quick = add(compose, 'div', 'row', '', 'recent-styles');
+    const reuse = add(compose, 'div', 'row');
     const repeatButton = button(reuse, '核对上次资料再换一批', 'repeat-reference', () => retrySelection(true));
     const retryButton = button(reuse, '复核并重选上次资料', 'retry-reference', () => retrySelection(false), 'quiet');
-    const details = add(page, 'span', 'muted', '', 'reference-note');
-    const candidates = add(page, 'div', 'stack', '', 'candidates');
-    const ai = add(page, 'div', 'panel stack');
-    const draft = field(page, '草稿', 'draft', 5, initial.text, '写下回复、片段或想扩写的构想…');
-    const actions = add(page, 'div', 'row');
+    const details = ctx.pages ? button(compose, '', 'reference-note', () => {
+        review.open = true;
+        nav.select('material');
+    }, 'quiet') : add(compose, 'span', 'muted', '', 'reference-note');
+    const candidates = add(compose, 'div', 'stack', '', 'candidates');
+    const draft = field(compose, '草稿', 'draft', 4, initial.text, '写下回复、片段或想扩写的构想…');
+    const actions = add(compose, 'div', 'row');
     const saveButton = button(actions, '保存草稿', 'save', save, 'primary');
-    const restoreButton = button(actions, '重读已保存版本', 'restore', restore, 'quiet');
-    button(actions, '核对保存稿', 'check-saved', checkSaved, 'quiet');
+    button(actions, '填回输入框', 'fill', () => fill(draft.value));
+    const savedActions = add(stored, 'div', 'row');
+    button(savedActions, '核对保存稿', 'check-saved', checkSaved);
+    const restoreButton = button(savedActions, '重读已保存版本', 'restore', restore, 'quiet');
     function checkSaved() {
         const latest = ctx.store.read();
         if (!latest.version) throw Error('本聊天还没有保存稿。');
@@ -151,21 +164,19 @@ function mount(root, ctx, floor, views, inline, editing, identity, enqueue) {
         }, 'quiet');
         button(savedReview, '收起', 'hide-saved', () => { savedReview.hidden = true; }, 'quiet');
         savedReview.hidden = false;
+        nav?.select('drafts');
         restoreButton.disabled = saving;
     }
-    const savedReview = add(page, 'div', 'panel stack', '', 'saved-preview');
+    const savedReview = add(stored, 'div', 'panel stack', '', 'saved-preview');
     savedReview.hidden = true;
-    const conflict = add(page, 'div', 'panel stack', '', 'settings-conflict');
-    conflict.hidden = true;
-    const state = add(actions, 'span', 'muted', '', 'state');
-    const hostActions = add(page, 'div', 'row');
-    button(hostActions, '从输入框导入', 'import', () => {
+    button(actions, '从输入框导入', 'import', () => {
         const input = ctx.host.input();
         const value = input.body ?? input.value;
         if (!value.trim()) throw new Error('聊天输入框为空。');
         replaceDraft(value);
-    });
-    button(hostActions, '填回输入框', 'fill', () => fill(draft.value));
+    }, 'quiet');
+    const state = add(actions, 'span', 'muted', '', 'state');
+    const hostActions = add(compose, 'div', 'row');
     const expand = button(hostActions, '根据草稿扩写', 'expand', () => generate('draft'));
     const restyleDraft = button(hostActions, '只转草稿文风', 'restyle-draft', () => generate('style-draft'));
     restyleDraft.title = '只转换上方草稿的文风，不附加聊天输入、摘录或资料。';
@@ -173,30 +184,31 @@ function mount(root, ctx, floor, views, inline, editing, identity, enqueue) {
         const restored = ctx.host.setInput(undo.original, undo.token);
         if (batch?.input?.value === undo.value) batch.input = restored;
         undo = null;
-        undoButton.disabled = true;
+        undoButton.hidden = undoButton.disabled = true;
         report('已恢复原输入。');
     }, 'quiet');
-    undoButton.disabled = true;
+    undoButton.hidden = undoButton.disabled = true;
     const revert = button(hostActions, '还原替换前的草稿', 'revert', () => {
         draft.value = previousDraft;
         previousDraft = undefined;
         changed();
     }, 'quiet');
-    const speechRow = add(page, 'div', 'row');
-    const speak = button(speechRow, '朗读全文', 'speak', () => speakOnce(speechText(draft)));
-    const auto = button(speechRow, '', 'auto', async () => {
+    const speak = button(hostActions, '朗读全文', 'speak', () => speakOnce(speechText(draft)));
+    const auto = button(hostActions, '', 'auto', async () => {
         linking = true;
         updateSpeech();
         try { await ctx.capabilities.setLinked(speech, !ctx.capabilities.linked(speech), { signal }); }
         finally { linking = false; updateSpeech(); }
     }, 'quiet');
-    const hint = add(speechRow, 'span', 'muted');
-    recoveryPanel(page,{add,button,replaceDraft},ctx,editing,key);
+    const hint = add(settings, 'span', 'muted');
+    recoveryPanel(stored,{add,button,replaceDraft},ctx,editing,key);
 
-    const references = add(ai, 'div', 'row');
-    const pick = button(references, '选择本次参考', 'reference', async () => {
+    const references = add(material, 'div', 'row');
+    const pick = button(aiActions, '选择本次参考', 'reference', pickReference, 'quiet');
+    const materialPick = button(references, '选择应用资料', 'pick-material', pickReference);
+    async function pickReference() {
         const epoch = ++sourceEpoch;
-        pick.disabled = true;
+        pick.disabled = materialPick.disabled = true;
         try {
             const result = await ctx.references.pick({ floor, signal });
             if (result && !signal.aborted && epoch === sourceEpoch) {
@@ -207,8 +219,8 @@ function mount(root, ctx, floor, views, inline, editing, identity, enqueue) {
                 reference = result;
                 showReferences();
             }
-        } finally { if (!signal.aborted) pick.disabled = false; }
-    });
+        } finally { if (!signal.aborted) pick.disabled = materialPick.disabled = false; }
+    }
     const clear = button(references, '移除', 'clear-reference', () => {
         sourceEpoch++;
         retry = undefined;
@@ -216,22 +228,41 @@ function mount(root, ctx, floor, views, inline, editing, identity, enqueue) {
         originals?.clear();
         showReferences();
     }, 'quiet');
-    const available = ctx.host.canGenerate();
-    const originals = available && typeof ctx.host.listSources === 'function'
-        ? originalPicker({ add, button }, ai, {
-            host: ctx.host, active: assertCurrent, signal,
-            changed() { sourceEpoch++; retry = undefined; invalidate(); showReferences(); },
-        }) : null;
-    const review = add(ai, 'details', '', '', 'reference-preview');
+    const materialNote = add(references, 'span', 'muted', '', 'material-note');
+    const review = add(material, 'details', '', '', 'reference-preview');
     add(review, 'summary', '', '查看所选资料');
     const reviewList = add(review, 'div', 'stack');
-    const options = createSettings({ add, field, button, loadSettings }, ai, ctx, floor, initial, changed, signal, shortcuts, saveSettings);
-    const aiSettings = button(aiActions, 'AI 设置', 'ai-settings', () => {
+    const available = ctx.host.canGenerate();
+    const originals = available && typeof ctx.host.listSources === 'function'
+        ? originalPicker({ add, button }, material, {
+            host: ctx.host, active: assertCurrent, signal,
+            expanded: !!ctx.pages,
+            changed() { sourceEpoch++; retry = undefined; invalidate(); showReferences(); },
+        }) : null;
+    const aiSettings = button(settings, 'AI 设置', 'ai-settings', () => {
         const open = ctx.openAISettings;
         if (!open) throw Error('请先在本聊天启用 AI 设置。');
         return open();
     }, 'quiet');
-    if (!available) add(ai, 'span', 'muted', '当前宿主未提供生成服务。');
+    const options = createSettings({ add, field, button, loadSettings, back },
+        {material, styles, settings, quick}, ctx, floor, initial, changed, signal, saveSettings);
+    if (!available) add(compose, 'span', 'muted', '当前宿主未提供生成服务。');
+    const materialGenerate = button(references, '生成候选', 'material-generate', () => {
+        back();
+        return generate('reply');
+    }, 'primary');
+    materialGenerate.hidden = !ctx.pages || !available;
+    if (ctx.pages) {
+        button(material, '返回写作', 'material-back', back);
+        button(stored, '返回写作', 'drafts-back', back, 'quiet');
+        nav = ctx.pages(page, {prefix:'writing', label:'写作', initial:'compose', tabs:[
+            {key:'compose', label:'写作', panel:compose},
+            {key:'material', label:'取材', panel:material},
+            {key:'style', label:'文风', panel:styles},
+            {key:'settings', label:'设置', panel:settings},
+            {key:'drafts', label:'存稿', panel:stored},
+        ]});
+    }
 
     function showRetry() {
         reuse.hidden = retryButton.hidden = !retry || !!generation;
@@ -265,6 +296,7 @@ function mount(root, ctx, floor, views, inline, editing, identity, enqueue) {
             if (last.rows.length) originals.restore(last.rows);
             showReferences();
             review.open = true;
+            nav?.select('material');
             report('已重新选中资料，请核对后再生成。');
         } finally { retryButton.disabled = repeatButton.disabled = false; }
     }
@@ -272,18 +304,20 @@ function mount(root, ctx, floor, views, inline, editing, identity, enqueue) {
         if (signal.aborted) return;
         aiSettings.hidden = !ctx.openAISettings;
         showRetry();
-        pick.hidden = !available || !ctx.references?.available();
+        materialPick.hidden = pick.hidden = !available || !ctx.references?.available();
         if (pick.hidden) reference = undefined;
         if (reference) {
             try { reference.assertActive(); }
             catch { reference = undefined; report('本次参考已失效，请重新选择。', true); }
         }
         const items = [...(reference?.items || []), ...(originals?.items() || [])];
-        pick.textContent = reference ? '重新选择应用资料' : '选择本次参考';
-        references.hidden = pick.hidden && !items.length;
+        pick.textContent = reference ? '重选资料' : '选择本次参考';
+        materialPick.textContent = reference ? '重新选择应用资料' : '选择应用资料';
+        references.hidden = pick.hidden && !items.length && materialGenerate.hidden;
         clear.hidden = !items.length;
         clear.textContent = '移除全部';
-        details.textContent = items.length ? '已选 ' + items.length + ' 项 · 仅下次生成' : '';
+        materialNote.textContent = details.textContent = items.length ? '已选 ' + items.length + ' 项 · 仅下次生成' : '';
+        details.hidden = !items.length;
         reviewList.replaceChildren();
         review.hidden = !items.length;
         const selected = reference;
@@ -312,6 +346,7 @@ function mount(root, ctx, floor, views, inline, editing, identity, enqueue) {
         const value = { text: draft.value, ...options.read() };
         const dirty = !sameDraft(value, baseline);
         const author = value.settings.mode === 'author';
+        materialGenerate.textContent = author ? '生成作者构想' : '生成回复候选';
         suggest.textContent = batch && !batch.styleOnly ? '换一批' : author ? '生成作者构想' : '生成回复候选';
         expand.textContent = author ? '展开草稿构想' : '根据草稿扩写';
         const edit = dirty || saving ? {
@@ -492,6 +527,7 @@ function mount(root, ctx, floor, views, inline, editing, identity, enqueue) {
         options.load(value);
         previousDraft = undefined;
         changed();
+        back();
     }
     function replaceDraft(text, preserveBatch = false) {
         if (draft.value === text) return;
@@ -500,6 +536,7 @@ function mount(root, ctx, floor, views, inline, editing, identity, enqueue) {
         draft.value = text;
         if (preserveBatch) refresh();
         else changed();
+        back();
         draft.focus();
     }
     function fill(text, source) {
@@ -511,7 +548,7 @@ function mount(root, ctx, floor, views, inline, editing, identity, enqueue) {
         if (next === base) return;
         undo = next;
         if (source) source.input = next;
-        undoButton.disabled = false;
+        undoButton.hidden = undoButton.disabled = false;
         report('已填入聊天输入框，尚未发送。');
     }
     function cancelWaiting() {
@@ -522,12 +559,13 @@ function mount(root, ctx, floor, views, inline, editing, identity, enqueue) {
         generation = null;
         showRetry();
         stop.hidden = true;
-        suggest.disabled = expand.disabled = expandInput.disabled = restyle.disabled = restyleDraft.disabled = !available;
+        materialGenerate.disabled = suggest.disabled = expand.disabled = expandInput.disabled = restyle.disabled = restyleDraft.disabled = !available;
         candidates.inert = false;
     }
     function invalidate() {
         cancelWaiting();
         batch = null;
+        candidates.hidden = true;
         suggest.textContent = options.read().settings.mode === 'author' ? '生成作者构想' : '生成回复候选';
         candidates.replaceChildren();
     }
@@ -565,6 +603,7 @@ function mount(root, ctx, floor, views, inline, editing, identity, enqueue) {
             selected?.assertActive();
             if (!styleOnly && JSON.stringify(recent) !== JSON.stringify(sources(ctx.host, floor, settings))) {
                 batch = null;
+                candidates.hidden = true;
                 suggest.textContent = settings.mode === 'author' ? '生成作者构想' : '生成回复候选';
                 candidates.replaceChildren();
                 throw new Error('参考消息已变化，请重新生成。');
@@ -588,7 +627,7 @@ function mount(root, ctx, floor, views, inline, editing, identity, enqueue) {
         const task = new AbortController();
         generation = task;
         showRetry();
-        suggest.disabled = expand.disabled = expandInput.disabled = restyle.disabled = restyleDraft.disabled = true;
+        materialGenerate.disabled = suggest.disabled = expand.disabled = expandInput.disabled = restyle.disabled = restyleDraft.disabled = true;
         candidates.inert = true;
         stop.hidden = false;
         report('正在等待候选…');
@@ -609,6 +648,7 @@ function mount(root, ctx, floor, views, inline, editing, identity, enqueue) {
             verifyRequest();
             const texts = parseChoices(result, settings.count);
             candidates.replaceChildren();
+            candidates.hidden = false;
             batch = source;
             if (!styleOnly && retry) retry.completed = true;
             suggest.textContent = styleOnly ? (settings.mode === 'author' ? '生成作者构想' : '生成回复候选') : '换一批';
@@ -669,7 +709,7 @@ function mount(root, ctx, floor, views, inline, editing, identity, enqueue) {
         reference = undo = null;
         retry = undefined;
         originals?.clear();
-        undoButton.disabled = true;
+        undoButton.hidden = undoButton.disabled = true;
         invalidate();
         showReferences();
         report();
@@ -686,6 +726,7 @@ function mount(root, ctx, floor, views, inline, editing, identity, enqueue) {
         views.delete(reset);
         if (inline) editing.delete(key);
         options.dispose();
+        nav?.dispose?.();
         unsubscribe();
         ctx.signal.removeEventListener('abort', cleanup);
         page.remove();

@@ -8,7 +8,7 @@ export function mountPermissions({ root, add, button, bind, active, confirm, dat
     const panel = add(root, 'details', 'panel', 'permissions');
     const heading = add(panel, 'summary');
     const body = add(panel, 'div', 'stack');
-    add(body, 'p', 'muted', '', '按本聊天已保存的字段设置，立即单独保存，读档不回退。正文还需开启顶部的正文提示。锁定只禁止联动修改，不阻止分享。');
+    add(body, 'p', 'muted', '', '这里的选择单独保存，读档时保留。用于正文还需开启正文提示。锁定只禁止联动修改，不阻止分享。');
     if (!ids.length) add(body, 'p', 'muted', '', '本候选暂无已存字段，可撤销其他候选中的正文选择。');
     const actions = add(body, 'div', 'row');
     const state = add(body, 'p', 'muted', 'permission-state');

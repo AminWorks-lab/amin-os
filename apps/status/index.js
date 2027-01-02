@@ -50,7 +50,7 @@ export function mountEditor(root, options) {
     let focusBox, opened = focused?.id;
     const previous = options.previousSaved && fieldsById(options.previousSaved);
     let closed = false, pending = false, revision = 0, overview = !!readOnly, organizing = false;
-    let tools, permissions;
+    let tools, permissions, nav, updateWorkspace, layout;
     const locks = new Map();
 
     function add(parent, tag, classes = '', id = '', text = '') {
@@ -77,11 +77,18 @@ export function mountEditor(root, options) {
         .status-workspace .status-profile .field { border-top:1px solid var(--line); padding-top:8px; }
     `);
     const active = () => !closed && !signal?.aborted && root.contains(container) && root.isConnected !== false;
-    const refreshArea = options.refreshSaved && add(container, 'div', 'row');
-    const releaseRecords = options.floorRecords && mountFloorRecords({ root: container, add, floorRecords: options.floorRecords,
+    const paged = !!(options.pages && container.prepend);
+    const home = paged && add(container, 'div', 'stack status-home', 'home');
+    const editing = !readOnly && paged && add(container, 'div', 'stack', 'editing');
+    const generator = !readOnly && paged && add(container, 'div', 'stack', 'generation');
+    const archive = paged ? add(container, 'div', 'stack', 'archive') : container;
+    const settings = paged ? add(container, 'div', 'stack', 'settings') : container;
+    const refreshArea = options.refreshSaved && add(archive, 'div', 'row');
+    const releaseRecords = options.floorRecords && mountFloorRecords({ root: archive, add, floorRecords: options.floorRecords,
         floor: options.floor, active, assertActive: options.assertActive });
-    const policyArea = !readOnly && add(container, 'div', 'stack');
-    const page = add(container, 'div', 'stack');
+    const policyArea = !readOnly && add(settings, 'div', 'stack');
+    let page = home || add(container, 'div', 'stack');
+    if (paged) overview = true;
     const report = error => { if (active()) notice(error.message || '未完成操作，请重试。', true); };
     const { data, save: persist } = preferencesOf(preferences, notice, active);
     const folded = new Set(data.folded);
@@ -102,6 +109,7 @@ export function mountEditor(root, options) {
             if (!active()) return;
             folded.clear();
             for (const id of data.folded) folded.add(id);
+            if (layout) layout.value = data.layout;
             tools?.invalidate();
             tools?.renderFields();
             permissions?.sync();
@@ -114,9 +122,9 @@ export function mountEditor(root, options) {
         if (checked) locked.add(id);
         else locked.delete(id);
         if (locks.has(id)) locks.get(id).checked = checked;
-        tools.invalidate();
+        tools?.invalidate();
         const writing = save({ locked: [...locked] });
-        tools.renderFields();
+        tools?.renderFields();
         return writing;
     }
     const remember = patch => save(patch).catch(report);
@@ -449,6 +457,16 @@ export function mountEditor(root, options) {
         locks.clear();
         page.replaceChildren();
         if (jump && !focused) add(page, 'p', 'notice', 'missing-focus', '当前进度找不到这个状态字段，请重新选择。');
+        if (paged && overview) {
+            if (value.groups.length) value.groups.forEach(preview);
+            else if (readOnly) add(page, 'p', 'muted', '', '这里还没有记录。');
+            else {
+                const row = add(page, 'div', 'row status-start');
+                button(row, '按设定生成', 'open-assistant', () => nav.select('generate'), 'primary');
+                button(row, '手动添加', 'add', () => { nav.select('edit'); addGroup(true); });
+            }
+            return;
+        }
         if (!value.groups.length) {
             if (readOnly) { add(page, 'p', 'muted', '', '这里还没有记录。'); return; }
             const empty = add(page, 'section', 'panel stack');
@@ -457,7 +475,7 @@ export function mountEditor(root, options) {
             const actions = add(empty, 'div', 'row');
             button(actions, '添加第一项', 'add', () => addGroup(true), 'primary');
             button(actions, '自定义分组', 'add-group', () => addGroup(false));
-            assistantShortcut(actions);
+            if (!paged) assistantShortcut(actions);
         } else {
             if (!readOnly || options.floor || options.refreshSaved || preferences) {
                 const actions = add(page, 'div', 'row');
@@ -482,7 +500,7 @@ export function mountEditor(root, options) {
                     };
                 }
                 if (readOnly) add(actions, 'span', 'muted', '', '样式和折叠仅本次查看生效。');
-                else {
+                else if (!paged) {
                     assistantShortcut(actions);
                     add(actions, 'span', 'spacer');
                     button(actions, overview ? '返回编辑' : '简览', 'overview', () => {
@@ -491,7 +509,7 @@ export function mountEditor(root, options) {
                     }, 'quiet');
                 }
             }
-            if (previous) add(page, 'p', 'muted', 'comparison', '上次保存与当前分支前一个不同的已存状态相比。' +
+            if (!paged && previous) add(page, 'p', 'muted', 'comparison', '上次保存与当前分支前一个不同的已存状态相比。' +
                 (readOnly ? '' : '编辑后，变化标记优先显示草稿相对已存值的差异。'));
             value.groups.forEach(overview ? preview : groupEditor);
         }
@@ -533,15 +551,68 @@ export function mountEditor(root, options) {
             }
         };
     }
-    if (!readOnly && (baseline.size || data.remind.length)) {
-        permissions = mountPermissions({ root: policyArea, add, button, bind, active, confirm, data, save, saved, onLock });
-    } else if (policyArea) policyArea.hidden = true;
-    if (!readOnly) tools = mountTools({
-        ...options, saved, newId, data, save, add, bind, button, active,
-        root: add(container, 'div', 'stack'), revision: () => revision,
-        apply(next) { value.groups = next.groups; overview = false; revise(); },
-    });
-    draw();
+    if (paged) {
+        const label = add(settings, 'label', 'field', '', '状态栏排版');
+        settings.prepend(label);
+        layout = add(label, 'select', '', 'layout');
+        for (const [mode, title] of [['cards', '卡片'], ['compact', '紧凑'], ['profile', '人物档案']]) {
+            add(layout, 'option', '', '', title).value = mode;
+        }
+        layout.value = data.layout;
+        layout.onchange = () => {
+            if (!active() || container.inert) return;
+            if (readOnly) data.layout = layout.value;
+            else void remember({ layout: layout.value });
+            if (overview) draw();
+        };
+        if (readOnly) add(settings, 'p', 'muted', '', '排版和折叠仅本次查看生效。');
+        if (previous) add(archive, 'p', 'muted', 'comparison', '变化标记与本分支上一次不同的已存状态相比，编辑时优先显示草稿变化。');
+        updateWorkspace = options.workspace?.(archive, settings);
+    }
+    function ensureTools() {
+        if (readOnly || tools) return;
+        if (baseline.size || data.remind.length) {
+            permissions = mountPermissions({ root: policyArea, add, button, bind, active, confirm, data, save, saved, onLock });
+        } else policyArea.hidden = true;
+        tools = mountTools({
+            ...options, saved, newId, data, save, add, bind, button, active,
+            root: add(settings, 'div', 'stack'), generator, revision: () => revision,
+            apply(next) { nav?.select('edit'); value.groups = next.groups; overview = false; revise(); },
+        });
+    }
+    function switchPage(key) {
+        const edit = nav?.bar.querySelector('[data-testid="status-tab-edit"]');
+        updateWorkspace?.({ info: key === 'history' || key === 'edit', edit: key === 'edit', display: key === 'view',
+            archive: key === 'history',
+            showDraft(dirty) {
+                if (!edit) return;
+                edit.toggleAttribute('data-draft', dirty);
+                edit.setAttribute('aria-label', dirty ? '编辑，有未保存的修改' : '编辑');
+            },
+            resume: () => nav.select('edit'), restored: () => nav.select('view') });
+        if (key === 'settings' || key === 'generate') ensureTools();
+        if (key === 'generate') tools?.open?.();
+        if (key !== 'view' && key !== 'edit') return;
+        if (overview === (key === 'view') && page.childElementCount) return;
+        page.replaceChildren();
+        overview = key === 'view';
+        page = overview ? home : editing;
+        draw();
+    }
+    if (paged) {
+        nav = options.pages(container, {
+            prefix: 'status', label: '状态栏', initial: 'view',
+            tabs: [
+                { key: 'view', label: '状态', panel: home },
+                !readOnly && { key: 'edit', label: '编辑', panel: editing },
+                !readOnly && { key: 'generate', label: '生成', panel: generator },
+                (!readOnly || refreshArea || releaseRecords || previous) && { key: 'history', label: '历史', panel: archive },
+                { key: 'settings', label: '设置', panel: settings },
+            ].filter(Boolean),
+            onChange: switchPage,
+        });
+        switchPage(nav.current);
+    } else { ensureTools(); draw(); }
     focusBox?.scrollIntoView?.({ block: 'center' });
     signal?.addEventListener('abort', dispose, { once: true });
     return dispose;

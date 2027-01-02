@@ -6,7 +6,7 @@ import runpy
 from playwright.sync_api import expect, sync_playwright
 
 helpers = runpy.run_path(str(Path(__file__).with_name('test-writing-return-browser.py')))
-base, preview, expand = (helpers[key] for key in ('base', 'preview', 'expand'))
+base, preview = (helpers[key] for key in ('base', 'preview'))
 
 # No network fall-through. Give each paragraph distinct dummy bytes so the
 # downloaded file can be checked without relying on a decoder or sound device.
@@ -58,9 +58,12 @@ def exercise(page):
     click = lambda name: tid(name).click()
 
     def settings():
-        expand(read('settings'))
-        expand(read('service'))
+        read('tab-service').click()
         expect(read('provider')).to_be_visible()
+
+    def history():
+        read('tab-history').click()
+        expect(read('history-search')).to_be_visible()
 
     def install():
         click('nav-market')
@@ -75,10 +78,30 @@ def exercise(page):
 
     expect(tid('install-writing')).to_be_visible()
     install()
+    expect(read('tabs')).to_be_visible()
+    expect(read('play')).to_be_visible()
+    expect(read('settings')).not_to_be_visible()
+    expect(read('history-search')).not_to_be_visible()
+    expect(read('provider')).to_have_count(0)
+    read('text').fill('仅留在原页的草稿')
+    read('tab-sound').click()
+    expect(read('engine')).to_be_visible()
+    expect(read('dialogueRate')).to_be_visible()
+    expect(read('text')).not_to_be_visible()
+    expect(read('play')).not_to_be_visible()
     settings()
     read('provider').select_option('mimo-direct')
-    read('mimo-key').fill('discard-test-only')
     read('voice-prompt').fill('温和的女声')
+    history()
+    expect(read('provider')).not_to_be_visible()
+    expect(read('history-status')).to_contain_text('还没有本机音频')
+    read('tab-play').click()
+    expect(read('text')).to_have_value('仅留在原页的草稿')
+    settings()
+    expect(read('voice-prompt')).to_have_value('温和的女声')
+    idle()
+    print('PASS RP6 play first, sound, service and recordings preserve unsaved fields without playback')
+    read('mimo-key').fill('discard-test-only')
     read('dialogue-emotion').select_option('custom')
     read('dialogue-instruction').fill('轻声问候')
     read('narration-emotion').select_option('认真')
@@ -118,6 +141,7 @@ def exercise(page):
     idle()
     print('PASS RP2 A/B/A isolates presets, restores distinct emotions and requires a fresh credential')
 
+    read('tab-play').click()
     read('text').fill('旁白样本。“对话样本。”收尾样本。')
     read('generate').click()
     expect(tid('consent-preview')).to_contain_text('轻声问候')
@@ -133,20 +157,26 @@ def exercise(page):
     assert page.evaluate('recording.played') == 0
     print('PASS RP3 cancellation is silent and confirmed generation archives three synthetic segments')
 
-    expand(read('history'))
+    history()
     expect(read('history-status')).to_have_text('共 3 段')
     read('history-type').select_option('narration')
     expect(read('history-status')).to_have_text('共 2 段')
     read('history-search').fill('收尾样本')
     expect(read('history-status')).to_have_text('共 1 段')
     expect(read('history')).to_contain_text('第 3 段')
+    read('tab-play').click()
+    expect(read('text')).to_have_value('旁白样本。“对话样本。”收尾样本。')
+    history()
+    expect(read('history-type')).to_have_value('narration')
+    expect(read('history-search')).to_have_value('收尾样本')
+    expect(read('history-status')).to_have_text('共 1 段')
     read('history-search').fill('')
     read('history-type').select_option('dialogue')
     expect(read('history-status')).to_have_text('共 1 段')
     expect(read('history')).to_contain_text('第 2 段')
     read('batch-0').click()
     expect(read('history-status')).to_contain_text('原稿顺序 · 3 条录音')
-    labels = read('history').locator('strong').all_text_contents()
+    labels = read('history').locator('.panel strong').all_text_contents()
     assert len(labels) == 3 and all('第 ' + str(i) + ' 段' in s for i, s in enumerate(labels, 1)), labels
     read('replay-1').click()
     expect(read('status')).to_contain_text('重听完成')
@@ -162,12 +192,12 @@ def exercise(page):
 
     base['open_room'](page, 'b')
     click('open-reading')
-    expand(read('history'))
+    history()
     expect(read('history-status')).to_contain_text('还没有本机音频')
     expect(read('replay-0')).to_have_count(0)
     base['open_room'](page, 'a')
     click('open-reading')
-    expand(read('history'))
+    history()
     expect(read('history-status')).to_have_text('共 3 段')
     assert len(page.evaluate('recording.requests')) == 3
     assert page.evaluate('recording.played') == 1

@@ -112,7 +112,7 @@ export function parseGeneration(text, owners, fields = []) {
     });
 }
 
-export function mountGeneration(root, { ctx, signal, notice }) {
+export function mountGeneration(root, { ctx, signal, notice, bind }) {
     const lifetime = new AbortController();
     const stop = () => lifetime.abort();
     signal?.addEventListener('abort', stop, { once:true });
@@ -129,8 +129,8 @@ export function mountGeneration(root, { ctx, signal, notice }) {
         return el;
     };
     const page = add(root,'section','','stack');
-    add(page,'strong','联合初始化');
-    add(page,'p','先选择应用与处理方式，核对发送内容，再逐条审核结果。','muted');
+    add(page,'strong','联合建档');
+    add(page,'p','选择多个应用，按同一份资料生成草稿，逐条审核后一起保存。','muted');
     const form = add(page,'fieldset','','stack');
     const status = add(page,'div','','muted','status');
     let busy = false, version = 0;
@@ -165,6 +165,7 @@ export function mountGeneration(root, { ctx, signal, notice }) {
     }
     function start() {
         version++;
+        bind?.(null);
         form.replaceChildren();
         button(form,'选择建档应用','open',open,'primary');
     }
@@ -174,6 +175,7 @@ export function mountGeneration(root, { ctx, signal, notice }) {
         if (!tx) return;
         const owners = tx.owners.filter(o => o.generation);
         requireValue(owners.length,'请先安装并启用支持建档的剧情应用。');
+        bind?.(() => tx.assertActive());
         form.replaceChildren();
         const setup = add(form,'div','','stack');
         const modeLabel = add(setup,'label','','field');
@@ -223,6 +225,8 @@ export function mountGeneration(root, { ctx, signal, notice }) {
         const row = add(setup,'div','','row');
         const first = field(row,'从第几楼','first','number',timeline.slice(-3)[0]?.floor ?? 1);
         const last = field(row,'到第几楼','last','number',timeline.at(-1)?.floor ?? 1);
+        row.hidden = !chat.checked;
+        chat.onchange = () => { row.hidden = !chat.checked; };
         const picks = new Map();
         let books;
         for (const [kind,name] of Object.entries(sources)) {

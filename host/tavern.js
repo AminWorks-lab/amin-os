@@ -320,10 +320,11 @@ export async function bindServices(manifest, scope, { assertActive, signal, conf
         host.bookLibrary = createBookLibrary({ context, assertActive, signal });
     }
     if (allows('sources')) {
-        const { listSources, listSourceBooks } = await import('./sources.js');
+        const { listSources, listSourceBooks, statusContext } = await import('./sources.js');
         assertActive();
         host.listSources = (kind, ids, bookKey) => listSources(kind, { context, assertActive, signal, ids, bookKey });
         host.listSourceBooks = kind => listSourceBooks(kind, { context, assertActive, signal });
+        if (manifest.id === 'amin.status') host.statusContext = () => statusContext({ context, assertActive, signal });
     }
     if (allows('generate') || allows('modelSettings')) {
         const { createAI } = await import('../services/ai/index.js');

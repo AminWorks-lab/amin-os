@@ -25,7 +25,7 @@ export function controls(root, options) {
         page.remove();
     }
     signal?.addEventListener('abort',dispose,{once:true});
-    const clear=()=>{invalidate();session++;page.replaceChildren();};
+    const clear=(parent=page)=>{invalidate();session++;parent.replaceChildren();};
     function button(parent,title,id,click,cls='',view=false){
         const b=add(parent,'button',title,cls,id);
         b.type='button';b.disabled=!!readOnly&&!view;
@@ -115,15 +115,15 @@ export function controls(root, options) {
         const stop=button(bar,'停止等待','cancel-ai',()=>{invalidate();notice('已停止等待。');});
         stop.hidden=true;
     }
-    function generateDraft(parent,current,spec,create,adopt) {
+    function generateDraft(parent,current,spec,create,adopt,draft={}) {
         if(readOnly || !host?.timeline || !host?.generate)return;
-        const box=add(parent,'details');
+        const box=add(parent,'details','','','generate-panel');
         add(box,'summary','从剧情生成资料');
         const body=add(box,'div','','stack');
         const modes=[['add','只新增']];
         if(current)modes.push(['fill','补充当前条目空白'],['update','更新当前条目']);
-        const mode=field(body,'范围','mode','add',()=>{},modes);
-        const instruction=field(body,'本次要求','request','',()=>{});
+        const mode=field(body,'范围','mode',draft.mode ?? 'add',x=>draft.mode=x,modes);
+        const instruction=field(body,'本次要求','request',draft.request ?? '',x=>draft.request=x);
         if(current)note(body,'补充或更新会一并发送当前条目的'+
             ('kind' in current()?'类型、标题、内容和时间。':'名称、描述、在场人物、天气和场景物件。'));
         source(body,timeline(),null,{

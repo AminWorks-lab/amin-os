@@ -193,7 +193,8 @@ def exercise(page):
         expect(tid('progress-state')).to_contain_text('已保存')
 
     def value(n):
-        expect(tid('status-value-0-0')).to_have_value(str(n))
+        expect(tid('status-home')).to_be_visible()
+        expect(tid('status-value-0-0')).to_have_text(str(n))
 
     def floor(index=2):
         return page.locator(f'#row-{index} [data-amin-app="amin.status"]')
@@ -275,11 +276,11 @@ def exercise(page):
     expect(old).to_be_visible()
     floor().click()
     latest = page.locator('#row-2 .amin-floor-stack > [data-floor-window="amin.status"]')
-    expect(latest.get_by_test_id('status-value-0-0')).to_have_value('70')
+    expect(latest.get_by_test_id('status-value-0-0')).to_have_text('70')
     expect(tid('launcher')).to_have_attribute('aria-expanded', 'false')
     js("tt.unmount(document.getElementById('row-1'))")
     expect(old).to_have_count(0)
-    expect(latest.get_by_test_id('status-value-0-0')).to_have_value('70')
+    expect(latest.get_by_test_id('status-value-0-0')).to_have_text('70')
     js("tt.mount(document.getElementById('row-1'))")
     expect(floor(1)).to_have_attribute('aria-expanded', 'false')
     print('PASS TT03 independent candidates 70/100, no-event switch, metadata replacement, prior floor read-only')

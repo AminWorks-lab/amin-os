@@ -1,6 +1,7 @@
 import { branchFile, filterHistory } from '../services/progress/history.js';
 import { backupPanel, checkpointPanel, quickSaveTitle } from './checkpoints.js';
 import { branchAction } from './branch.js';
+import { pages } from './pages.js';
 import { sha256HexSync } from '../services/progress/digest.js';
 
 function elements(root) {
@@ -82,14 +83,15 @@ export function mountRecovery(root, { view, report, alive, current }) {
 }
 
 export function mountWorkspace(root, { view, mountEditor, signal, confirm, host, newId, name,
-    preferences, references, batch, floor, prompt, focusId, historyVersion, historyOnly = false, reopen }) {
+    preferences, references, batch, floor, prompt, focusId, historyVersion, historyOnly = false, reopen,
+    pageMemory = new Map() }) {
     const { add, button } = elements(root);
     const page = add(root, 'div', 'stack');
     const top = add(page, 'div', 'progress-header');
-    const row = add(top, 'div', 'row');
+    const row = add(top, 'div', 'row progress-meta');
     const origin = add(row, 'strong', 'stretch', '', 'source');
     const badge = add(row, 'span', 'badge', '', 'state');
-    const tools = add(top, 'div', 'row');
+    const tools = add(top, 'div', 'row progress-tools');
     const message = add(top, 'div', 'notice', '', 'notice');
     message.setAttribute('role', 'status');
     const updates = add(top, 'div', 'row notice', '', 'newer');
@@ -105,34 +107,53 @@ export function mountWorkspace(root, { view, mountEditor, signal, confirm, host,
         catch (error) { notice(error.message || '无法读取新进度。', true); }
         finally { working = false; refresh(); }
     }, 'quiet');
-    const history = add(page, 'details', 'progress-records', '', 'history');
+    const history = add(top, 'details', 'progress-records', '', 'history');
     if (historyOnly) history.open = true;
     let clearBackups;
-    history.ontoggle = () => { if (!history.open) clearBackups?.(); };
     const heading = add(history, 'summary', '', '存档与历史');
+    history.ontoggle = () => {
+        if (!history.open) clearBackups?.();
+        if (!closed && state?.pins) historyLabel();
+    };
+    function historyLabel() {
+        const title = '存档与历史' + (state.pins.length ? ' · ' + state.pins.length + ' 份存档' : '');
+        heading.title = title;
+        heading.textContent = history.open || pane || historyOnly ? title : '存档';
+        heading.setAttribute('aria-label', title);
+    }
     const list = add(history, 'div', 'stack');
-    const editor = add(page, 'div', '');
+    const editor = add(page, 'div', 'progress-editor');
     let state, value, dirty, working = false, release, input, pageSize = 12, generation = 0, closed = false;
     const filter = Number.isSafeInteger(historyVersion) && historyVersion >= 0 ?
         { version: String(historyVersion + 1) } : {};
     const save = button(tools, 'save', '保存修改', () => submit('edit'), 'primary');
     save.setAttribute('aria-label', '保存' + name + '修改');
-    const undo = button(tools, 'undo', '撤销上次修改', () => submit('undo'));
+    const undo = button(tools, 'undo', '撤销', () => submit('undo'), 'quiet');
+    undo.title = '撤销上次进度修改';
+    undo.setAttribute('aria-label', undo.title);
     const discard = button(tools, 'discard', '放弃编辑', () => submit('discard'), 'quiet');
+    let toggle, pane;
     if (prompt) {
-        const label = () => prompt.enabled() ? '正文提示已开 · 关闭' : '开启正文提示';
-        const toggle = button(tools, 'prompt', label(), async () => {
+        const label = () => prompt.enabled() ? '正文提示已开' : '开启正文提示';
+        const explain = () => {
+            toggle.title = prompt.enabled() ? '关闭本应用的正文提示' : '开启本应用的正文提示';
+            toggle.setAttribute('aria-label', toggle.title);
+            toggle.setAttribute('aria-pressed', String(prompt.enabled()));
+        };
+        toggle = button(tools, 'prompt', label(), async () => {
             try {
                 view.check();
                 toggle.disabled = true;
                 const enabled = !prompt.enabled();
                 if (await prompt.configure(enabled, signal)) {
                     toggle.textContent = label();
+                    explain();
                     notice(enabled ? '已允许把符合条件的已存记录用于本聊天正文。' : '已关闭本应用的正文提示。');
                 }
             } catch (error) { notice(error.message, true); }
             finally { toggle.disabled = false; }
         }, 'quiet');
+        explain();
     }
     function notice(text = '', problem = false) {
         if (signal.aborted || closed) return;
@@ -147,9 +168,13 @@ export function mountWorkspace(root, { view, mountEditor, signal, confirm, host,
         badge.textContent = readOnly ? '历史 · 只读' : working ? '处理中…' :
             dirty ? changedElsewhere ? '保存版本有变化' : '未保存' :
             own ? '已保存 · ' + version : head >= 0 ? '继承 · ' + version : '尚无记录';
-        tools.hidden = history.hidden = readOnly;
+        history.hidden = readOnly;
+        row.hidden = !!pane && !pane.info && (pane.display || !dirty);
+        tools.hidden = readOnly || (!!pane && !pane.edit && (pane.display || !dirty));
+        pane?.showDraft?.(dirty);
+        top.classList.toggle('progress-quiet', row.hidden && tools.hidden);
         save.disabled = working || !dirty;
-        save.hidden = historyOnly;
+        save.hidden = historyOnly || !dirty;
         discard.hidden = !dirty;
         undo.hidden = dirty || !state.canUndo;
         editor.inert = list.inert = tools.inert = working;
@@ -206,7 +231,7 @@ export function mountWorkspace(root, { view, mountEditor, signal, confirm, host,
         const branch = branchAction({ view, notice, blocked: () => working || dirty || closed || signal.aborted });
         const protect = view.protect && ((action, options) => submit('protect', { action, options }));
         list.replaceChildren();
-        heading.textContent = '存档与历史' + (state.pins.length ? ' · ' + state.pins.length + ' 份存档' : '');
+        historyLabel();
         const line = add(list, 'div', 'row');
         input = add(line, 'input', 'stretch', '', 'name');
         input.type = 'text';
@@ -339,7 +364,8 @@ export function mountWorkspace(root, { view, mountEditor, signal, confirm, host,
             move('latest', '最新', 0);
             if (!historyOnly) button(navigation, 'back-editor', '返回当前编辑', () => {
                 history.open = false;
-                heading.focus?.();
+                if (pane?.resume) pane.resume();
+                else heading.focus?.();
             }, 'quiet');
             for (const row of filtered.slice(offset, offset + pageSize)) {
                 const block = add(entries, 'div', 'row');
@@ -370,8 +396,25 @@ export function mountWorkspace(root, { view, mountEditor, signal, confirm, host,
         dirty = !!state.draft;
         value = structuredClone(state.draft ?? state.saved);
         if (!state.readOnly) records();
+        pane = undefined;
         editor.replaceChildren();
         release = mountEditor(editor, { value, saved: structuredClone(state.saved), signal, host, newId,
+            pages: (parent, options) => pages(parent, options, pageMemory),
+            // A value-first app may put the shared actions alongside its own
+            // history and preferences. The workspace still owns their lifetime.
+            workspace: !historyOnly && historyVersion === undefined && ((archive, settings) => {
+                if (!state.readOnly) {
+                    archive.append(history);
+                    if (toggle) settings.append(toggle);
+                }
+                return next => {
+                    if (!live()) return;
+                    if (next.archive && !pane?.archive && !state.readOnly) history.open = true;
+                    pane = next;
+                    if (state.pins) historyLabel();
+                    refresh();
+                };
+            }),
             focusId: epoch === 1 ? focusId : undefined,
             previousSaved: structuredClone(state.previousSaved ?? null), floorRecords: view.floorRecords,
             draftScope: state.draftScope && { ...state.draftScope, digest: sha256HexSync },
@@ -453,8 +496,17 @@ export function mountWorkspace(root, { view, mountEditor, signal, confirm, host,
                 if (!await view.run(command)) return false;
             }
             if (signal.aborted || closed) return false;
-            draw();
+            // Updating a bookmark must not reset material opt-outs, a prompt
+            // being composed, or an unfinished form on another page.
+            if (['pin', 'annotate', 'unpin'].includes(type)) {
+                const next = view.read();
+                if (next.head === state.head && next.ref === state.ref && !next.draft && !dirty) {
+                    state = next;
+                    records();
+                } else draw();
+            } else draw();
             if (['load', 'undo', 'recover'].includes(type)) history.open = historyOnly;
+            if (type === 'load' || type === 'recover') pane?.restored?.();
             notice({
                 edit: '已保存到当前进度。', discard: '已重读保存版本。', pin: '已创建存档。',
                 annotate: '已更新存档备注。', unpin: '已删除存档名称与备注，历史版本仍在。', undo: '已撤销上次修改，聊天正文未变。',

@@ -76,6 +76,8 @@ async () => {
     await click('park-app');
     assert(!find('writing-draft').getClientRects().length, '暂放时隐藏写作');
     await click('live-0');
+    assert((await ready('status-tab-view')).getAttribute('aria-selected') === 'true', '从磁贴进入状态概览');
+    await click('status-tab-edit');
     await ready('progress-state');
     await click('switch-app');
     assert((await ready('writing-draft')).value === '暂放的示例草稿', '切回楼层写作保留未存稿');
@@ -83,6 +85,7 @@ async () => {
     await ready('progress-state');
     await click('refresh-app');
     await click('consent-yes');
+    await click('status-tab-edit');
     await ready('progress-state');
     await click('switch-app');
     assert((await ready('writing-draft')).value === '暂放的示例草稿', '重载参考不动写作');

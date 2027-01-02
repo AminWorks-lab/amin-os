@@ -70,10 +70,10 @@ export function generation(options,ui,books,adopt) {
             options.notice?.('已保存本聊天的生成设置。');
         });
     }
-    function render(){
+    function render(parent=page){
         if(options.readOnly||!host?.generate||host.canGenerate?.()===false)return;
-        const box=el(page,'details','','panel');
-        box.open=!value.entries.length||expanded||!!pending||!!books?.open;
+        const box=el(parent,'details','','panel');
+        box.open=!!options.pages||!value.entries.length||expanded||!!pending||!!books?.open;
         box.ontoggle=()=>{if(page.contains(box))expanded=box.open;};
         el(box,'summary','生成与补齐势力资料');
         controls(box);

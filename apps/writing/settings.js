@@ -3,27 +3,24 @@ import { sources } from './candidates.js';
 import { directionControls } from './directions.js';
 import { presetEditor } from './preset-editor.js';
 
-export function createSettings(ui, parent, ctx, floor, initial, changed, signal, shortcuts, saveSettings) {
+export function createSettings(ui, {material, styles, settings, quick}, ctx, floor, initial, changed, signal, saveSettings) {
     const { add, field } = ui;
     const { host } = ctx;
-    const source = add(parent, 'div', 'row');
+    const source = add(material, 'div', 'row');
     const check = add(source, 'label', 'check');
     const recent = add(check, 'input', '', '', 'recent');
     recent.type = 'checkbox';
     const scope = add(check, 'span');
-    const preview = add(parent, 'details', '', '', 'preview');
+    const preview = add(material, 'details', '', '', 'preview');
     const summary = add(preview, 'summary', '', '预览参考消息');
     const excerpt = add(preview, 'div', 'stack');
     excerpt.style.maxHeight = '14rem';
     excerpt.style.overflow = 'auto';
-    const settings = add(shortcuts, 'details', '', '', 'settings');
-    add(settings, 'summary', '', '创作设置');
-    const quick = add(shortcuts, 'div', 'row', '', 'recent-styles');
     const options = add(settings, 'div', 'stack');
     const grid = add(options, 'div', 'pair');
 
-    function select(label, id, groups) {
-        const el = add(add(grid, 'label', 'field', label), 'select', '', '', id);
+    function select(label, id, groups, group = grid) {
+        const el = add(add(group, 'label', 'field', label), 'select', '', '', id);
         for (const [value, title] of Object.entries(groups)) add(el, 'option', '', title).value = value;
         return el;
     }
@@ -31,7 +28,7 @@ export function createSettings(ui, parent, ctx, floor, initial, changed, signal,
     const count = select('候选数量', 'count', {1:'1 条', 2:'2 条', 3:'3 条', 4:'4 条', 5:'5 条', 6:'6 条'});
     const length = select('每条长度', 'length', {auto:'自然', short:'约 40 字', medium:'约 120 字', long:'约 300 字'});
     const perspective = select('人称', 'perspective', {auto:'自然', first:'第一人称', second:'第二人称', third:'第三人称'});
-    const depth = select('参考上限', 'depth', Object.fromEntries(Array.from({length: 40}, (_, i) => [i + 1, i + 1 + ' 条'])));
+    const depth = select('参考上限', 'depth', Object.fromEntries(Array.from({length: 40}, (_, i) => [i + 1, i + 1 + ' 条'])), source);
     const fill = select('填入方式', 'fill-mode', {replace:'替换', append:'追加'});
     const form = select('回复形式', 'form', { mixed:'对白与动作', dialogue:'仅对白', action:'动作描写为主' });
     const language = select('语言', 'language', { follow:'跟随聊天', zh:'中文' });
@@ -46,17 +43,21 @@ export function createSettings(ui, parent, ctx, floor, initial, changed, signal,
     const area = add(group, 'div', 'stack');
     const directions = field(area, '批量编辑 · 每行一项，[ ] 表示停用', 'directions', 3, '', '每行一个方向');
     const draw = directionControls(ui, area, directions, changed);
-    const style = field(options, '补充文风要求', 'style', 2, '', '如口语化，多用短句');
+    const presets = presetEditor(ui, styles, quick, ctx.preferences, signal, changed);
+    const style = field(styles, '补充文风要求', 'style', 2, '', '如口语化，多用短句');
     style.maxLength = 2000;
-    const presets = presetEditor(ui, options, quick, ctx.preferences, signal, changed);
-    const actions = add(options, 'div', 'row');
-    ui.button(actions, '记住本聊天设置', 'remember', async () => {
-        await saveSettings();
-        if (!signal.aborted) settings.open = false;
-    }, 'primary');
-    ui.button(actions, '载入本聊天设置', 'load-settings', ui.loadSettings, 'quiet');
-    ui.button(actions, '返回候选', 'back', () => { settings.open = false; }, 'quiet');
-    add(options, 'span', 'muted', '修改立即用于生成。记住设置只保存创作选项和当前风格选择，不保存草稿或触发朗读。预设正文请在预设库中保存。');
+    function actionsFor(parent, prefix = '') {
+        const actions = add(parent, 'div', 'row');
+        ui.button(actions, '记住本聊天设置', prefix + 'remember', async () => {
+            await saveSettings();
+            if (!signal.aborted) ui.back();
+        }, 'primary');
+        ui.button(actions, '载入本聊天设置', prefix + 'load-settings', ui.loadSettings, 'quiet');
+        ui.button(actions, '返回写作', prefix + 'back', ui.back, 'quiet');
+        add(parent, 'span', 'muted', '修改立即用于生成。记住设置只保存创作选项和风格选择，不保存草稿或触发朗读。');
+    }
+    if (ctx.pages) actionsFor(styles, 'style-');
+    actionsFor(options);
 
     const controls = { mode, count, length, perspective, depth, fill, subject, form, language };
     let profiles, current;

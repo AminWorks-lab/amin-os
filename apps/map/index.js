@@ -19,6 +19,7 @@ export function mountEditor(root, options) {
     let tool = 'pan', reveal = false, reconnect = false, tile, savedView = false, brush = {terrain:'forest'};
     let side, left, display, m, p, e, camera, route, pending, tx, screen=0, lastInput;
     const ai = { mode:'expand',scale:'城镇', detail:'标准',request:'',roads:true,distance:true,count:'0' };
+    const template = { name:'' };
     const travel = {to:'',id:'',minutes:'',reason:'',sceneId:''};
     const editable = () => !readOnly && !savedView;
     const active = () => !closed && !signal?.aborted && root.contains(page) && root.isConnected !== false;
@@ -200,7 +201,7 @@ export function mountEditor(root, options) {
             }),
             selectCells:marked,paintCells:new Map(),updateScale:z=>{scale.textContent=Math.round(z/74*100)+'% · '+modes[m.mode];},
         });
-        if (editable()) {
+        if (editable() && mode==='places') {
             const bar=row(left);
             for (const [key,name] of [['pan','浏览'],['add','点图新增'],['drag','移动地点'],['link','连线']]) {
                 button(bar,name,'tool-'+key,()=>chooseTool(key),'',tool===key).disabled=key==='link'&&!p;
@@ -258,6 +259,13 @@ export function mountEditor(root, options) {
         title(side,p.id===display.current?'当前位置':'查看地点');
         note(side,[info.path,info.region,info.area,info.terrain].filter(Boolean).join(' · '));
         if (edit) {
+            const bar=row(side);
+            if (p.found && p.id!==display.current) {
+                if (m.nodes.some(x=>x.id===display.current)) button(bar,'规划行程','plan',()=>{planTo(p.id);switchTab('travel');},'primary');
+                button(bar,'标为当前位置','mark',()=>mutate(()=>{value.current=p.id;}));
+            }
+            if (p.id===display.current) button(bar,'取消定位','unmark',()=>mutate(()=>{value.current='';}));
+            if (bar.children.length) note(side,'标记位置不推进时间。');
             bind(side,'地点名称','node-name',p,'name');
             bind(side,'类型','type',p,'type');
             bind(side,'说明','description',p,'description','area');
@@ -273,13 +281,6 @@ export function mountEditor(root, options) {
                     reposition(m,p.id,{x:Number(x),y:Number(y)},false,newId);
                 }));
             }
-            const bar=row(side);
-            if (p.found && p.id!==display.current) {
-                button(bar,'标为当前位置','mark',()=>mutate(()=>{value.current=p.id;}),'primary');
-                if (m.nodes.some(x=>x.id===display.current)) button(bar,'规划行程','plan',()=>{planTo(p.id);switchTab('travel');});
-            }
-            if (p.id===display.current) button(bar,'取消定位','unmark',()=>mutate(()=>{value.current='';}));
-            note(side,'标记位置不推进时间。');
         } else el(side,'p','mp-info',[p.type,p.description].filter(Boolean).join('\n'));
         const tileInfo=m.cells.find(c=>xy(c)===xy(p));
         if (tileInfo?.note) note(side,'地块 · '+tileInfo.note);
@@ -395,6 +396,37 @@ export function mountEditor(root, options) {
     function switchTab(name) {
         mode=name;tool='pan';edge='';marked.clear();tx=null;draw();
     }
+    // These modes share a live canvas. Keep the tab strip mounted while the
+    // canvas redraws, including when a route or a direct link changes modes.
+    let nav, layout, selecting=false;
+    function mapTabs(hasMap) {
+        const tabs = !hasMap ? (editable() ? [['places','起步'],['files','文件']] : []) :
+            editable() ? [['places','地点'],['maps','图层'],['land','地块'],['travel','行程'],['ai','制图'],['files','文件']] :
+                [['places','地点'],['travel','行程']];
+        const next = tabs.map(([key])=>key).join(',');
+        if (layout !== next) {
+            const initial = layout === undefined;
+            nav?.dispose?.();
+            layout = next;
+            nav = tabs.length ? options.pages?.(page, {
+                prefix:'map', label:'地图工具', initial:mode,
+                tabs:tabs.map(([key,label])=>({key,label,panel:body})),
+                onChange(key) { if (!selecting && active()) switchTab(key); },
+            }) : null;
+            if (initial && nav && !options.focusId && !options.shortcut) mode=nav.current;
+        }
+        if (!tabs.some(([key])=>key===mode)) mode='places';
+        if (nav) {
+            selecting=true;
+            try { nav.select(mode); } finally { selecting=false; }
+            const current=nav.bar?.querySelector?.('[aria-selected="true"]');
+            if (current?.id) body.setAttribute('aria-labelledby',current.id);
+        } else if (tabs.length) {
+            const bar=row(body,'mp-band');
+            bar.dataset.testid='map-tabs';
+            for (const [key,label] of tabs) button(bar,label,'tab-'+key,()=>switchTab(key),'',mode===key);
+        }
+    }
     function draw() {
         if (!active()) return;
         pending?.abort();pending=null;
@@ -404,6 +436,7 @@ export function mountEditor(root, options) {
         display=savedView?saved:value;
         if (!editable()) reveal=false;
         const sheets=display.maps.filter(s=>reveal || visible(display,s));
+        mapTabs(sheets.length>0);
         m=byId(sheets,mapId)??sheets[0];mapId=m?.id;
         if (mode==='travel' && display.current) {
             m=display.maps.find(s=>byId(s.nodes,display.current))??m;mapId=m?.id;
@@ -428,10 +461,10 @@ export function mountEditor(root, options) {
                 Object.assign(value,next);revision++;tx=null;marked.clear();tool='pan';change(value);draw();
             }).disabled=!undo.length;
         }
-        const top=row(body);
-        if (m) select(top,'地图','sheet',m.id,sheets.map(s=>[s.id,'　'.repeat(ancestors(display.maps,s).length-1)+s.name]),navigate);
-        if (editable()) button(top,'＋ 新地图','create',()=>create(),m?'':'primary');
-        if (m) {
+        const showCanvas = m && mode!=='files';
+        if (showCanvas) {
+            const top=row(body);
+            select(top,'地图','sheet',m.id,sheets.map(s=>[s.id,'　'.repeat(ancestors(display.maps,s).length-1)+s.name]),navigate);
             const path=ancestors(display.maps,m);
             const crumb=path.length>1?row(body):null;
             if (crumb) for (const s of path) {
@@ -453,21 +486,17 @@ export function mountEditor(root, options) {
                 if (hits.length>50) note(results,'请缩小范围，当前显示前 50 项。');
             });
             query.placeholder='地点、地形、行政区、独立区域';
+            if (editable()) button(top,'＋ 新图','create',()=>create());
         }
-        const tabs=row(body,'mp-band');
-        for (const [k,name] of [['places','地点与路'],['maps','图层'],['land','地块'],['travel','行程'],['ai','AI 制图'],['files','模板与文件']]) {
-            if (!m && k!=='files' || !editable() && !['places','travel'].includes(k)) continue;
-            button(tabs,name,'tab-'+k,()=>switchTab(k),'',mode===k);
-        }
-        const grid=el(body,'div',m?'mp-pair':'mp-col');
-        if (m) left=el(grid,'div','mp-sticky');
+        const grid=el(body,'div',showCanvas?'mp-pair':'mp-col');
+        if (showCanvas) left=el(grid,'div','mp-sticky');
         side=el(grid,'div','mp-col mp-pane');
         route=null;
         const context={options,page,side,value:display,m,p,newId,saved,el,button,row,field,select,toggle,note,title,guard,
-            ask,draw,mutate,replace,bind,editable,active,travel,ai,run,
+            ask,draw,mutate,replace,bind,editable,active,travel,ai,template,run,
             setRoute:r=>{route=r;},setTx:v=>{tx=v;},tx,
             setPending:v=>{pending=v;},stop:()=>{pending?.abort();pending=null;}};
-        if (m) {
+        if (showCanvas) {
             camera=cameras.get(m.id)??{};cameras.set(m.id,camera);
             if (mode==='travel') showTravel(context);
             canvasView();
@@ -482,17 +511,18 @@ export function mountEditor(root, options) {
                 start.nodes.push(origin);
                 mutate(()=>{value.maps.push(start);value.current=origin.id;},()=>{mapId=start.id;selected=origin.id;mode='places';});
             },'primary');
+            if (editable()) button(side,'新建空白地图','create',()=>create());
             if (editable()) button(side,'试用沿海驿路 · 含港区子图','sample',()=>replace(harbor(newId)));
         } else if (mode==='places') places();
         else if (mode==='maps') maps();
         else if (mode==='land') land();
         else if (mode==='ai') showGeneration(context);
-        if (editable() && m) {
-            const settings=row(body);
+        if (editable() && m && mode==='maps') {
+            const settings=row(side);
             toggle(settings,'将当前位置加入正文提醒','remind',value.remind,v=>mutate(()=>{value.remind=v;}));
             toggle(settings,'锁定联动位置与路网修改','lock',value.locked,v=>mutate(()=>{value.locked=v;}));
         }
-        if (editable()) {
+        if (editable() && m && mode!=='files') {
             const info=el(body,'details','');
             el(info,'summary','','草稿变更 · 点选定位');
             info.ontoggle=()=>{
@@ -512,7 +542,7 @@ export function mountEditor(root, options) {
         }
     }
     function dispose() {
-        closed=true;pending?.abort();drawing?.close();signal?.removeEventListener('abort',dispose);
+        closed=true;pending?.abort();drawing?.close();nav?.dispose?.();signal?.removeEventListener('abort',dispose);
     }
     signal?.addEventListener('abort',dispose,{once:true});
     if (!readOnly && !options.focusId && options.shortcut?.id === 'travel') {

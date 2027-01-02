@@ -76,6 +76,8 @@ export function activate(ctx) {
             return el;
         }
         const page = add(root, 'div', 'stack');
+        const paged = typeof ctx.pages === 'function';
+        let tab = 'play';
         const controls = add(page, 'div', 'row');
         function button(parent, label, id, handler, classes = 'quiet') {
             const el = add(parent, 'button', classes, label, id);
@@ -148,7 +150,7 @@ export function activate(ctx) {
             } finally {
                 if (valid()) {
                     legacy = historyId = undefined;
-                    refreshHistory?.();
+                    history?.refresh();
                 }
             }
         }
@@ -185,7 +187,13 @@ export function activate(ctx) {
         retryButton.hidden = true;
         const status = add(page, 'div', 'notice', '', 'status');
         status.setAttribute('role', 'status');
+        function transport() {
+            // Keep pause and stop reachable when editing voices during playback.
+            controls.hidden = tab !== 'play' && !state.active;
+            status.hidden = tab !== 'play' && tab !== 'history' && !state.active;
+        }
         render = () => {
+            transport();
             pause.disabled = !state.active || !!state.loading;
             stop.disabled = !state.active;
             retryButton.disabled = state.active;
@@ -193,13 +201,13 @@ export function activate(ctx) {
             status.textContent = state.message;
         };
         render();
-        const ui = { page, add, button, signal: view.signal, voice: ctx.voice,
+        const ui = { page, add, button, paged, signal: view.signal, voice: ctx.voice,
             preferences: readingPreferences(ctx.preferences, view.signal) };
         const info = add(page, 'div', 'muted', '', 'availability');
-        const library = floor && ctx.voice?.history ? add(page, 'div', 'stack') : page;
-        const settings = add(page, 'details', '', '', 'settings');
-        const script = mountScript({ ...ui, floor, draft, edit, invalidate });
-        add(settings, 'summary', '', '语音引擎与对话、旁白设置');
+        const scriptPanel = add(page, 'div', 'stack');
+        const script = mountScript({ ...ui, page: scriptPanel, floor, draft, edit, invalidate });
+        const settings = add(page, paged ? 'div' : 'details', '', '', 'settings');
+        if (!paged) add(settings, 'summary', '', '语音引擎与对话、旁白设置');
         const panel = add(settings, 'div', 'stack panel');
         const engine = add(add(panel, 'label', 'field', '主动播放使用'), 'select', '', '', 'engine');
         add(engine, 'option', '', '浏览器本机声音').value = 'local';
@@ -207,7 +215,9 @@ export function activate(ctx) {
         engine.value = draft.engine;
         engine.onchange = () => { invalidate(); edit('engine', engine.value); refresh(); updateLevels(); };
         add(panel, 'span', 'muted', '联动只用浏览器本机声音，不能生成文件。语音服务按段合成，每次发送前确认，音频和选段保存在本机。');
-        mountService({ ...ui, panel, applied(useService) {
+        const servicePanel = paged && ctx.voice?.settings && ctx.voice.configure
+            ? add(page, 'div', 'stack', '', 'service') : null;
+        const enterService = mountService({ ...ui, panel: servicePanel || panel, applied(useService) {
             invalidate();
             if (useService) {
                 engine.value = 'legacy';
@@ -233,7 +243,8 @@ export function activate(ctx) {
             if (draft.engine === 'legacy') {
                 const prior = ctx.voice?.available();
                 generate.disabled = play.disabled = !prior;
-                info.textContent = prior ? prior.name + ' · ' + prior.destination : '请在下方设置配置语音服务，或改用浏览器本机声音。';
+                info.textContent = prior ? prior.name + ' · ' + prior.destination :
+                    servicePanel ? '请在「服务方案」配置语音服务，或在「声音」改用本机声音。' : '请配置语音服务，或改用浏览器本机声音。';
                 return;
             }
             try {
@@ -241,8 +252,8 @@ export function activate(ctx) {
                 info.textContent = '下次使用 ' + selected.name + ' · 只使用浏览器标记为本机的声音。';
                 play.disabled = false;
             } catch (error) {
-                info.textContent = error.message + (list.length ? '请在下方设置中改选本机声音或自动选择。' : '') +
-                    (ctx.voice?.configure ? '也可以展开下方设置配置语音服务。' : '');
+                info.textContent = error.message + (list.length ? '请改选本机声音或自动选择。' : '') +
+                    (servicePanel ? '也可在「服务方案」配置语音服务。' : ctx.voice?.configure ? '也可配置语音服务。' : '');
                 play.disabled = true;
             }
         }
@@ -286,11 +297,12 @@ export function activate(ctx) {
         }
         updateLevels();
 
-        const footer = add(page, 'div', 'row');
+        const saveArea = add(page, 'div', 'stack');
+        const footer = add(saveArea, 'div', 'row');
         const save = button(footer, floor ? '保存本聊天设置' : '保存文本与设置', 'save', commit);
         const receipt = add(footer, 'span', 'muted', '', 'receipt');
         receipt.setAttribute('role', 'status');
-        const resolve = add(page, 'div', 'row');
+        const resolve = add(saveArea, 'div', 'row');
         const reload = button(resolve, floor ? '重读已保存的设置' : '重读已保存版本', 'reload', () => {
             if (saving || !hasConflict()) return;
             if (!doc.defaultView.confirm(floor ? '放弃本地设置修改？独立文本草稿会保留。' : '放弃本地草稿和设置修改，读取已保存版本？')) return;
@@ -368,9 +380,28 @@ export function activate(ctx) {
                 renderSave?.(conflict === undefined);
             }
         }
-        const refreshHistory = mountHistory({ ...ui, library, floor, active, run: runHistory, stop(id) {
+        const library = paged && ctx.voice?.history ? add(page, 'div', 'stack') : page;
+        const history = mountHistory({ ...ui, page: library, floor, active, run: runHistory, stop(id) {
             if (historyId === id) stopPlayback();
         } });
+        const tabs = [
+            { key: 'play', label: '朗读', panel: [play, generate, retryButton, info, scriptPanel] },
+            { key: 'sound', label: '声音', panel: settings },
+        ];
+        if (servicePanel) tabs.push({ key: 'service', label: '服务方案', panel: servicePanel });
+        if (history) tabs.push({ key: 'history', label: '录音', panel: library });
+        ctx.pages?.(page, {
+            prefix: 'reading', label: '朗读', initial: 'play', tabs,
+            onChange(key, prev) {
+                if (view.signal.aborted) return;
+                tab = key;
+                saveArea.hidden = key !== 'play' && key !== 'sound';
+                transport();
+                if (prev === 'history') history.leave();
+                if (key === 'history') history.enter();
+                if (key === 'service') enterService();
+            },
+        });
         unmount = () => {
             if (view.signal.aborted) return;
             render = renderSave = unmount = undefined;

@@ -508,6 +508,9 @@ export function createProgress({ scope, directory, storage, signal, confirm, dra
             };
             life.addEventListener('abort', stop, { once: true });
             const ask = settings => confirm({ ...settings, signal: life });
+            // Preserve only the visible section across a same-window refresh.
+            // Forms, selection tickets and authorization still belong to the new view.
+            const pageMemory = new Map();
             async function show() {
                 checkLive(life);
                 clearTimeout(timer);
@@ -611,7 +614,7 @@ export function createProgress({ scope, directory, storage, signal, confirm, dra
                             ...(origin && fields.focusId === origin ? { returningToRecord: true } : {}),
                             ...(first ? { shortcut: first } : {}) });
                     };
-                    release = mountWorkspace(root, { view, mountEditor, focusId: focus ? focus() : origin ?? options.focusId,
+                    release = mountWorkspace(root, { view, mountEditor, pageMemory, focusId: focus ? focus() : origin ?? options.focusId,
                         historyVersion: options.historyVersion, historyOnly: options.historyOnly,
                         signal: life, confirm: ask, host, newId: uniqueId, name: name(owner),
                         reopen: () => { view.verifySelection(); return show(); },

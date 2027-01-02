@@ -143,17 +143,16 @@ function swap(rows, i, j) {
     return next;
 }
 
-export function renderLibrary(ui) {
-    const { page, prefs, panel, line, button, field, details, note, host, guard, newId, go, ask, savePrefs } = ui;
-    const tools = line(page);
+export function creationTools(ui, tools, currentGroup = () => '') {
+    const { button, host, guard, newId, go } = ui;
     button(tools, '手写能力', 'new', () => go(next => editor(next, definition(newId()))), 'primary');
     if (host.bookLibrary) {
         button(tools, '从世界书导入', 'books', async () => {
             const verify = guard();
             const catalog = await host.bookLibrary.list();
             verify();
-            const initial = group.value === '*' ? '' : group.value;
-            ui.show(next => showBookPicker(next, catalog, initial, editor));
+            const initial = currentGroup();
+            return go(next => showBookPicker(next, catalog, initial, editor));
         });
     } else if (host.listSources) {
         for (const [label,key,kind] of [['读取绑定世界书','books','world'],['读取全局启用书','global-books','world-global']]) {
@@ -161,16 +160,23 @@ export function renderLibrary(ui) {
                 const verify = guard();
                 const rows = await host.listSources(kind);
                 verify();
-                ui.show(next => books(next, rows));
+                return go(next => books(next, rows));
             });
         }
     }
+}
+
+export function renderLibrary(ui) {
+    const { page, prefs, panel, line, button, field, details, note, go, ask, savePrefs } = ui;
+    const tools = line(page);
+    creationTools(ui, tools, () => group.value === '*' ? '' : group.value);
     button(tools, '管理分组', 'groups', () => go(groups));
     button(tools, '跨聊天导入导出', 'transfer-library', () => go(transfer));
     const filters = ui.libraryFilters;
     const choices = [['*','全部分组'], ...groupChoices(prefs)];
-    const group = field(page, '分组', 'group-filter', choices.some(([id]) => id === filters.group) ? filters.group : '*', choices, draw);
-    const filter = field(page, '显示', 'view', filters.view ?? 'visible', [['visible','可发动'],['hidden','隐藏'],['deleted','回收站']], draw);
+    const selectors = ui.add(page, 'div', '', 'pair');
+    const group = field(selectors, '分组', 'group-filter', choices.some(([id]) => id === filters.group) ? filters.group : '*', choices, draw);
+    const filter = field(selectors, '显示', 'view', filters.view ?? 'visible', [['visible','可发动'],['hidden','隐藏'],['deleted','回收站']], draw);
     const query = field(page, '搜索能力名称、原文或规则', 'skill-search', filters.query ?? '', 'input', draw);
     const list = ui.add(page, 'div', '', 'stack');
     function draw() {
@@ -196,13 +202,14 @@ export function renderLibrary(ui) {
             }
             if (!s.hidden) button(controls, '发动', 'launch-' + i, () => ui.launch(s), 'primary');
             button(controls, '编辑', 'edit-' + i, () => go(next => editor(next, s)));
-            if (i) button(controls, '上移', 'move-' + i, () => savePrefs({ ...prefs,
+            const manage = s.hidden ? controls : line(details(box, '整理能力'));
+            if (i) button(manage, '上移', 'move-' + i, () => savePrefs({ ...prefs,
                 skills: swap(prefs.skills, index, prefs.skills.indexOf(items[i-1])) }));
-            button(controls, s.hidden ? '显示' : '隐藏', 'hide-' + i, () => {
+            button(manage, s.hidden ? '显示' : '隐藏', 'hide-' + i, () => {
                 if (s.hidden) filters.view = 'visible';
                 return update({ hidden: !s.hidden });
             });
-            button(controls, '移至回收站', 'delete-' + i, async () => {
+            button(manage, '移至回收站', 'delete-' + i, async () => {
                 if (await ask('回收能力？', '已发动的效果保持原状。', s.name, '回收', true)) await update({ deleted: true });
             }, 'danger-text');
         }

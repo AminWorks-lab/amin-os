@@ -131,12 +131,12 @@ export function showLibrary(ui) {
     title(side,'本聊天模板');
     if (!preferences) {note(side,'当前编辑器未提供模板存储。');return;}
     const stored=preferences.read(), prefs=stored.value??{};
-    const name=field(side,'模板名','template-name','',()=>{});
+    const name=field(side,'模板名','template-name',ui.template.name,v=>{ui.template.name=v;});
     button(side,'另存当前草稿为模板','template-save',async()=>{
         const verify=guard(), next=addTemplate(prefs,name.value,value);
         await preferences.write(next,stored.version);
         if (!active()) return;
-        verify();draw();notice('模板已单独保存。');
+        verify();ui.template.name='';draw();notice('模板已单独保存。');
     });
     for (const [i,item] of (Array.isArray(prefs.templates)?prefs.templates:[]).entries()) {
         const bar=ui.row(side);

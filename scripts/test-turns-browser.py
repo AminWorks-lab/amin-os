@@ -6,7 +6,7 @@ import argparse
 from playwright.sync_api import expect, sync_playwright
 
 base = runpy.run_path(str(Path(__file__).with_name('test-linkage-browser.py')))
-room, preview = base['open_room'], base['SOURCE']
+room = base['open_room']
 
 
 def app(page, name):
@@ -70,6 +70,7 @@ def exercise(page):
 
     app(page, 'status')
     change(7)
+    click('status-tab-history')
     click('status-refresh')
     expect(tid('progress-notice')).to_contain_text('核验')
     show_turn(page)
@@ -109,6 +110,8 @@ def exercise(page):
     app(page, 'status')
     expect(value).to_have_value('2')
     page.locator('#chat .choice').last.click()
+    expect(tid('status-tab-view')).to_have_attribute('aria-selected', 'true')
+    click('status-tab-edit')
     expect(value).to_have_value('7')
     show_turn(page)
     records = tid('turn-view').locator('[data-testid^="turn-record-"]')
@@ -133,7 +136,7 @@ def proposals(page):
     tid = page.get_by_test_id
     click = lambda key: tid(key).click()
     app(page, 'linkage')
-    click('link-automatic')
+    click('linkage-tab-automatic')
     click('link-start')
     click('consent-yes')
     tid('link-field-0').select_option('review')
@@ -173,6 +176,7 @@ def first_edit(page):
     tid = page.get_by_test_id
     click = lambda key: tid(key).click()
     click('install-status')
+    click('status-tab-edit')
     click('status-add')
     tid('status-name-0-0').fill('余额')
     for amount in ['100', '70']:
@@ -194,9 +198,10 @@ def first_edit(page):
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument('--workspace', action='store_true')
     parser.add_argument('--browser', default='C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe')
     args = parser.parse_args()
-    with sync_playwright() as p:
+    with base['local_preview'](args.workspace) as preview, sync_playwright() as p:
         browser = p.chromium.launch(executable_path=args.browser, headless=True,
                                     args=['--mute-audio', '--disable-background-networking', '--disable-sync'])
         try:

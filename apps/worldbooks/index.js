@@ -27,7 +27,7 @@ function mount(root, ctx, model, floor) {
     const selected = new Set();
     const filters = new Map();
     let draft = ctx.scratch.draft?.value ?? model.snapshot().profiles[0] ?? { name: '常用组合', books: [] };
-    let catalog, book, busy = false, limit = 40;
+    let catalog, book, nav, busy = false, limit = 40;
     function add(parent, tag, text = '', cls = '', id) {
         const node = doc.createElement(tag);
         node.className = cls;
@@ -92,24 +92,27 @@ function mount(root, ctx, model, floor) {
         if (modified) mark();
         else delete ctx.scratch.draft;
         drawEntries();
+        nav?.select('plan');
     }
-    const name = input(body, '本聊天的组合名称', 'name');
+    const plan = box(body);
+    const name = input(plan, '本聊天的组合名称', 'name');
     name.value = draft.name;
     name.oninput = () => { draft.name = name.value; mark(); };
-    const actions = box(body, 'row');
-    button(actions, '保存组合', async () => {
+    const actions = box(plan, 'row');
+    async function saveDraft() {
         if (model.snapshot().profiles.some(p => p.name === draft.name) && !ask('覆盖本聊天中的同名组合？')) return;
         await model.save(draft);
         active();
         delete ctx.scratch.draft;
         return '已保存到本聊天，未修改原件。';
-    }, 'save', 'primary');
+    }
+    button(actions, '保存组合', saveDraft, 'save', 'primary');
     button(actions, '新建', () => load({ name: '', books: [] }, true), 'new');
     const dirty = add(actions, 'span', '', 'muted');
-    const scanHint = box(body, 'row');
+    const scanHint = box(plan, 'row');
+    const profiles = box(plan);
     const saved = add(body, 'details');
-    add(saved, 'summary', '切换与分享组合');
-    const profiles = box(saved);
+    add(saved, 'summary', '分享与导入组合');
     add(saved, 'p', '分享内容包括组合名、书名、条目编号和开关，不含正文、授权或接管记录。导入后请核对同名书。', 'muted');
     const transfer = add(saved, 'textarea', '', '', 'transfer');
     transfer.rows = 4;
@@ -159,16 +162,21 @@ function mount(root, ctx, model, floor) {
     const journal = add(body, 'details');
     const journalTitle = add(journal, 'summary');
     const history = box(journal);
-    const browser = box(body, 'panel stack');
-    const info = add(browser, 'div', '', 'muted', 'availability');
-    const range = select(browser, '显示范围', [['all', '全部可见'], ['bound', '当前绑定'], ['global', '全局启用'],
+    const browser = box(body, 'stack');
+    const directory = box(browser, 'row');
+    const range = select(directory, '显示范围', [['all', '全部可见'], ['bound', '当前绑定'], ['global', '全局启用'],
         ['other', '其他书'], ['plan', '当前组合']], 'range');
-    const find = input(browser, '搜索书名或绑定来源', 'search');
-    const choices = select(browser, '选择要查看的书', [], 'book');
+    const find = input(directory, '搜索书名或绑定来源', 'search');
     const browse = box(browser, 'row');
-    button(browse, '打开所选书', async () => {
-        if (!choices.value) throw Error('当前范围没有可打开的书。');
-        const key = choices.value;
+    const choices = select(browse, '选择要查看的书', [], 'book');
+    async function openBook(key, readingMode = false) {
+        if (!key || !catalog?.books.some(item => item.key === key)) throw Error('当前目录找不到这本书，请刷新后再试。');
+        if (![...choices.options].some(item => item.value === key)) {
+            find.value = '';
+            range.value = 'all';
+            drawChoices();
+        }
+        choices.value = key;
         const data = await host.read(key);
         active();
         if (choices.value !== key || data.key !== key) throw Error('所选世界书已变化，请重新打开。');
@@ -179,22 +187,40 @@ function mount(root, ctx, model, floor) {
         filter.value = previous && previous.id === book.id ? previous.filter : 'all';
         limit = 40;
         drawEntries();
-    }, 'open', 'primary');
+        nav?.select('browse');
+        if (readingMode) {
+            const detail = reading.querySelector?.('details');
+            if (detail) detail.open = true;
+            reading.scrollIntoView?.({ block: 'nearest' });
+        }
+    }
+    button(browse, '打开所选书', () => openBook(choices.value), 'open', 'primary');
     button(browse, '刷新目录', refresh, 'reload');
+    const shortList = box(browser, 'row');
+    const info = add(browser, 'div', '', 'muted', 'availability');
     range.onchange = find.oninput = drawChoices;
     const editor = box(body);
-    const heading = add(editor, 'strong');
-    const global = select(editor, '组合中的全局开关', modes, 'global');
+    const bookHead = box(editor, 'row');
+    const heading = add(bookHead, 'strong');
+    const quickSave = button(bookHead, '保存组合', () => {
+        if (!draft.name.trim()) {
+            nav?.select('plan');
+            return '请先填写组合名称。';
+        }
+        return saveDraft();
+    }, 'save-current', 'primary');
+    const controls = box(editor, 'row');
+    const query = input(controls, '搜索标题、编号、关键词或正文', 'query');
+    const filter = select(controls, '显示条目', [['all', '全部条目'], ['on', '原件开启'], ['off', '原件关闭'], ['picked', '仅勾选']], 'filter');
+    const global = select(controls, '组合中的全局开关', modes, 'global');
     global.onchange = () => run(() => edit(undefined, selected, bool(global.value)));
-    const query = input(editor, '搜索本书标题、编号、关键词或正文', 'query');
-    const filter = select(editor, '显示条目', [['all', '全部条目'], ['on', '原件开启'], ['off', '原件关闭'], ['picked', '仅勾选']], 'filter');
     filter.onchange = query.oninput = () => {
         if (!book || view.signal.aborted) return;
         filters.set(book.key, { id:book.id, query:query.value, filter:filter.value });
         limit = 40;
         drawEntries();
     };
-    button(editor, '重置本书筛选', () => {
+    button(controls, '重置本书筛选', () => {
         query.value = '';
         filter.value = 'all';
         query.oninput();
@@ -203,9 +229,21 @@ function mount(root, ctx, model, floor) {
     const reading=box(editor);
     const bulk = box(editor, 'row');
     const list = box(editor);
+    nav = ctx.pages?.(body, {
+        prefix: 'worldbooks', label: '世界书', initial: 'browse',
+        tabs: [
+            { key: 'browse', label: '查阅', panel: [browser, editor] },
+            { key: 'plan', label: '组合', panel: [plan, summary, comparison] },
+            { key: 'scan', label: '生成', panel: generation },
+            { key: 'reading', label: '清单', panel: local },
+            { key: 'manage', label: '管理', panel: [saved, shelf, journal] },
+        ],
+        onChange() { if (!busy && !view.signal.aborted) drawSummary(); },
+    });
     function drawChoices() {
         const previous = choices.value;
         choices.replaceChildren();
+        shortList.replaceChildren();
         const needle = find.value.trim().toLocaleLowerCase();
         for (const item of catalog?.books ?? []) {
             const label = [item.name, ...item.sources, item.global ? '全局' : ''].filter(Boolean).join(' · ');
@@ -214,9 +252,14 @@ function mount(root, ctx, model, floor) {
                 range.value === 'other' && (item.sources.length || item.global !== false) ||
                 range.value === 'plan' && !draft.books.some(b => b.key === item.key)) continue;
             add(choices, 'option', label).value = item.key;
+            if (!book && choices.options.length <= 5) {
+                button(shortList, label, () => openBook(item.key), 'quick-' + (choices.options.length - 1));
+            }
             if (item.key === previous) choices.value = previous;
         }
         if (!choices.options.length) add(choices, 'option', '当前范围没有可见书').value = '';
+        shortList.hidden = !!book || !choices.options[0].value;
+        info.hidden = !!book;
     }
     async function refresh() {
         comparison.textContent = '';
@@ -229,8 +272,8 @@ function mount(root, ctx, model, floor) {
         book = undefined;
         selected.clear();
         info.textContent = [
-            catalog.group ? '群聊原件只读，不代选角色。' : catalog.writable ? '每次修改原件都需要确认。' :
-                '宿主缺少可核验的条件写入，原件只读。可保存、分享本聊天组合。',
+            catalog.books.length + ' 本可查阅。',
+            catalog.group ? '群聊原件只读。' : catalog.writable ? '修改原件需确认。' : '原件只读，可保存本聊天组合。',
             !catalog.complete && '未提供完整书目。', !catalog.globalsKnown && '全局状态未知。',
         ].filter(Boolean).join(' ');
         drawChoices();
@@ -257,18 +300,20 @@ function mount(root, ctx, model, floor) {
         const cfg = replaced ? undefined : plan;
         const desired = new Map(cfg?.entries.map(e => [e.uid, e.enabled]));
         heading.textContent = book.name + (book.embedded ? ' · 卡内只读' : ' · 全局' + (book.global === null ? '未知' : flag(book.global)));
+        if (global.parentElement) global.parentElement.hidden = book.embedded;
         global.disabled = book.embedded || !!replaced;
         global.value = mode(cfg?.global ?? null);
         const rows = filterRows(book.rows, query.value, filter.value, selected);
         const hidden = selected.size - rows.filter(row => selected.has(row.uid)).length;
         count.textContent = '匹配 ' + rows.length + ' / ' + book.rows.length + ' · 勾选 ' + selected.size + '，其中筛掉 ' + hidden +
-            (replaced ? '。同名书标识已变化。请先从组合移除旧书。' : '。勾选保存到本聊天，仅用于批量操作。');
+            (replaced ? '。同名书标识已变化。请先从组合移除旧书。' : '');
         bulk.replaceChildren();
         bulk.hidden = book.embedded || !!replaced;
         button(bulk, '勾选全部匹配', () => { rows.forEach(r => selected.add(r.uid)); edit(); }, 'pick');
-        button(bulk, '取消匹配勾选', () => { rows.forEach(r => selected.delete(r.uid)); edit(); }, 'unpick-matched')
-            .disabled = selected.size === hidden;
-        button(bulk, '清空勾选', () => { selected.clear(); edit(); }, 'unpick');
+        const unpick = button(bulk, '取消匹配勾选', () => { rows.forEach(r => selected.delete(r.uid)); edit(); }, 'unpick-matched');
+        unpick.hidden = !hidden;
+        unpick.disabled = selected.size === hidden;
+        button(bulk, '清空勾选', () => { selected.clear(); edit(); }, 'unpick').hidden = !selected.size;
         if (selected.size) {
             const preview = add(bulk, 'details', '', 'stack', 'picked-preview');
             add(preview, 'summary', '查看并复制所选 ' + selected.size + ' 项（含筛掉的 ' + hidden + ' 项）');
@@ -294,10 +339,13 @@ function mount(root, ctx, model, floor) {
             };
         }
         for (const [action, label] of modes) {
-            button(bulk, '勾选项' + label, () => edit(bool(action), selected), 'batch-' + action).disabled = !selected.size;
+            const batch = button(bulk, '勾选项' + label, () => edit(bool(action), selected), 'batch-' + action);
+            batch.hidden = batch.disabled = !selected.size;
         }
+        const whole = add(bulk, 'details', '', '', 'whole-book');
+        add(whole, 'summary', '整书操作');
         for (const [action, label] of [...modes, ['only', '仅开启勾选项']]) {
-            button(bulk, '整书' + label, () => {
+            button(whole, '整书' + label, () => {
                 if (!ask('对《' + book.name + '》全部 ' + book.rows.length + ' 项执行“' + label +
                     '”，包含筛掉的 ' + (book.rows.length - rows.length) + ' 项。仅改组合，继续？')) return;
                 if (action === 'only') edit('only', selected);
@@ -305,6 +353,7 @@ function mount(root, ctx, model, floor) {
             }, 'all-' + action).disabled = action === 'only' && !selected.size;
         }
         list.replaceChildren();
+        if (!rows.length) add(list, 'p', book.rows.length ? '没有匹配的条目，请调整筛选。' : '这本书暂无条目。', 'muted');
         for (const row of rows.slice(0, limit)) {
             const item = box(list, 'panel stack');
             const label = add(item, 'label', '', 'check');
@@ -372,7 +421,7 @@ function mount(root, ctx, model, floor) {
         link.onclick = () => {
             if (busy || view.signal.aborted) return;
             try { active(); } catch { return; }
-            drawSummary();
+            if (!nav?.select('scan')) drawSummary();
             const target = scanActions ?? generation;
             target.tabIndex = -1;
             target.focus?.({ preventScroll: true });
@@ -405,7 +454,12 @@ function mount(root, ctx, model, floor) {
         button(row,data.temporary?'撤销临时清单':'解除固定',()=>{
             if(ask('移除“'+current.name+'”？'+(data.local&&data.temporary?'将恢复“'+data.local.name+'”。':'')+'已保存的组合不变。'))return update(model.withdraw);
         },'withdraw-list');
-        add(local,'p','从下方打开清单中的书查看正文 · '+current.books.map(b=>b.name).join('、'),'muted');
+        if (!data.suspended) {
+            const books = box(local, 'row');
+            current.books.forEach((item, index) => {
+                button(books, '阅读 · ' + item.name, () => openBook(item.key, true), 'read-book-' + index);
+            });
+        }
     }
     function drawGeneration() {
         generation.replaceChildren();
@@ -452,7 +506,7 @@ function mount(root, ctx, model, floor) {
         }
         add(generation, 'p', '仅在酒馆正常生成时，对正在扫描且身份、原文仍匹配的条目使用快照。「开」仍需满足关键词等触发条件。不接管整书全局开关，不额外加载书，不修改原件。', 'muted');
         const count = draft.books.reduce((n, item) => n + item.entries.length, 0);
-        add(generation, 'p', count ? '将预览编辑中的 ' + count + ' 个条目开关，包括未保存的改动。' :
+        add(generation, 'p', count ? '将预览「' + (draft.name || '未命名组合') + '」的 ' + count + ' 个条目开关，包括未保存的改动。' :
             '请先在书中将至少一个条目设为开启或关闭。仅勾选或设置全局开关无效。', 'muted');
         const row = box(generation, 'row');
         scanActions = row;
@@ -475,7 +529,10 @@ function mount(root, ctx, model, floor) {
         const snapshot = drawGeneration();
         drawLocal(data, snapshot);
         dirty.textContent = ctx.scratch.draft ? '未保存' : '';
+        quickSave.hidden = !nav || !ctx.scratch.draft || !book || book.embedded;
+        quickSave.textContent = draft.name.trim() ? '保存组合 · ' + draft.name : '填写组合名称';
         profiles.replaceChildren();
+        if (data.profiles.length) add(profiles, 'strong', '切换已存组合');
         for (const p of data.profiles) {
             const row = box(profiles, 'row');
             button(row, p.name + ' · ' + p.books.length + ' 本', () => load(p, false));
@@ -484,9 +541,10 @@ function mount(root, ctx, model, floor) {
         summary.replaceChildren();
         add(summary, 'strong', '组合范围 · ' + draft.books.length + ' 本');
         if (!draft.books.length) add(summary, 'span', '打开一本书后设置开关。筛选与勾选不会修改原件。', 'muted');
-        for (const item of draft.books) {
+        for (const [index, item] of draft.books.entries()) {
             const row = box(summary, 'row');
-            add(row, 'span', item.name + ' · 全局' + flag(item.global) + ' · ' + item.entries.length + ' 项', 'muted');
+            button(row, item.name, () => openBook(item.key), 'plan-book-' + index);
+            add(row, 'span', '全局' + flag(item.global) + ' · ' + item.entries.length + ' 项', 'muted');
             button(row, '移除', () => { draft.books = draft.books.filter(b => b !== item); restoreChecks(); mark(); drawEntries(); });
             const detail = add(summary, 'details');
             add(detail, 'summary', '核对条目编号');
@@ -509,6 +567,7 @@ function mount(root, ctx, model, floor) {
             add(summary, 'p', '暂停只阻止新接管，不暂停生成快照。切换聊天或卸载前请手动撤回原件修改。', 'muted');
         }
         journalTitle.textContent = '接管记录 ' + data.held.length + ' · 操作日志';
+        if (nav && data.held.length) journal.open = true;
         history.replaceChildren();
         if (data.held.length) {
             add(summary, 'div', '仍有 ' + data.held.length + ' 项待处理。关闭、卸载或清除应用资料不会恢复原件。', 'notice error');

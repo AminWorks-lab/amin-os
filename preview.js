@@ -50,6 +50,19 @@ const ctx = {
     getCurrentChatId: () => rooms[current].label,
     async generateRaw({ prompt }) {
         const origin = current;
+        if (prompt.startsWith('根据选中材料与用户要求整理状态')) {
+            const { 角色, 用户, 参考资料, 要求 } = JSON.parse(prompt.split('\n').at(-1));
+            if (prompt.includes('仅列出已经发生变化的字段')) return '{"edits":[]}';
+            const fields = [];
+            if (角色) fields.push({ name: '同行者', type: 'text', value: 角色 });
+            if (用户) fields.push({ name: '旅人', type: 'text', value: 用户 });
+            for (const { title, text } of 参考资料) {
+                if (title.endsWith(' · 末班车')) fields.push({ name: '车次', type: 'text', value: text });
+                if (title.endsWith(' · 灯塔')) fields.push({ name: '地标', type: 'text', value: text });
+            }
+            if (!fields.length) fields.push({ name: '备注', type: 'text', value: (要求 || 参考资料[0]?.text || '').slice(0, 200) });
+            return JSON.stringify({ groups: [{ title: '旅途', fields }] });
+        }
         if (prompt.startsWith('按指定对象从编号材料中整理可核实的新字段')) {
             return JSON.stringify({ name: '灯塔', fields: [
                 { group: '地理', label: '位置', value: '码头北侧', source: 1 },

@@ -99,6 +99,7 @@ async () => {
     await click('collection-0');
     assert(!find('open-reading') && find('open-status') && !find('live-0'),'分组筛选');
     await click('open-status');
+    await click('status-tab-edit');
     await ready('progress-state');
     assert(host.style.getPropertyValue('--desk-radius')==='0px','局部外观');
     await click('nav-home');

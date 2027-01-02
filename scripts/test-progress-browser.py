@@ -24,7 +24,11 @@ def exercise(page, capture):
         click('nav-home')
         click('open-' + name)
         if name in ['status', 'copies']:
+            if name == 'status':
+                click('status-tab-edit')
             expect(tid('progress-source')).to_be_visible()
+            if name == 'status':
+                click('status-tab-view')
 
     def save():
         click('progress-save')
@@ -32,11 +36,14 @@ def exercise(page, capture):
         expect(tid('progress-notice')).to_contain_text('已保存到当前进度')
 
     def records():
+        if tid('status-tab-history').count():
+            click('status-tab-history')
         panel = tid('progress-history')
         if not panel.evaluate('e=>e.open'):
             panel.locator('summary').first.click()
 
     def amount(n):
+        tid('status-tab-edit').click()
         tid('status-value-0-0').fill(str(n))
         save()
 
@@ -56,11 +63,13 @@ def exercise(page, capture):
         expect(text(1)).to_have_value(world)
 
     def prompt():
+        tid('writing-tab-compose').click()
         click('writing-generate')
         return json.loads(tid('consent-preview').text_content().splitlines()[-1])
 
     def select_refs(*ids):
-        click('writing-reference')
+        tid('writing-tab-material').click()
+        click('writing-pick-material')
         expect(tid('consent-yes')).to_be_disabled()
         for i in ids:
             tid('consent-choice-' + str(i)).check()
@@ -113,6 +122,7 @@ def exercise(page, capture):
     app('copies')
     original = host_data()
     for kind, expected in [('character', '刚认识'), ('world', '没有出发')]:
+        click('copies-tab-import')
         click('copies-import-' + kind)
         click('copies-source-0')
         expect(tid('consent-preview')).to_contain_text(expected)
@@ -133,13 +143,13 @@ def exercise(page, capture):
     people('同行', '已发车')
     app('status')
     amount(70)
-    click('status-overview')
+    click('status-tab-view')
     expect(tid('status-value-0-0')).to_have_text('70')
     shot('desktop-progress')
     swipe = page.locator('.mes[mesid="2"] .choice')
     swipe.click()
     expect(tid('progress-source')).to_contain_text('候选 2/2')
-    expect(tid('status-value-0-0')).to_have_value('100')
+    expect(tid('status-value-0-0')).to_have_text('100')
     app('copies')
     checks('初识', '未发车')
     people('道别', '停运')
@@ -147,9 +157,9 @@ def exercise(page, capture):
     for i in range(100):
         swipe.evaluate('e=>e.click()')
         expect(tid('progress-source')).to_contain_text('候选 ' + ('1' if i % 2 == 0 else '2') + '/2')
-        expect(tid('status-value-0-0')).to_have_value('70' if i % 2 == 0 else '100')
+        expect(tid('status-value-0-0')).to_have_text('70' if i % 2 == 0 else '100')
     swipe.click()
-    expect(tid('status-value-0-0')).to_have_value('70')
+    expect(tid('status-value-0-0')).to_have_text('70')
     app('copies')
     checks('同行', '已发车')
     print('PASS P02 two branches from one parent, repeated 100 times in the actual UI')
@@ -171,7 +181,7 @@ def exercise(page, capture):
     expect(tid('progress-notice')).to_contain_text('已按存档恢复')
     checks('初识', '未发车')
     app('status')
-    expect(tid('status-value-0-0')).to_have_value('100')
+    expect(tid('status-value-0-0')).to_have_text('100')
     assert host_data() == original
     app('writing')
     expect(tid('writing-draft')).to_have_value('独立写作草稿')
@@ -179,7 +189,8 @@ def exercise(page, capture):
     assert page.evaluate('speechSynthesis.spoken') == []
     assert '本次参考' not in prompt()
     click('consent-cancel')
-    click('writing-reference')
+    tid('writing-tab-material').click()
+    click('writing-pick-material')
     tid('consent-choice-1').check()
     click('consent-cancel')
     expect(tid('writing-clear-reference')).not_to_be_visible()
@@ -189,10 +200,12 @@ def exercise(page, capture):
     assert '本次参考' not in prompt()
     click('consent-cancel')
     app('status')
+    tid('status-tab-edit').click()
     click('progress-undo')
     click('consent-yes')
     expect(tid('progress-notice')).to_contain_text('已撤销')
-    expect(tid('status-value-0-0')).to_have_value('70')
+    tid('status-tab-view').click()
+    expect(tid('status-value-0-0')).to_have_text('70')
     app('writing')
     assert select_refs(0,2) == ['70', '已发车']
     click('consent-cancel')
@@ -222,18 +235,21 @@ def exercise(page, capture):
     expect(tid('progress-source')).to_contain_text('候选 3/3')
     checks('初识', '未发车')
     app('status')
-    expect(tid('status-value-0-0')).to_have_value('100')
+    expect(tid('status-value-0-0')).to_have_text('100')
+    tid('status-tab-edit').click()
     tid('status-value-0-0').fill('42')
     swipe.click()
-    expect(tid('status-value-0-0')).to_have_value('70')
+    expect(tid('status-value-0-0')).to_have_text('70')
     swipe.click()
-    expect(tid('status-value-0-0')).to_have_value('100')
+    expect(tid('status-value-0-0')).to_have_text('100')
     swipe.click()
+    tid('status-tab-edit').click()
     expect(tid('status-value-0-0')).to_have_value('42')
     expect(tid('progress-state')).to_have_text('未保存')
     click('progress-discard')
     click('consent-yes')
-    expect(tid('status-value-0-0')).to_have_value('100')
+    tid('status-tab-view').click()
+    expect(tid('status-value-0-0')).to_have_text('100')
     click('nav-home')
     click('minimize')
     old_row.locator('[data-amin-app="amin.status"]').click()
@@ -247,7 +263,7 @@ def exercise(page, capture):
     app('status')
     page.locator('#rewind').click()
     expect(tid('progress-source')).to_contain_text('第 2 楼')
-    expect(tid('status-value-0-0')).to_have_value('100')
+    expect(tid('status-value-0-0')).to_have_text('100')
     print('PASS P04 regeneration, per-candidate scratch state, read-only older floor and delete back to parent')
 
     room('b')
@@ -260,11 +276,13 @@ def exercise(page, capture):
     expect(tid('install-copies')).to_be_visible()
     room('a')
     app('status')
-    expect(tid('status-value-0-0')).to_have_value('100')
+    expect(tid('status-value-0-0')).to_have_text('100')
     for width in [320, 390, 768, 1280]:
         page.set_viewport_size({'width': width, 'height': 820})
         for name in ['copies', 'status']:
             app(name)
+            if name == 'status':
+                click('status-tab-edit')
             expect(tid('progress-source')).to_be_visible()
             if width == 390 and name == 'status':
                 shot('mobile-progress')
@@ -277,7 +295,7 @@ def exercise(page, capture):
     expect(text(0)).to_have_value('只在乙')
     room('a')
     app('status')
-    expect(tid('status-value-0-0')).to_have_value('100')
+    expect(tid('status-value-0-0')).to_have_text('100')
     print('PASS P05 other chats, standalone copies, reload and responsive layout')
 
     # Some hosts reorder rows silently and finish an interrupted swipe late.
@@ -285,7 +303,7 @@ def exercise(page, capture):
     expect(tid('progress-state')).to_have_text('尚无记录')
     expect(tid('status-value-0-0')).to_have_count(0)
     page.evaluate("SillyTavern.getContext().chat.reverse(); void 0")
-    expect(tid('status-value-0-0')).to_have_value('100')
+    expect(tid('status-value-0-0')).to_have_text('100')
     page.evaluate("""() => {
         const ctx=SillyTavern.getContext();
         ctx.eventSource.emit('GENERATION_STARTED','swipe');
@@ -295,7 +313,7 @@ def exercise(page, capture):
     page.evaluate("SillyTavern.getContext().eventSource.emit('GENERATION_ENDED')")
     expect(tid('progress-blocked')).to_contain_text('切换回复')
     page.evaluate("SillyTavern.getContext().chat.at(-1).swipe_id=0")
-    expect(tid('status-value-0-0')).to_have_value('100')
+    expect(tid('status-value-0-0')).to_have_text('100')
     print('PASS P10 silent reorder and restoration after an aborted swipe, without reopening the app')
 
     # The first put in a joint commit has succeeded. Reject the second.
@@ -310,6 +328,7 @@ def exercise(page, capture):
             return original.apply(this,args);
         };
     }""")
+    tid('status-tab-edit').click()
     tid('status-value-0-0').fill('1')
     click('progress-save')
     expect(tid('progress-notice')).to_contain_text('空间不足')
@@ -317,7 +336,7 @@ def exercise(page, capture):
     expect(tid('status-value-0-0')).to_have_value('1')
     page.reload()
     app('status')
-    expect(tid('status-value-0-0')).to_have_value('100')
+    expect(tid('status-value-0-0')).to_have_text('100')
     backup = export()
     file_bytes = json.dumps({k: v for k,v in backup.items() if k != 'graph'}, ensure_ascii=False).encode('utf-8')
     assert len(backup['graph']['changes']) == 7 and len(backup['graph']['pins']) == 1
@@ -327,7 +346,7 @@ def exercise(page, capture):
     app('status')
     page.locator('.demo summary').click()
     page.locator('#advance').click()
-    expect(tid('status-value-0-0')).to_have_value('70')
+    expect(tid('status-value-0-0')).to_have_text('70')
     page.locator('#regenerate').click()
     expect(tid('progress-source')).to_contain_text('候选 3/3')
     page.locator('#twin').click()
@@ -343,10 +362,11 @@ def exercise(page, capture):
     for i in range(3):
         swipe.click()
         expect(tid('progress-source')).to_contain_text('候选 ' + str(i+1) + '/4')
-    expect(tid('status-value-0-0')).to_have_value('100')
+    expect(tid('status-value-0-0')).to_have_text('100')
     amount(23)
     swipe.click()
-    expect(tid('status-value-0-0')).to_have_value('24')
+    tid('status-tab-view').click()
+    expect(tid('status-value-0-0')).to_have_text('24')
     print('PASS P07 same text and timestamps: refusal blocks, explicit verified markers separate 23 and 24')
 
     # Inactive and uninstalled participants retain data; explicit erase redacts every snapshot.
@@ -357,7 +377,8 @@ def exercise(page, capture):
     click('consent-yes')
     expect(tid('install-copies')).to_be_visible()
     app('writing')
-    click('writing-reference')
+    tid('writing-tab-material').click()
+    click('writing-pick-material')
     expect(tid('consent-choices')).not_to_contain_text('同行者')
     expect(tid('consent-choices').get_by_role('checkbox')).to_have_count(1)
     click('consent-cancel')
@@ -366,7 +387,9 @@ def exercise(page, capture):
     click('progress-load-0')
     expect(tid('consent-preview')).to_contain_text('同行者')
     click('consent-yes')
-    expect(tid('status-value-0-0')).to_have_value('100')
+    expect(tid('progress-notice')).to_contain_text('已按存档恢复')
+    click('status-tab-view')
+    expect(tid('status-value-0-0')).to_have_text('100')
     click('nav-market')
     click('install-copies')
     click('open-copies')
@@ -376,6 +399,7 @@ def exercise(page, capture):
     click('consent-yes')
     expect(tid('install-copies')).to_be_visible()
     click('nav-storage')
+    click('storage-tab-usage')
     click('clear-copies')
     click('consent-yes')
     expect(tid('clear-copies')).to_have_count(0)
@@ -383,7 +407,7 @@ def exercise(page, capture):
     assert '同行者' not in clean['progress']['raw'] and '未发车' not in clean['progress']['raw']
     assert set(clean['graph']['owners']) == {'amin.status'}
     app('status')
-    expect(tid('status-value-0-0')).to_have_value('100')
+    expect(tid('status-value-0-0')).to_have_text('100')
     room('b')
     app('copies')
     expect(text(0)).to_have_value('只在乙')
@@ -477,16 +501,17 @@ def recovery(page, saved, capture):
     expect(tid('install-status')).to_be_visible()
     expect(tid('open-writing')).to_have_count(0)
     click('install-status')
-    expect(tid('status-value-0-0')).to_have_value('100')
-    tid('progress-history').locator('summary').first.click()
+    expect(tid('status-value-0-0')).to_have_text('100')
+    tid('status-tab-history').click()
+    expect(tid('progress-pin')).to_be_visible()
     click('progress-load-0')
     expect(tid('progress-notice')).to_contain_text('一致')
     expect(tid('consent-yes')).to_have_count(0)
     page.locator('.demo summary').click()
     page.locator('#advance').click()
-    expect(tid('status-value-0-0')).to_have_value('70')
+    expect(tid('status-value-0-0')).to_have_text('70')
     page.locator('#rewind').click()
-    expect(tid('status-value-0-0')).to_have_value('100')
+    expect(tid('status-value-0-0')).to_have_text('100')
     click('nav-market')
     for name in ['copies', 'writing', 'reading']:
         click('install-' + name)
@@ -499,6 +524,7 @@ def recovery(page, saved, capture):
     copy().fill('重逢')
     save()
     app('status')
+    tid('status-tab-edit').click()
     tid('status-value-0-0').fill('42')
     save()
     for decide in ['cancel','yes']:
@@ -514,7 +540,7 @@ def recovery(page, saved, capture):
         if decide == 'yes':
             expect(toast).to_contain_text('已恢复并核对当前候选')
         app('status')
-        expect(tid('status-value-0-0')).to_have_value('100' if decide == 'yes' else '42')
+        expect(tid('status-value-0-0')).to_have_text('100' if decide == 'yes' else '42')
     app('copies')
     expect(copy()).to_have_value('初识')
     click('progress-undo')
@@ -522,7 +548,7 @@ def recovery(page, saved, capture):
     expect(tid('progress-notice')).to_contain_text('撤销')
     expect(copy()).to_have_value('重逢')
     app('status')
-    expect(tid('status-value-0-0')).to_have_value('42')
+    expect(tid('status-value-0-0')).to_have_text('42')
     print('PASS P12 chat-bound export to clean profile, new history, existing data restoration and atomic undo')
 
     # Simulate another tab directly changing a durable grant without a
@@ -546,9 +572,11 @@ def recovery(page, saved, capture):
 
     app('writing')
     for action in ['choose', 'fill', 'speak']:
-        click('writing-reference')
+        tid('writing-tab-material').click()
+        click('writing-pick-material')
         tid('consent-choice-0').check()
         click('consent-yes')
+        tid('writing-tab-compose').click()
         click('writing-generate')
         click('consent-yes')
         expect(tid('writing-' + action + '-0')).to_be_visible()
@@ -582,10 +610,12 @@ def recovery(page, saved, capture):
     click('progress-remedy')
     click('consent-yes')
     expect(tid('progress-state')).to_contain_text('尚无记录')
-    tid('progress-history').locator('summary').first.click()
+    tid('status-tab-history').click()
+    expect(tid('progress-pin')).to_be_visible()
     click('progress-load-0')
     click('consent-yes')
-    expect(tid('status-value-0-0')).to_have_value('100')
+    tid('status-tab-view').click()
+    expect(tid('status-value-0-0')).to_have_text('100')
     print('PASS P14 refused twins stay isolated after deletion and reload, explicit recovery still works')
 
 
@@ -597,14 +627,15 @@ def example(page, capture):
     sample.click()
     expect(tid('chat-name')).to_contain_text('车票')
     tid('open-status').click()
-    expect(tid('status-value-0-0')).to_have_value('70')
+    expect(tid('status-value-0-0')).to_have_text('70')
     if capture:
         page.screenshot(path=str(ROOT / 'dist' / 'ticket-example.png'))
     page.locator('.choice').click()
-    expect(tid('status-value-0-0')).to_have_value('100')
+    expect(tid('status-value-0-0')).to_have_text('100')
     page.locator('.choice').click()
-    expect(tid('status-value-0-0')).to_have_value('70')
-    tid('progress-history').locator('summary').first.click()
+    expect(tid('status-value-0-0')).to_have_text('70')
+    tid('status-tab-history').click()
+    expect(tid('progress-pin')).to_be_visible()
     tid('progress-load-0').click()
     for value in ['70 → 100', '同行 → 初识', '已发车 → 未发车']:
         expect(tid('consent-preview')).to_contain_text(value)
@@ -612,14 +643,17 @@ def example(page, capture):
     tid('nav-home').click()
     tid('open-writing').click()
     expect(tid('writing-auto')).to_have_attribute('aria-pressed','false')
-    tid('writing-reference').click()
+    tid('writing-tab-material').click()
+    tid('writing-pick-material').click()
     tid('consent-choice-0').check()
     tid('consent-yes').click()
+    tid('writing-tab-compose').click()
     tid('writing-generate').click()
     tid('consent-yes').click()
     expect(tid('writing-candidates')).to_contain_text('剩下的70元')
     tid('nav-home').click()
     tid('open-status').click()
+    tid('status-tab-edit').click()
     tid('status-value-0-0').fill('42')
     tid('progress-save').click()
     expect(tid('progress-notice')).to_contain_text('已保存到')
@@ -628,7 +662,7 @@ def example(page, capture):
     expect(tid('open-writing')).to_have_count(0)
     sample.click()
     tid('open-status').click()
-    expect(tid('status-value-0-0')).to_have_value('42')
+    expect(tid('status-value-0-0')).to_have_text('42')
     assert page.evaluate('speechSynthesis.spoken') == []
     print('PASS P15 separate opt-in ticket demo with both branches, references, no auto grant and no reseeding')
 
@@ -645,7 +679,8 @@ def main():
                                     args=['--mute-audio','--disable-background-networking','--disable-sync','--disable-extensions'])
         try:
             def fresh():
-                context = browser.new_context(viewport={'width': 1400, 'height': 900})
+                context = browser.new_context(offline=True, service_workers='block', viewport={'width': 1400, 'height': 900})
+                context.route_web_socket('**/*', lambda ws: (network.append(ws.url), ws.close()))
                 context.set_default_timeout(5500)
                 context.add_init_script(base['SPEECH'])
                 for pattern in ['https://**/*', 'http://**/*']:

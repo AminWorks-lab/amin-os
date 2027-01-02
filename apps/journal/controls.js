@@ -11,7 +11,8 @@ export function controls(root, options) {
         parent.append(el);
         return el;
     }
-    const page=add(root,'div','','stack','editor');
+    const editor=add(root,'div','','stack','editor');
+    const page=add(editor,'div','','stack','content');
     const active=()=>!closed && !signal?.aborted && !root.inert && root.contains(page) && page.isConnected!==false;
     function invalidate() {
         rev++;
@@ -24,7 +25,7 @@ export function controls(root, options) {
         closed=true;
         invalidate();
         signal?.removeEventListener('abort',dispose);
-        page.remove();
+        editor.remove();
     }
     signal?.addEventListener('abort',dispose,{once:true});
     const clear=()=>{invalidate();session++;page.replaceChildren();};
@@ -88,8 +89,9 @@ export function controls(root, options) {
         if(!rows.length){note(parent,'未取得可选消息。可继续手动填写。');return;}
         const form=add(parent,'div','','stack');
         const list=defaults||rows.slice(-3);
-        const start=field(form,'起始楼', 'from',list[0].floor,()=>{});
-        const end=field(form,'结束楼','to',list.at(-1).floor,()=>{});
+        const pair=add(form,'div','','pair');
+        const start=field(pair,'起始楼', 'from',list[0].floor,()=>{});
+        const end=field(pair,'结束楼','to',list.at(-1).floor,()=>{});
         const chosen=()=>{
             const selected=rows.filter(r=>r.floor>=Number(start.value)&&r.floor<=Number(end.value));
             if(!selected.length || selected.length>20 || selected[0].floor!==Number(start.value) || selected.at(-1).floor!==Number(end.value))
@@ -157,5 +159,5 @@ export function controls(root, options) {
             }
         },'生成资料草稿');
     }
-    return {page,add,clear,mark,field,button,ask,note,row,card,dispose,timeline,source,generateDraft,generateRange,active,linkedAction};
+    return {editor,page,add,clear,mark,field,button,ask,note,row,card,dispose,timeline,source,generateDraft,generateRange,active,linkedAction};
 }

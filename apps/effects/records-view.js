@@ -1,5 +1,5 @@
 import { activation, advance, describe, hasCheck, launch, maintain, pending, preview, state, summary, title } from './model.js';
-import { modes, originalRuleButton } from './library-view.js';
+import { creationTools, modes, originalRuleButton } from './library-view.js';
 
 function pickPerson(ui, parent, input, key) {
     const refs = ui.references;
@@ -21,13 +21,14 @@ function pickPerson(ui, parent, input, key) {
     }, 'quiet');
 }
 
-function fields(ui, box, data, skill) {
+function fields(ui, box, data, skill, withChecks = false) {
     const { field } = ui;
     const controls = {};
     const input = (key, label, type) => controls[key] = field(box, label, 'use-' + key, data[key], type);
     input('user', '使用者');
     pickPerson(ui, box, controls.user, 'user');
     input('command', '指令与已确认的检定结果', 'textarea');
+    const checkArea = withChecks && ui.add(box, 'div', '', 'stack');
     input('scope', '范围 · 分割时每行独立选择', 'textarea');
     input('condition', '解除条件');
     input('rule', '本条提醒规则', 'textarea');
@@ -35,7 +36,7 @@ function fields(ui, box, data, skill) {
     input('notify', '允许这条生效记录用于正文提醒', 'check');
     input('locked', '锁定范围和解除条件，禁止联动改写', 'check');
     return {
-        command: controls.command,
+        command: controls.command, checkArea,
         read: () => Object.fromEntries(Object.entries(controls).map(([key, el]) =>
             [key, el.type === 'checkbox' ? el.checked : el.value])),
     };
@@ -93,7 +94,7 @@ export function launchForm(ui, skill) {
     const target = field(targetRow, '目标', 'use-target');
     pickPerson(ui, targetRow, target, 'target');
     targetRow.hidden = skill.mode === 'direct';
-    const form = fields(ui, box, activation(skill), skill);
+    const form = fields(ui, box, activation(skill), skill, !!batch);
     const selected = new Map();
     async function verifyChecks() {
         const verify = ui.guard();
@@ -108,10 +109,11 @@ export function launchForm(ui, skill) {
     }
     if (batch) {
         const visit = ui.related?.('amin.dice');
-        if (visit) button(box, '去检定，保留这份表单', 'new-check', visit, 'quiet');
-        if (ui.refreshForChecks) note(box, '在骰子与检定中保存后，切回这里选用结果。填入指令后再单独确认发动。');
-        const checks = add(box, 'div', '', 'stack');
-        const linked = add(box, 'div', '', 'stack');
+        const tools = ui.line(form.checkArea);
+        if (visit) button(tools, '去检定，保留这份表单', 'new-check', visit, 'quiet');
+        if (ui.refreshForChecks) note(form.checkArea, '检定保存后，切回这里选用结果。填入后仍需确认发动。');
+        const checks = add(form.checkArea, 'div', '', 'stack');
+        const linked = add(form.checkArea, 'div', '', 'stack');
         function showChecks() {
             linked.replaceChildren();
             for (const { block } of selected.values()) {
@@ -125,7 +127,7 @@ export function launchForm(ui, skill) {
                 });
             }
         }
-        const load = button(box, '选用已保存的固定检定', 'checks', async () => {
+        const load = button(tools, '选用已保存的固定检定', 'checks', async () => {
             const verify = ui.guard();
             if (ui.refreshForChecks) {
                 if (!await ui.refreshForChecks()) throw Error('无法刷新检定，请重新打开能力面板。');
@@ -242,14 +244,47 @@ function clockForm(ui) {
     });
 }
 
+function quickLaunch(ui) {
+    const { page, prefs, line, field, button, launch, add } = ui;
+    const available = prefs.skills.filter(s => !s.hidden && !s.deleted);
+    if (!available.length) {
+        creationTools(ui, line(page));
+        return;
+    }
+    const row = line(page);
+    const groups = new Map(prefs.groups.map(g => [g.id, g.name]));
+    const title = skill => [skill.icon + ' ' + skill.name, groups.get(skill.group)].filter(Boolean).join(' · ');
+    if (available.length <= 3 && available.every(s => title(s).length <= 18) &&
+        new Set(available.map(title)).size === available.length) {
+        add(row, 'strong', '发动能力');
+        available.forEach((skill,i) => button(row, title(skill), 'quick-' + i, () => launch(skill), 'quiet'));
+    } else {
+        const choice = field(row, '可用能力', 'quick-skill', available[0].id,
+            available.map((skill,i) => [skill.id, (i + 1) + ' · ' + title(skill)]), () => {});
+        if (choice.parentNode) choice.parentNode.className = 'field stretch';
+        button(row, '发动', 'quick-launch', () => {
+            const skill = available.find(item => item.id === choice.value);
+            if (!skill) throw Error('请选择可用能力。');
+            return launch(skill);
+        }, 'primary');
+    }
+}
+
 export function renderEffects(ui) {
     const { page, value, readOnly, panel, line, add, note, details, button, go, ask, commit } = ui;
     add(page, 'strong', summary(value));
-    if (!readOnly) clockForm(ui);
-    if (!value.effects.length) note(page, readOnly ? '本候选没有效果。' : '打开能力库，手写或从世界书复制能力，再选择发动。');
+    if (!readOnly) {
+        quickLaunch(ui);
+        clockForm(ui);
+    }
+    if (!value.effects.length && readOnly) note(page, '本候选没有效果。');
     const due = pending(value);
+    const past = new Set(value.effects.filter(r => ['ended','expired'].includes(state(r,value.clock)) &&
+        !due.some(item => item.id === r.id)));
+    const current = past.size ? add(page, 'div', '', 'stack') : page;
+    const archive = past.size && details(page, '已解除或到期 · ' + past.size + ' 条');
     for (const [i,r] of value.effects.entries()) {
-        const card = panel(page), status = state(r, value.clock);
+        const card = panel(past.has(r) ? archive : current), status = state(r, value.clock);
         ui.locate(card, r.id);
         const body = describe({ ...value, effects: [r] }).split('\n');
         add(card, 'strong', r.skill.icon + ' ' + body.shift());

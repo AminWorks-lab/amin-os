@@ -71,7 +71,7 @@ async function setup(t, onModelConfirm) {
             return { activate(api){ctx=api;return activate(api);} };
         },
     }),contracts);
-    const get = id=>root.querySelector('[data-testid="link-'+id+'"]');
+    const get = id=>root.querySelector('[data-testid="'+(id==='automatic'?'linkage-tab-automatic':'link-'+id)+'"]');
     const click = async id=>{assert.ok(get(id),id);get(id).click();await tick();};
     async function open(completed=false) {
         life?.abort();
@@ -185,7 +185,7 @@ ui('真实会话中手动预览不会发送，规则按次附加，不写入选�
     assert.equal(sent.length,1,get('notice').textContent);
     assert.match(sent[0],/核对甲与本人/u);
     assert.doesNotMatch(sent[0],/另一角色|初建内容|关闭内容/u);
-    await click('manual');
+    await click('done');
     await click('start');
     await click('all');
     await click('status-load');

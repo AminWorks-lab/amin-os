@@ -58,6 +58,29 @@ async function fixture(t) {
         manage:op=>session.manage(id,op),snapshot:()=>session.snapshot().apps.find(app=>app.id===id)};
 }
 
+run('连接页直达，参数与诊断默认收起，切页清除密钥输入但保留修改',async t=>{
+    const h=await fixture(t);
+    assert.equal(h.get('ai-tabs').querySelectorAll('[role=tab]').length,5);
+    assert.equal(h.get('ai-tab-view').getAttribute('aria-selected'),'true');
+    h.edit('mode','direct');
+    h.edit('base','https://qa.invalid/v1');
+    h.edit('model','dev');
+    assert.equal(h.get('ai-advanced').open,false);
+    await h.click('ai-save');
+    assert.equal(h.get('ai-diagnostics').open,false);
+    h.edit('secret','mock-value');
+    const input=h.get('ai-secret');
+    h.edit('name','临时');
+    await h.click('ai-tab-library');
+    assert.equal(input.value,'');
+    assert.equal(h.get('ai-defaults').open,false);
+    await h.click('ai-tab-view');
+    assert.equal(h.get('ai-name').value,'临时');
+    assert.equal(h.find('ai-secret'),undefined);
+    await h.click('ai-save');
+    assert.equal(h.get('ai-secret').value,'');
+});
+
 run('暂放后同聊 message 重建找回名称，未写入业务设置，显式放弃后不复活',async t=>{
     const h=await fixture(t);
     h.edit('name','CUSTOM');
@@ -83,16 +106,16 @@ run('切聊天隔离，恢复新增连接、分配与消息块，显式保存后
     h.edit('model','dev');
     h.edit('params','{"temperature":0.4}');
     const profile=h.get('ai-profile').value;
-    await h.click('ai-routes');
+    await h.click('ai-tab-routes');
     h.edit('route-amin.writing',profile);
-    await h.click('ai-presets');
+    await h.click('ai-tab-presets');
     await h.click('ai-block-add');
     h.edit('text-1','仅合成测试');
     await h.open('B','chat');
     assert.equal(h.get('ai-name').value,'酒馆默认');
     await h.open('A','chat');
     assert.equal(h.get('ai-text-1').value,'仅合成测试');
-    await h.click('ai-profiles');
+    await h.click('ai-tab-view');
     assert.equal(h.get('ai-name').value,'AI A');
     assert.equal(h.get('ai-model').value,'dev');
     await h.click('ai-save');
