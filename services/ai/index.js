@@ -4,6 +4,7 @@ import { independentRequest, listModels, requestBody } from './transport.js';
 import { sha256HexSync } from '../progress/digest.js';
 import { hostBinding, profileBinding } from './route.js';
 import { canOmitReasoning, generateCurrent } from './current.js';
+import { checkWindow, requestWindow } from './context.js';
 import { clearLocalKeys, keepLocalKeys, localEntry, replaceLocal, seal, unseal,
     publishTemplate, readTemplate, copyTemplate, libraryOf, saveLibrary } from './local.js';
 import { appendDraft, editLibrary, fromHost, portable } from './library.js';
@@ -111,7 +112,28 @@ function schedule(key, job) {
     queues.set(key, tracked);
     return task;
 }
-const publicErrors = new Set(['EXPIRED','DECLINED','PROMPT_SIZE','MODEL_CHANGED','AI_CONFIG','UNAVAILABLE',
+function mergedPrompt(messages) {
+    return messages.length === 1 && messages[0].role === 'user' ? messages[0].content :
+        messages.map(m => '[' + m.role + ']\n' + m.content).join('\n\n');
+}
+function promptChars(p, messages) {
+    return independent(p) || p.mode === 'profile'
+        ? messages.reduce((n,m) => n+m.content.length,0)
+        : mergedPrompt(messages).length;
+}
+function automaticPreset({p,preset}, preview = false) {
+    // A nonempty placeholder keeps the request's role, position and separators.
+    const slot = '〈每次实际组装的分析请求〉';
+    const { messages, missing } = assemble(preset,slot);
+    const fixed = promptChars(p,messages)-slot.length;
+    if (!preview) return { fixed };
+    return {
+        fixed,
+        preview: independent(p) || p.mode === 'profile' ? JSON.stringify(messages,null,2) : mergedPrompt(messages),
+        missing,
+    };
+}
+const publicErrors = new Set(['EXPIRED','DECLINED','PROMPT_SIZE','MODEL_CHANGED','AI_CONFIG','UNAVAILABLE','BUDGET',
     'HTTP','FORMAT','INTERRUPTED','TRUNCATED','STREAM','LIMIT','EMPTY','EXPIRED_KEY','TIMEOUT','RESPONSES_REASONING']);
 
 export function createAI({ scope, manifest, assertActive, signal, confirm, settings = () => null,
@@ -167,7 +189,7 @@ export function createAI({ scope, manifest, assertActive, signal, confirm, setti
         }
         catch { return false; }
     }
-    function routeSnapshot() {
+    function routeSnapshot(withPreview = false) {
         const chosen = current(), { p, target, preset } = chosen;
         ensure(p.mode !== 'quiet', 'UNAVAILABLE', '静默预设可能另带历史和世界书。自动分析请改用明确的模型连接。');
         ensure(independent(p) || target.known, 'UNAVAILABLE',
@@ -175,10 +197,26 @@ export function createAI({ scope, manifest, assertActive, signal, confirm, setti
         const secret = independent(p) && forRequest(p);
         if (p.mode === 'relay') ensure(secret, 'EXPIRED_KEY', '请先提供本页后台凭据。');
         const stamp = sha256HexSync(JSON.stringify([chosen, secret?.instance ?? '', identity()]));
-        return { stamp, label: target.label + ' · ' + preset.name + ' · 最多 ' + p.maxTokens + ' 输出' +
+        return { stamp, ...(withPreview ? { preset:automaticPreset(chosen,true) } : {}),
+            label: target.label + ' · ' + preset.name + ' · 最多 ' + p.maxTokens + ' 输出' +
             (secret ? ' · 使用本页密钥' : '') };
     }
-    async function run(prompt, { signal: caller, assertActive: verifySource, verify, materials, schema, inputOnly = false } = {}, probe, automatic) {
+    // Same-pass updates travel with the ordinary chat, never with the AI
+    // profile assigned to an independent analysis. Bind the actual recipient.
+    function inlineRoute() {
+        const ctx = context(), s = ctx.chatCompletionSettings;
+        let model;
+        try { model = ctx.mainApi === 'openai' && s ? ctx.getChatCompletionModel?.(s) : undefined; } catch { /* use binding */ }
+        const binding = hostBinding(ctx, model);
+        ensure(binding.known, 'UNAVAILABLE', '无法核实当前正文连接，暂不能授权同次生成。可在剧情联动手动分析本楼。');
+        return {
+            stamp: sha256HexSync(JSON.stringify(['chat-reply/1', binding.binding])),
+            label: ctx.aminPreview ? '本机示例正文（不联网）' :
+                ['当前正文连接', ctx.mainApi, ctx.mainApi === 'openai' && s?.chat_completion_source,
+                    model, binding.hint].filter(Boolean).join(' · '),
+        };
+    }
+    async function run(prompt, { signal: caller, assertActive: verifySource, verify, materials, schema, inputOnly = false } = {}, probe, automatic, limit) {
         const control = new AbortController(), stopped = control.signal;
         const detach = [connect(signal, control), connect(caller, control)];
         let timer, deadline, timedOut = false, task;
@@ -189,9 +227,9 @@ export function createAI({ scope, manifest, assertActive, signal, confirm, setti
         };
         try {
             check();
-            ensure(typeof prompt === 'string' && prompt.trim() && prompt.length <= 80000,
-                'PROMPT_SIZE', '提示内容为空或超过 8 万字符，请减少参考范围。');
+            ensure(typeof prompt === 'string' && prompt.trim(), 'PROMPT_SIZE', '提示内容为空，请填写本次要求。');
             const initial = current(probe), { p, preset, target } = initial;
+            const windowSize = requestWindow(context(), p);
             ensure(!inputOnly || p.mode !== 'quiet', 'UNAVAILABLE',
                 '静默生成可能附带聊天和世界书。仅提交输入内容时，请在 AI 设置中改用其他连接。');
             const stamp = JSON.stringify(initial);
@@ -203,17 +241,21 @@ export function createAI({ scope, manifest, assertActive, signal, confirm, setti
                 ? { messages: [{ role: 'user', content: prompt }], missing: [] }
                 : assemble(preset, prompt, materials);
             const body = independent(p) ? requestBody(p, messages, schema) : null;
-            const text = messages.length === 1 && messages[0].role === 'user' ? messages[0].content :
-                messages.map(m => '[' + m.role + ']\n' + m.content).join('\n\n');
+            const text = mergedPrompt(messages);
+            if (automatic && limit !== null) {
+                const total = promptChars(p,messages);
+                ensure(total <= limit, 'BUDGET', '自动分析提示含预设共 ' + total + ' / ' + limit +
+                    ' 字符，超出 ' + (total-limit) + ' 字符。已跳过，未向模型发送。');
+            }
             const preview = body ? JSON.stringify(body, null, 2) : p.mode === 'profile' ? JSON.stringify(messages, null, 2) : text;
-            ensure(preview.length <= 80000, 'PROMPT_SIZE', '完整请求超过 8 万字符，未发送。请减少参考范围。');
             const guard = () => {
                 check();
                 if (automatic) ensure(automatic === routeSnapshot().stamp, 'MODEL_CHANGED', '自动分析的连接或预设已变化，请重新授权。');
                 let now;
                 try { now = current(probe); } catch { /* unavailable configuration is also a change */ }
                 ensure(now && identity() === install && JSON.stringify(now) === stamp &&
-                    (!independent(p) || forRequest(p) === secret), 'MODEL_CHANGED', '连接、密钥或预设已变化，请重新确认。');
+                    requestWindow(context(), p) === windowSize && (!independent(p) || forRequest(p) === secret),
+                    'MODEL_CHANGED', '连接、上下文、密钥或预设已变化，请重新确认。');
             };
             const verifyLive = async () => {
                 guard();
@@ -227,8 +269,10 @@ export function createAI({ scope, manifest, assertActive, signal, confirm, setti
             const ok = automatic ? automatic === routeSnapshot().stamp : await untilAborted(confirm({
                 title: independent(p) ? '交给独立模型' : '交给酒馆模型',
                 description: [manifest.name || app || '写作', '本次使用' + target.label + '，可能产生费用。', details,
+                    !independent(p) ? '以下预览为 AminOS 提交的内容，宿主后续另加的内容不可见。' : '',
                     p.mode === 'relay' ? '首次连接时 TT 可能另弹地址授权框。请核对地址，确认是你配置的服务后再决定是否信任。' : '',
                     (inputOnly ? '仅提交以下内容，跳过应用提示预设' : '预设「' + preset.name + '」') +
+                        (windowSize ? ' · 本次上下文 ' + windowSize + ' token' : '') +
                         ' · 输出上限 ' + p.maxTokens + ' · ' + p.timeout + ' 秒',
                     missing.length ? '未提供，已略过 ' + missing.join('、') : ''].filter(Boolean).join('\n'),
                 preview, accept: probe ? '测试一次' : '生成候选', signal: stopped,
@@ -247,6 +291,10 @@ export function createAI({ scope, manifest, assertActive, signal, confirm, setti
             const result = await untilAborted(schedule(queue, async () => {
                 await verifyLive();
                 guard();
+                if (windowSize) {
+                    if (await checkWindow(context(), text, windowSize, p.maxTokens, stopped)) await verifyLive();
+                    guard();
+                }
                 task.state = '生成中';
                 const ctx = context();
                 if (body) return untilAborted(independentRequest(fetchImpl, p, body, secret?.value, stopped, probe?.kind === 'stream'), stopped);
@@ -517,10 +565,13 @@ export function createAI({ scope, manifest, assertActive, signal, confirm, setti
                     .map(({type,enabled,role}) => ({type,enabled,role}))};
             },
             background: Object.freeze({
-                route: routeSnapshot,
-                generate(prompt, options, stamp) {
+                route: routeSnapshot, inlineRoute,
+                fixedChars() { return automaticPreset(plan(config(),app)).fixed; },
+                generate(prompt, options, stamp, limit = 24000) {
                     ensure(stamp && stamp === routeSnapshot().stamp, 'MODEL_CHANGED', '自动分析所用连接已经变化，请重新授权。');
-                    return run(prompt, options, undefined, stamp);
+                    ensure(limit === null || (Number.isSafeInteger(limit) && limit >= 1000 && limit <= 1000000),
+                        'BUDGET','自动分析上限无效，请重新授权。');
+                    return run(prompt, options, undefined, stamp, limit);
                 },
             }),
         } : {}),

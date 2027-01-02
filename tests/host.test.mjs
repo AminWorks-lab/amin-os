@@ -233,7 +233,10 @@ test('宿主能力按声明提供，模型提交前核对允许、连接和原�
     const { host } = await bindServices({ permissions: ['generate'] }, source, setup);
     assert.ok(!host.input && !host.recent && !host.extensionSettings);
     await assert.rejects(host.generate('不允许'), { code: 'DECLINED' });
-    await assert.rejects(host.generate('a'.repeat(80001)), { code: 'PROMPT_SIZE' });
+    await assert.rejects(host.generate('   '), { code: 'PROMPT_SIZE' });
+    const long = 'a'.repeat(120000) + '保留结尾';
+    await assert.rejects(host.generate(long), { code: 'DECLINED' });
+    assert.equal(prompts.pop(), long);
     approve = () => { ctx.mainApi = 'other'; return true; };
     await assert.rejects(host.generate('连接变更'), { code: 'MODEL_CHANGED' });
     const caller = new AbortController();

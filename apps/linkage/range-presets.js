@@ -1,4 +1,4 @@
-import { actions } from './analysis.js';
+import { actions, validLimit } from './analysis.js';
 import { sources } from './selection.js';
 
 // Account settings must never contain arbitrary package IDs, target IDs,
@@ -42,7 +42,7 @@ export function validateRangePresets(value) {
             !source(o.origin) || typeof o.action !== 'string' || !Object.hasOwn(actions,o.action) ||
             !['before','after'].includes(o.position) || !['inline','preset'].includes(o.delivery) ||
             typeof o.scene !== 'boolean' || typeof o.budget !== 'boolean' ||
-            !Number.isInteger(o.limit) || o.limit < 1000 || o.limit > 78000 ||
+            !validLimit(o.limit) ||
             !record(o.via) || !Object.entries(o.via).every(([id,kind])=>app(id) && source(kind)) ||
             !Array.isArray(o.pinned) || !o.pinned.every(app) || new Set(o.pinned).size !== o.pinned.length)
             throw Error('请核对模板的来源、规则、固定应用和字符上限。');
@@ -73,7 +73,7 @@ export function describeRange(item,fields) {
     const rows = [item.name, sources[o.origin] + ' · ' + (o.delivery === 'preset' ? '预设世界书块' : '随资料提供世界书'),
         actions[o.action][0] + ' · 规则在资料' + (o.position==='after'?'之后':'之前'),
         (item.includeUser ? '包含相邻输入':'不含相邻输入') + ' · ' + (o.scene?'按当前场景筛选':'不按场景筛选'),
-        o.budget ? '限制为 ' + o.limit + ' 字符' : '不另设预算，最多 78000 字符'];
+        o.budget ? '限制为 ' + o.limit + ' 字符' : '按连接上下文，不另设字符上限'];
     const ids = new Set([...Object.keys(item.modes),...Object.keys(o.via),...o.pinned]);
     for (const id of ids) {
         const n = fields.filter(f=>f.owner===id && !f.applied).length;

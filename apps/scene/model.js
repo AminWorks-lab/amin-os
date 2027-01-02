@@ -283,8 +283,8 @@ export function applyTarget(v,edit,prefs) {
 // edit the clock, enter the new place, change a map link or enable reminders.
 export function generationSpec() {
     return {
-        description:'新增一个有明确依据的场景。仅写已确认在场的人物，未知项留空。',
-        example:{name:'车站',description:'站台',people:'站长',weather:'小雨',objects:'行李箱'}
+        description:'一个场景对应一个地点和时点。name 必填，为不超过 120 字的单行名称。description 写地点描述，people 仅列明示在场的人物，weather 写环境，objects 写现场物件。各字段为字符串，未知留空。一张卡可能有多人，按正文辨认，不把发言人、被提及者或已离开的人自动算作在场。',
+        example:{name:'示例地点',description:'',people:'',weather:'示例天气',objects:''}
     };
 }
 export function applyGeneration(value,data,{id,source,mode='add',targetId}={}) {

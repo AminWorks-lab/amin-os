@@ -51,29 +51,41 @@ const ctx = {
     async generateRaw({ prompt }) {
         const origin = current;
         if (prompt.startsWith('根据选中材料与用户要求整理状态')) {
-            const { 角色, 用户, 参考资料, 要求 } = JSON.parse(prompt.split('\n').at(-1));
-            if (prompt.includes('仅列出已经发生变化的字段')) return '{"edits":[]}';
+            const { 用户, 参考资料, 要求, 名单, 跟踪对象, 内容预设 } = JSON.parse(prompt.split('\n').at(-1));
+            if (跟踪对象 === '已选字段') return '{"edits":[]}';
+            // The offline host only knows its synthetic cast. It does not
+            // extract names from arbitrary card titles or call a remote model.
+            const known = ['林岚', '阿澈'].filter(name =>
+                参考资料.some(row => row.title.startsWith('角色资料 · ') && (row.title.endsWith(' · ' + name) || row.text.includes(name))));
+            const named = 跟踪对象 === '指定人物';
+            const people = named ? 名单 : [...new Set([...known, 用户].filter(Boolean))];
+            const item = ({ 日常生活:'近况', 人际关系:'近期互动', 冒险探索:'行踪', 悬疑调查:'已知线索' })[内容预设] || '近况';
+            const groups = people.map(title => ({ title, fields:[
+                { name:item, type:'text', value:'待确认' },
+            ] }));
             const fields = [];
-            if (角色) fields.push({ name: '同行者', type: 'text', value: 角色 });
-            if (用户) fields.push({ name: '旅人', type: 'text', value: 用户 });
             for (const { title, text } of 参考资料) {
                 if (title.endsWith(' · 末班车')) fields.push({ name: '车次', type: 'text', value: text });
                 if (title.endsWith(' · 灯塔')) fields.push({ name: '地标', type: 'text', value: text });
             }
-            if (!fields.length) fields.push({ name: '备注', type: 'text', value: (要求 || 参考资料[0]?.text || '').slice(0, 200) });
-            return JSON.stringify({ groups: [{ title: '旅途', fields }] });
+            if (!groups.length && !fields.length) fields.push({ name:'备注', type:'text', value:(要求 || 参考资料[0]?.text || '').slice(0, 200) });
+            if (!named && fields.length) groups.push({ title:'旅途', fields });
+            return JSON.stringify({ groups });
         }
         if (prompt.startsWith('按指定对象从编号材料中整理可核实的新字段')) {
+            const data = JSON.parse(prompt.split('\n').at(-1).slice(3));
+            if (data.名称 && data.名称 !== '灯塔') return JSON.stringify({ name:data.名称, fields:[] });
             return JSON.stringify({ name: '灯塔', fields: [
                 { group: '地理', label: '位置', value: '码头北侧', source: 1 },
                 { group: '外观', label: '颜色', value: '白色', source: 1 },
             ] });
         }
         if (prompt.startsWith('从编号材料补齐缺少的对象')) {
-            return JSON.stringify([
+            const kinds = JSON.parse(prompt.split('\n')[1].split('类别的键 ')[1].slice(0, -1));
+            return JSON.stringify({ items: [
                 { kind: 'organization', name: '白帆船行', date: '', situation: '准备出航', source: 1 },
                 { kind: 'region', name: '南岸', date: '', situation: '潮水上涨', source: 1 },
-            ]);
+            ].filter(row => Object.hasOwn(kinds, row.kind)) });
         }
         if (prompt.split('\n').some(line => line.startsWith('AminOS 剧情核对 v1'))) {
             const { reply, fields } = JSON.parse(prompt.split('\n').find(line => line.startsWith('{"floor":')));
@@ -96,11 +108,19 @@ const ctx = {
                 ({ owner, field, value: kind === 'number' ? '2' : '按依据核对后更新' })) });
             return JSON.stringify({ items: list.map(row => ({ owner: row.owner, data: row.example })) });
         }
+        if (prompt.startsWith('把选定剧情中已发生的事件按先后写成简短编年史。')) {
+            const rows = JSON.parse(prompt.split('\n').at(-1)).选定剧情;
+            return JSON.stringify({ text:rows.map(row => row.text).filter(Boolean).join('\n') });
+        }
+        if (prompt.startsWith('请起草一段简短、明确的中文剧情提醒。')) return JSON.stringify({ text:'核对本楼已经发生的行动，再决定是否采用。' });
+        if (prompt.startsWith('只根据以下面板和摘录推演变化') || prompt.startsWith('独立评估 · 优势、限制及风险')) {
+            return JSON.stringify({ text:'离线示例。请根据已选材料核对人物与当前情况。' });
+        }
         if (prompt.startsWith('只转换原文的文风')) {
             const text = JSON.parse(prompt.split('\n').at(-1)).原文;
-            return JSON.stringify([text + '。', '「' + text + '」', text + '……']);
+            return JSON.stringify({ options:[text + '。', '「' + text + '」', text + '……'] });
         }
-        if (!prompt.includes('草稿') && !prompt.includes('本次参考')) throw Error('本例没有模拟此类生成。');
+        if (!prompt.includes('{"options":[')) throw Error('本例没有模拟此类生成。');
         const material = JSON.parse(prompt.split('\n').at(-1));
         const draft = material.草稿;
         const alternate = ctx.chat[1]?.swipe_id === 1;
@@ -115,7 +135,7 @@ const ctx = {
             t: alternate ? [money + '我看了一眼明天的班次。', '“路上小心，明天见。”', '我转身去问售票员还有没有别的路线。']
                 : [money + '我坐到窗边，向她道谢。', '“下一站到了，我来叫你。”', '我靠着车窗，看站台慢慢退到身后。'],
         };
-        return JSON.stringify(samples[origin].map(s => draft ? draft + ' ' + s : s));
+        return JSON.stringify({ options:samples[origin].map(s => draft ? draft + ' ' + s : s) });
     },
 };
 function response(name, swipes, stamp) {
@@ -343,31 +363,44 @@ async function preparePrompt(type) {
     host.hidden = false;
     host.querySelector('pre').textContent = (additions.join('\n') || '本次没有附加资料。') +
         (excluded.length ? '\n世界书模拟扫描已排除 ' + excluded.join('、') + '。' : '');
-    return true;
+    return { additions };
+}
+function withInline(reply, { additions }) {
+    const instruction = additions.find(text => /<!--AMINOS:[a-f0-9]{32}\n/u.test(text));
+    if (!instruction) return reply;
+    const marker = instruction.match(/<!--AMINOS:[a-f0-9]{32}\n/u)[0];
+    const {fields} = JSON.parse(instruction.split('\n').find(line => line.startsWith('{"fields":')));
+    const count = fields.find(f => f.usage === '允许建议' && f.title.endsWith('行程 · 人数'));
+    const events = count && count.value !== '3' && reply === '行程 · 人数=3'
+        ? [{ quote: reply, reason: '核对新人数', changes: [{ field:count.field, after:'3' }] }] : [];
+    return reply + '\n' + marker + JSON.stringify({ events }) + '\n-->';
 }
 element('advance').onclick = async () => {
-    if (!await preparePrompt('normal')) return;
+    const prepared = await preparePrompt('normal');
+    if (!prepared) return;
     const next = current === 'a' ? ['“车票三十元，我们一起上车吧。”', '“停运了，改天再见吧。”']
         : current === 'j' ? ['行程 · 人数=3', '林岚对我说：“只有我们两个人。”']
         : current === 'b' ? ['她取下那本书，递了过来。', '那本书被夹在两本词典中间。']
             : ['我们赶在涨潮前到了灯塔。', '我们坐上了去小岛的渡船。'];
+    next[0] = withInline(next[0], prepared);
     ctx.chat.push(response('林岚', next, 'step-' + ctx.chat.length));
+    await eventSource.emit('MESSAGE_RECEIVED', ctx.chat.length - 1);
     render();
-    eventSource.emit('MESSAGE_RECEIVED', ctx.chat.length - 1);
     eventSource.emit('GENERATION_ENDED', ctx.chat.length);
 };
 async function appendCandidate(twin) {
     const reply = ctx.chat.at(-1);
     if (!reply?.swipes) return;
-    if (!await preparePrompt('swipe')) return;
+    const prepared = await preparePrompt('swipe');
+    if (!prepared) return;
     const i = reply.swipes.length;
-    reply.swipes.push(twin ? reply.mes : '另一种走向 · ' + (i + 1) + '。林岚想了想，决定再等一会儿。');
+    reply.swipes.push(withInline(twin ? reply.mes : '另一种走向 · ' + (i + 1) + '。林岚想了想，决定再等一会儿。', prepared));
     reply.swipe_info.push(twin ? structuredClone(reply.swipe_info[reply.swipe_id])
         : { send_date: 'regenerated-' + i, extra: {} });
     activate(reply, i);
+    await eventSource.emit('MESSAGE_SWIPED', ctx.chat.length - 1);
+    await eventSource.emit('MESSAGE_RECEIVED', ctx.chat.length - 1, 'swipe');
     render();
-    eventSource.emit('MESSAGE_SWIPED', ctx.chat.length - 1);
-    eventSource.emit('MESSAGE_RECEIVED', ctx.chat.length - 1, 'swipe');
     eventSource.emit('GENERATION_ENDED', ctx.chat.length);
 }
 element('regenerate').onclick = () => appendCandidate(false);

@@ -288,6 +288,18 @@ function mount(root, ctx,{reload:reset=false}={}) {
         const result = add(tests,'pre','','muted','probe-result');
         result.style.whiteSpace='pre-wrap';
     }
+    const requestBlocks = () => [{ type:'request', role:'user', enabled:true, text:'' }];
+    function cleanPresetId() {
+        const plain = config.presets.find(({blocks}) => {
+            const [b] = blocks;
+            return blocks.length === 1 && b.type === 'request' && b.enabled && b.role === 'user' && b.text === '';
+        });
+        if (plain) return plain.id;
+        if (config.presets.length >= 40) throw Error('没有仅含用户要求的预设。请先腾出一个预设名额，再新建连接。');
+        const id = admin.newId();
+        config.presets.push({id,name:'仅本次要求',blocks:requestBlocks()});
+        return id;
+    }
     function profiles() {
         const p = current();
         const list = optionList(config.profiles);
@@ -300,11 +312,13 @@ function mount(root, ctx,{reload:reset=false}={}) {
         });
         const actions = group(picker);
         button(actions, 'new', '新建连接', () => {
+            if (config.profiles.length >= 40) throw Error('已达到 40 个连接上限，请先整理。');
             const item = admin.newProfile();
             item.name = '连接 ' + (config.profiles.length + 1);
-            item.preset = config.presets[0].id;
+            item.preset = cleanPresetId();
             config.profiles.push(item);
             selected = item.id;
+            preset = item.preset;
             dirty(); render();
         });
         const setDefault = button(actions, 'as-default', '设为默认', () => {
@@ -429,7 +443,7 @@ function mount(root, ctx,{reload:reset=false}={}) {
             config.presets.push(item);
             dirty(); render();
         }
-        button(actions, 'preset-new', '新建', () => insert({ name: '新预设', blocks: [{ type:'request', role:'user', enabled:true, text:'' }] }));
+        button(actions, 'preset-new', '新建', () => insert({ name: '新预设', blocks: requestBlocks() }));
         button(actions, 'preset-copy', '复制', () => insert({ ...structuredClone(p), name:p.name + ' 副本' }));
         button(actions, 'preset-delete', '删除', () => {
             if (config.profiles.some(row => row.preset === p.id)) throw Error('该预设仍被连接使用，请先更换。');
@@ -448,7 +462,15 @@ function mount(root, ctx,{reload:reset=false}={}) {
                 check(box, 'enabled-' + i, '启用', b.enabled, v => { b.enabled = v; });
                 if (b.type === 'text') field(box, 'text-' + i, '自定义文字', b.text, v => { b.text = v; }, 'area');
             }
-            select(box, 'role-' + i, '消息角色', [['system','系统'],['user','用户'],['assistant','助手']], b.role, v => { b.role = v; });
+            let hint;
+            select(box, 'role-' + i, '消息角色', [['system','系统'],['user','用户'],['assistant','助手']], b.role, v => {
+                b.role = v;
+                if (hint) hint.hidden = v === 'user';
+            });
+            if (required) {
+                hint = add(box,'p','部分接口要求有用户（user）消息。若请求被拒，可将本次要求改为用户。','muted','request-role-hint');
+                hint.hidden = b.role === 'user';
+            }
             const move = n => {
                 p.blocks.splice(i,1);
                 p.blocks.splice(i+n,0,b);

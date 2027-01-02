@@ -208,6 +208,66 @@ function room(api = 'textgenerationwebui', timeoutMs) {
     return room;
 }
 
+function inlineRoom() {
+    const r = room('openai');
+    r.ctx.chatCompletionSettings = { openai_max_context: 100000, openai_max_tokens: 4096 };
+    r.armed = [];
+    r.scope.armInline = ticket => { r.armed.push(ticket); return true; };
+    r.inline = { text: '核对本楼\n时间为午后三点', covered:[reminder.id], ticket:{ id:1 },
+        async assertActive() {}, check() {} };
+    r.provide = () => ({ reminders:[reminder, { id:'else', title:'天气', text:'雨' }], inline:r.inline });
+    return r;
+}
+
+test('同次生成只加一个系统段，覆盖重复字段而保留其他提醒，不改写已有对话，重复回调不多发', async () => {
+    const r = inlineRoom(), before = structuredClone(r.prompt), data = { prompt:r.prompt };
+    r.start();
+    await r.emit('GENERATE_AFTER_DATA',data,false);
+    await r.emit('GENERATE_AFTER_DATA',data,false);
+    assert.deepEqual(r.armed,[r.inline.ticket]);
+    assert.deepEqual(r.prompt,before);
+    assert.equal(data.prompt.filter(m=>m.content.includes('午后三点')).length,1);
+    assert.deepEqual(data.prompt.at(-3),{ role:'system', content:r.inline.text });
+    assert.equal(data.prompt.at(-4).content,'【天气】\n雨');
+    assert.deepEqual(data.prompt.slice(-2),before.slice(-2));
+    assert.equal(r.messages.at(-1).details.find(d=>d.id==='inline').status,'appended');
+});
+
+test('同次更新太长或无法绑定新回复时，恢复原来独立授权的正文提醒，不登记更新', async () => {
+    for (const mode of ['large','continue','no events','no hook']) {
+        const r = inlineRoom(), data = { prompt:r.prompt }, counted = [];
+        r.ctx.getTokenCountAsync = async text => { counted.push(text); return text.includes('核对本楼') ? 100000 : 100; };
+        if (mode === 'no events') r.scope.canInline = false;
+        if (mode === 'no hook') delete r.scope.armInline;
+        r.start(mode === 'continue' ? mode : 'normal');
+        await r.emit('GENERATE_AFTER_DATA',data,false);
+        assert.deepEqual(r.armed,[]);
+        assert.equal(counted.length, mode==='large' ? 2 : 1, mode);
+        const prompt = JSON.stringify(data.prompt);
+        assert.doesNotMatch(prompt,/核对本楼/);
+        assert.match(prompt,/【时间】.*午后三点/);
+        assert.match(prompt,/【天气】.*雨/);
+        assert.equal(r.messages.at(-1).details.find(d=>d.id==='inline').status,'skipped');
+    }
+});
+
+test('同次提示复查授权、宿主连接和绑定结果，静默请求不能消费标记', async () => {
+    for (const mode of ['quiet','changed','revoked','late','rejected']) {
+        const r = inlineRoom(), data = { prompt:r.prompt };
+        r.ctx.getTokenCountAsync = async () => {
+            if (mode === 'changed') r.ctx.mainApi='kobold';
+            if (mode === 'revoked') r.inline.assertActive=async()=>{throw Error('revoked');};
+            if (mode === 'late') r.inline.check=()=>{throw Error('late');};
+            return 10;
+        };
+        if (mode === 'rejected') r.scope.armInline=()=>false;
+        r.start(mode === 'quiet' ? mode : 'normal');
+        await r.emit('GENERATE_AFTER_DATA',data,false);
+        assert.equal(data.prompt,r.prompt,mode);
+        assert.deepEqual(r.armed,[]);
+    }
+});
+
 test('正式生成只改一次，静默原始请求、取消、试算和重复事件不处理，释放所有监听器', async () => {
     const r = room();
     assert.ok(r.watch.supported);
@@ -406,6 +466,67 @@ test('4K 下按整份候选提示计数，超限不裁聊天、不部分注入�
     await cc.emit('GENERATE_AFTER_DATA', messages, false);
     assert.equal(messages.prompt, cc.prompt);
     assert.match(cc.messages.at(-1).text, /上下文/);
+});
+
+test('10 万上下文按整段提示核算，资料超过 10 万字符也可完整加入，多一个 token 则原文不动', async () => {
+    const note = { id: 'route', title: '行程', text: '甲'.repeat(100001) + '终点' };
+    for (const chat of [false, true]) for (const excess of [0, 1]) {
+        const r = room(chat ? 'openai' : 'textgenerationwebui');
+        const data = { prompt: chat ? r.prompt : '已存在的正文', max_new_tokens: 4096 };
+        const original = data.prompt, before = structuredClone(original);
+        if (chat) r.ctx.chatCompletionSettings = { openai_max_context: 100000, openai_max_tokens: 4096 };
+        else r.ctx.maxContext = 100000;
+        const overhead = chat ? (original.length + 1) * 12 + 32 : 16;
+        const counted = [];
+        r.ctx.getTokenCountAsync = async text => {
+            counted.push(text);
+            return 100000 - 4096 - overhead + excess;
+        };
+        r.provide = () => ({ reminders: [reminder, note] });
+        r.start();
+        await r.emit('GENERATE_AFTER_DATA', data, false);
+        assert.equal(counted.length, 1);
+        assert.ok(counted[0].includes(note.text) && counted[0].includes(reminder.text));
+        assert.ok(counted[0].includes(chat ? original.at(-1).content : original));
+        assert.deepEqual(original, before);
+        if (excess) {
+            assert.equal(data.prompt, original);
+            assert.match(r.messages.at(-1).text, /整组资料未加入/);
+        } else {
+            const complete = chat ? data.prompt.map(m => [m.role, m.name, m.content].filter(Boolean).join('\n')).join('\n\n')
+                : data.prompt;
+            assert.equal(complete, counted[0]);
+            assert.match(r.messages.at(-1).text, /附加 2 项/);
+        }
+        r.watch.dispose();
+    }
+});
+
+test('大段资料的计数失效时整组跳过，不截取、不部分附加、不绕过授权复核', async () => {
+    for (const counter of [undefined, async () => { throw Error(); }, async () => NaN]) {
+        const r = room(), data = { prompt: '保留这句正文' };
+        let verified = 0;
+        r.ctx.maxContext = 100000;
+        r.ctx.getTokenCountAsync = counter;
+        r.provide = () => ({
+            reminders: [reminder, { id: 'trip', title: '行程', text: '长'.repeat(100001) }],
+            assertActive() { verified++; },
+        });
+        r.start();
+        await r.emit('GENERATE_AFTER_DATA', data, false);
+        assert.equal(verified, 1);
+        assert.equal(data.prompt, '保留这句正文');
+        assert.match(r.messages.at(-1).text, /字节保守估算.*整组资料未加入/);
+        r.watch.dispose();
+    }
+});
+
+test('附加和替换仍合计限制 500 项，超过时拒绝整组', () => {
+    const f = fixture();
+    f.reminders = Array.from({ length: 498 }, (_, i) => ({ id: 'row-' + i, title: '字段', text: '字段内容-' + i }));
+    assert.equal(composePrompt(f).appended, 498);
+    f.reminders.push(reminder);
+    assert.throws(() => composePrompt(f));
 });
 
 test('计数器悬挂、失败、无效值、缺配置和复合消息均有界，保守估计不冒充实际计数', async () => {

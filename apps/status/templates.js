@@ -92,7 +92,7 @@ export function preferencesOf(api, notice, active = () => true) {
         }
     }
     let tail = Promise.resolve();
-    const data = { layout: 'cards', folded: [], locked: [], remind: [], templates: [], rules: [], ...settings };
+    const data = { layout: 'cards', generationTheme: 'adaptive', folded: [], locked: [], remind: [], templates: [], rules: [], ...settings };
     let confirmed = structuredClone(data);
     function save(patch) {
         if (failed) return Promise.reject(Error('偏好保存失败，请重新打开后再修改。'));

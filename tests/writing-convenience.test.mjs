@@ -455,6 +455,26 @@ ui('输入框和草稿各自转文风，取消或完成都不消耗已选应用�
     assert.ok(checks > 0);
 });
 
+ui('转文风不使用内容风格，不受其未存编辑影响，仍核对实际使用的文风预设', async t => {
+    const {open, prompts} = fixture(t);
+    const a = await open();
+    a.edit('writing-name','短句');
+    a.edit('writing-prompt','每句简明');
+    await a.click('writing-save');
+    a.edit('content-preset','absurd');
+    a.edit('content-prompt','未保存的情节要求');
+    await a.click('generate');
+    assert.match(a.by('notice').textContent,/保存或放弃/);
+    assert.equal(prompts.length,0);
+    await a.click('restyle');
+    assert.deepEqual(JSON.parse(prompts[0].split('\n').at(-1)),{原文:'原文字句',文风预设:'每句简明'});
+    assert.doesNotMatch(prompts[0],/未保存的情节要求|荒诞幽默/);
+    a.edit('writing-prompt','尚未确认的新文风');
+    await a.click('restyle');
+    assert.match(a.by('notice').textContent,/保存或放弃/);
+    assert.equal(prompts.length,1);
+});
+
 ui('草稿转文风不借用聊天输入，空草稿不调用模型，修改原稿后的迟到结果失效', async t => {
     const {open, ctx, input, prompts} = fixture(t);
     const a = await open();

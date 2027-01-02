@@ -184,32 +184,52 @@ export function difference(before, field) {
         (upper ? ' · ' + upper : '');
 }
 
+// Only for comparing visible paths. Keep the original spelling and stable IDs
+// for display, authorizations and writeback.
+export const pathKey = text => text.normalize('NFKC').replace(/\p{Cf}/gu, '').trim()
+    .replace(/\s+/gu, ' ').replace(/ *· */gu, '·').toLowerCase();
+
 // Resolve updates by identity, never by a display label or a group index.
 function bindings(value, prefs) {
     validate(value);
     if (prefs?.locked != null && (!Array.isArray(prefs.locked) ||
         !prefs.locked.every(id => typeof id === 'string'))) throw Error('字段锁定设置无效，请检查状态偏好。');
     const locked = new Set(prefs?.locked ?? []);
-    const seen = new Set();
-    const table = new Map();
-    function put(field, target, part) {
-        if (seen.has(target.id)) throw Error('状态字段标识有歧义，无法联动。');
-        seen.add(target.id);
-        if (locked.has(field.id)) return;
-        table.set(target.id, { field, target, part });
+    const groups = new Map(), paths = new Map(), table = new Map();
+    function count(map, name) {
+        const key = pathKey(name);
+        map.set(key, (map.get(key) ?? 0) + 1);
+        return key;
     }
-    for (const group of value.groups) {
-        for (const field of group.fields) {
+    // A locked namesake still makes a plain-text assignment ambiguous.
+    // Count both field names and the actual paths exposed by progress bars.
+    for (const [i, group] of value.groups.entries()) {
+        const person = count(groups, group.title);
+        for (const [j, field] of group.fields.entries()) {
             const { id, type } = field, title = group.title + ' · ' + field.name;
+            const base = count(paths, title);
+            function put(target, part) {
+                if (table.has(target.id)) throw Error('状态字段标识有歧义，无法联动。');
+                const path = part ? count(paths, target.title) : base;
+                table.set(target.id, { field, target, part, person, base, path, i, j });
+            }
             if (type === 'progress') {
                 for (const part of ['current', 'max']) {
-                    put(field, { id: id + '.' + part, title: title + (part === 'max' ? ' · 上限' : ' · 当前'),
+                    put({ id: id + '.' + part, title: title + (part === 'max' ? ' · 上限' : ' · 当前'),
                         value: field.value[part], kind: 'number', hint: '当前值不能小于零或超过上限，上限须大于零。' }, part);
                 }
             } else if (type === 'list') {
-                put(field, { id, title, kind: 'text', value: JSON.stringify(field.value),
+                put({ id, title, kind: 'text', value: JSON.stringify(field.value),
                     hint: '请填写 JSON 字符串数组，每个元素一行内容，如 ["钥匙","票"]。' });
-            } else put(field, { id, title, kind: type, value: String(field.value) });
+            } else put({ id, title, kind: type, value: String(field.value) });
+        }
+    }
+    for (const [id, { field, target, person, base, path, i, j }] of table) {
+        if (locked.has(field.id)) {
+            table.delete(id);
+        } else if (groups.get(person) > 1 || paths.get(base) > 1 || paths.get(path) > 1) {
+            target.manualOnly = true;
+            target.title += '（同名，需人工核对第 ' + (i + 1) + ' 组第 ' + (j + 1) + ' 项）';
         }
     }
     return table;

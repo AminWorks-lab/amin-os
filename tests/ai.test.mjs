@@ -30,13 +30,13 @@ function fixture(mode = 'current') {
     return f;
 }
 
-test('未配置保留当前酒馆的确认、限长、状态验证和取消语义', async () => {
+test('未配置保留当前酒馆的确认、非空检查、状态验证和取消语义', async () => {
     const f = fixture();
     f.config = null;
     f.ctx.generateRaw = async request => { f.calls.push(request); return '完成'; };
     assert.equal(f.ai.canGenerate(),true);
     assert.equal(f.ai.admin,undefined);
-    await assert.rejects(f.ai.generate('x'.repeat(80001)),{code:'PROMPT_SIZE'});
+    await assert.rejects(f.ai.generate('  \n '),{code:'PROMPT_SIZE'});
     await assert.rejects(f.ai.generate('取消',{signal:AbortSignal.abort()}),{code:'EXPIRED'});
     f.onConfirm = () => false;
     await assert.rejects(f.ai.generate('甲'),{code:'DECLINED'});
@@ -48,6 +48,10 @@ test('未配置保留当前酒馆的确认、限长、状态验证和取消语�
     assert.equal(verified,2);
     assert.equal(f.previews.at(-1).preview,'丙');
     assert.deepEqual(f.calls,[{prompt:'丙',responseLength:1400}]);
+    const long = '长'.repeat(100001);
+    assert.equal(await f.ai.generate(long),'完成');
+    assert.equal(f.calls.at(-1).prompt,long);
+    assert.equal(f.previews.at(-1).preview,long);
 });
 
 test('静默预设只在宿主支持时使用，展示可能附加的信息，不挤占正文生成',async()=>{

@@ -232,11 +232,11 @@ export function presetEditor(ui, options, quick, preferences, signal, changed) {
             writing.select(settings.writingId, false);
             content.select(settings.contentId, false);
         },
-        verify() {
+        verify({styleOnly = false} = {}) {
             if (busy) throw Error('预设正在保存，请稍后再试。');
-            if (preferences && ((writing.id() && writing.id() !== 'sample') || content.id()) && preferences.read().version !== version)
+            if (preferences && ((writing.id() && writing.id() !== 'sample') || (!styleOnly && content.id())) && preferences.read().version !== version)
                 throw Error('预设已在别处修改，请在创作设置里点“载入本聊天设置”核对。');
-            return { writing: writing.checked(), content: content.checked() };
+            return { writing: writing.checked(), content: styleOnly ? '' : content.checked() };
         },
         busy: () => busy,
     };

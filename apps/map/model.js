@@ -312,7 +312,9 @@ export function applyTarget(value,edit) {
 
 export function generationSpec(value=empty()) {
     return {
-        description:'新增一张独立地图。只填写有依据的 1 至 12 个地点，x 向东、y 向南，取不重复的小整数坐标。道路必须用地点名称，未知距离填 null，没有明确道路时 edges 留空数组。',
+        description:'只新增独立地图，不改已有地图或当前位置。图名不能与已有地图重名。区分人物和地点、不同场景和同名地点。默认只提取有依据的地理事实；用户明确要求创作时仅在指定范围内补写。没有可画的地点就跳过地图。' +
+            '按示例填写 name、nodes、edges，不加编号。地点 1 至 12 个，图名、地点名、类型均为 1 至 80 字符单行文字，地点名图内唯一，description 为字符串，不详用空字符串。x 向东、y 向南，取 −999 到 999 且不重叠的整数坐标。' +
+            '道路最多 40 条，from 和 to 逐字引用本图不同地点名，每对地点限一条，oneWay 为布尔值，km 为正数或 null，路名和类型未知用空字符串，没有明确道路时 edges 留空数组。',
         example:{name:'小镇',nodes:[
             {name:'车站',type:'建筑',x:0,y:0,description:'站台'},
             {name:'渡口',type:'港口',x:2,y:0,description:'码头'},

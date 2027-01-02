@@ -95,7 +95,7 @@ test('single-book lookup and id recheck bypass unrelated broken and oversized bo
         readPreviewWorld(name) {
             calls.push(name);
             if (name === '0') throw Error();
-            if (name === '1') return { entries: [{ uid: 0, content: 'x'.repeat(100001) }] };
+            if (name === '1') return { entries: [{ uid: 0, content: 'x'.repeat(2_000_001) }] };
             return { entries: [{ uid: 0, content: '小书' }] };
         },
     };

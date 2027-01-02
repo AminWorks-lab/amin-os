@@ -83,6 +83,7 @@ export function readDesktop(source, items) {
         floorSaves: value.floorSaves !== false,
         deferSetup: value.deferSetup === true,
         floorMode: value.floorMode === 'window' ? 'window' : 'inline',
+        floorPanelMode: value.floorPanelMode === 'multiple' ? 'multiple' : 'single',
         floorWindows: value.floorMode !== 'window', floorOrder: unique(value.floorOrder),
         quickActions: quickPreferences(value.quickActions),
         order, pins: unique(value.pins), tiles, overrides, live: liveSelection(value.live, items),

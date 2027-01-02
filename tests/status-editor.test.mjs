@@ -420,23 +420,28 @@ test('正文全选确认期间改变范围或关页，旧确认不扩权，新�
     assert.deepEqual(preferences.read().value.remind, ['field-id']);
 });
 
-test('状态正文和手动请求分别检查预算，超额不静默截断、不发送也不消耗授权', async () => {
-    let calls = 0;
+test('状态正文分享和独立请求分开，10 万字符以上仍按选材原样交给各自连接', async () => {
+    const calls = [];
     const preferences = preferenceStore();
-    const v = view(sample('text', '文'.repeat(100001)), { preferences, host: { generate() { calls++; } } });
-    v.fill('share-0-0', true);
+    const v = view(sample('text', '文'.repeat(100001)), { preferences, host: {
+        generate(text) { calls.push(text); return '{"edits":[]}'; },
+    } });
     assert.equal(v.el('share-0-0').checked, false);
-    assert.equal(preferences.read().value, null);
+    v.fill('share-0-0', true);
+    await settled();
+    assert.equal(v.el('share-0-0').checked, true);
+    assert.deepEqual(preferences.read().value.remind, ['field-id']);
     v.fill('instructions', '核对状态');
     v.click('all');
     v.click('prompt');
     await settled();
-    assert.match(v.el('budget').textContent, /80000 字符/u);
-    assert.ok(v.el('prompt-text').value.length > 100000);
+    assert.match(v.el('budget').textContent, /单独计算上下文/u);
+    const approved = v.el('prompt-text').value;
+    assert.ok(approved.length > 100000);
     v.click('generate');
     await settled();
-    assert.match(v.notices.at(-1), /未发送/u);
-    assert.equal(calls, 0);
+    assert.deepEqual(calls, [approved]);
+    assert.deepEqual(preferences.read().value.remind, ['field-id']);
     v.dispose();
 });
 

@@ -1,5 +1,6 @@
 import { ensure, uniqueId, failure } from '../core/guard.js';
 import { bindCompletion } from './completion.js';
+import { armReply, sameReply, separateReply } from './inline-reply.js';
 
 const pendingProfiles = new WeakMap();
 const profileKey = 'aminPlatformProfileV1';
@@ -79,7 +80,7 @@ export function watchTavern(getContext, onScope, { interval = 350, beforeRegener
         // for an unrelated setting. Compare the durable key and live chat.
         return live?.key === ticket.key && live.messages === ticket.messages;
     }
-    function accept(expected, reason, completed = false) {
+    function accept(expected, reason, completed = false, inlineResult) {
         if (disposed) return;
         const selected = describeChat(getContext(), expected);
         if (!selected) {
@@ -129,6 +130,14 @@ export function watchTavern(getContext, onScope, { interval = 350, beforeRegener
         };
         onScope({ key: ticket.key, chatLoad: ticket.chatLoad, accountKey: JSON.stringify(ticket.user), label: ticket.label, assertActive, ensureProfile, reason, generating, completed,
             ...(completed ? { assertCompleted: bindCompletion(() => { assertActive(); return ticket.messages; }) } : {}),
+            ...(completed && inlineResult ? { inlineResult } : {}),
+            canInline: !!(attempt && events.MESSAGE_RECEIVED && events.GENERATION_ENDED && events.GENERATION_STOPPED),
+            armInline(value) {
+                try {
+                    return generating && !!events.MESSAGE_RECEIVED && !!events.GENERATION_ENDED &&
+                        !!events.GENERATION_STOPPED && matches(ticket) && armReply(attempt, value);
+                } catch { return false; }
+            },
             observeSelection(verify) {
                 assertActive();
                 ticket.probes.add(verify);
@@ -152,31 +161,43 @@ export function watchTavern(getContext, onScope, { interval = 350, beforeRegener
     }
     on('CHAT_CHANGED', id => accept(id, 'chat'));
     on('APP_READY', () => { if (!current) accept(undefined, 'startup'); });
-    const renew = (reason, completed = false) => {
+    const renew = (reason, completed = false, inlineResult) => {
         if (current && !matches(current)) clear();
-        if (current) accept(current.chat, reason, completed);
+        if (current) accept(current.chat, reason, completed, inlineResult);
     };
     const streamFinished = processor => processor?.isFinished === true &&
         processor.isStopped === false && processor.abortController?.signal?.aborted === false;
+    const validStream = () => !attempt.stream || (attempt.stream === getContext()?.streamingProcessor &&
+        streamFinished(attempt.stream) && current?.messages.at(-1) === attempt.tail && Date.now() - attempt.ended <= 5000);
     function complete(stopped) {
-        const last = current?.messages.at(-1), stream = attempt?.stream;
+        const last = current?.messages.at(-1);
         const confirmed = !!(attempt && !stopped && !attempt.options?.signal?.aborted &&
             current?.key === attempt.key && current.messages === attempt.chat && last && attempt.received === last &&
             nonempty(last.mes) && last.mes === attempt.text && (last.swipe_id ?? 0) === attempt.candidate && (last !== attempt.last ||
             last.mes !== attempt.previous && !attempt.known.includes(last.mes)) &&
-            (!stream || stream === getContext()?.streamingProcessor && streamFinished(stream) &&
-                last === attempt.tail && Date.now() - attempt.ended <= 5000));
+            validStream() && (!attempt.inline?.output || sameReply(attempt, last)));
+        const inline = attempt?.inline;
         attempt = null;
         generating = false;
-        renew('message', confirmed);
+        renew('message', confirmed, confirmed && inline ? { ticket: inline.ticket, output: inline.output } : undefined);
     }
     for (const name of ['MESSAGE_SWIPED', 'MESSAGE_SWIPE_DELETED', 'MESSAGE_DELETED', 'MESSAGE_EDITED',
-        'MESSAGE_UPDATED', 'MESSAGE_SENT', 'MESSAGE_RECEIVED']) on(name, index => {
+        'MESSAGE_UPDATED', 'MESSAGE_SENT', 'MESSAGE_RECEIVED']) on(name, (index, receivedType) => {
         if (attempt?.stream && name !== 'MESSAGE_RECEIVED') attempt = null;
+        if (attempt?.inline && (['MESSAGE_DELETED', 'MESSAGE_UPDATED', 'MESSAGE_SENT'].includes(name) ||
+            (name === 'MESSAGE_SWIPED' && (attempt.type !== 'swipe' || Number(index) !== attempt.inline.index)) ||
+            (name === 'MESSAGE_RECEIVED' && attempt.received))) attempt = null;
         if (attempt && name === 'MESSAGE_RECEIVED') {
             const chat = current?.messages;
             const row = chat?.[index];
             if (row && Number(index) === chat.length - 1 && !row.is_user && !row.is_system) {
+                if (attempt.inline) {
+                    try {
+                        const stream = getContext()?.streamingProcessor;
+                        if (!attempt.options?.signal?.aborted && matches(current) && validStream() &&
+                            (!stream || streamFinished(stream))) separateReply(attempt, row, Number(index), receivedType);
+                    } catch { /* Native messages and malformed replies remain usable. */ }
+                }
                 attempt.received = row;
                 attempt.text = row.mes;
                 attempt.candidate = row.swipe_id ?? 0;
@@ -187,7 +208,11 @@ export function watchTavern(getContext, onScope, { interval = 350, beforeRegener
         renew('message');
     });
     on('GENERATION_STARTED', (type, options, dryRun) => {
-        if (!current || dryRun || type === 'quiet') return;
+        if (!current || dryRun) return;
+        if (type === 'quiet') {
+            if (attempt?.inline) attempt = null;
+            return;
+        }
         const last = current.messages.at(-1);
         if (!generating && dryRun === false && ['regenerate', 'swipe'].includes(type) &&
             !options?.signal?.aborted && !options?.quiet_prompt && !options?.quietToLoud && !options?.quietImage &&
@@ -198,7 +223,7 @@ export function watchTavern(getContext, onScope, { interval = 350, beforeRegener
         }
         attempt = !generating && dryRun === false && ['normal', 'regenerate', 'swipe'].includes(type) &&
             !options?.quiet_prompt && !options?.quietToLoud && !options?.quietImage
-            ? { chat: current.messages, key: current.key, last, previous: last?.mes, options,
+            ? { chat: current.messages, key: current.key, type, last, previous: last?.mes, options,
                 known: [...(Array.isArray(last?.swipes) ? last.swipes : [])] } : null;
         generating = true;
         renew('message');

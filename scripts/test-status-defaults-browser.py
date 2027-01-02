@@ -122,6 +122,10 @@ def exercise(page, capture):
     expect(status('mode')).to_have_value('update')
     for i in range(4):
         expect(status('source-' + str(i))).to_be_checked()
+    expect(status('include-settings')).not_to_be_checked()
+    expect(status('include-latest')).to_be_checked()
+    assert '随身携带纸笔' not in preview()
+    status('include-settings').check()
     for key in ('character','persona','book'):
         status('default-' + key + '-0').uncheck()
     status('instructions').fill('按我这一条要求更新。')

@@ -191,7 +191,7 @@ export function applyTarget(value, edit,prefs) {
 
 export function generationSpec() {
     return {
-        description:'新增一份信息草稿。kind 为 person、thing 或 world。fields 每项仅含 label 与 value。',
+        description:'每份草稿只写一个明确对象。kind 为 person、thing 或 world，name 为该对象名（1 至 120 字）。fields 为 1 至 120 项，每项仅含非空字符串 label（最多 120 字）和 value（最多 6000 字）。卡内多人分开，不能把所有属性归给用户或卡名。无可整理内容时跳过该对象，不照抄示例。',
         example:{kind:'thing',name:'灯塔',fields:[{label:'位置',value:'码头'}]},
     };
 }

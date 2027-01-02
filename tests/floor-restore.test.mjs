@@ -1,12 +1,23 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createFloors } from '../host/floors.js';
+import { readDesktop } from '../ui/home.js';
 
 // Match the writing editor's optional DOM test environment. No host or browser profile.
 const dom=await import('jsdom').catch(error=>{
     if (error.code!=='ERR_MODULE_NOT_FOUND') throw error;
 });
 const ui=dom ? test : test.skip;
+const visible=f=>f.rows.flatMap((row,i)=>[...row.querySelectorAll('.amin-floor-window:not([hidden])')]
+    .map(host=>i+'/'+host.dataset.floorWindow));
+
+test('面板偏好 · 无设置和未知值默认整聊单开，桌面读写保留显式多开及主窗选项',()=>{
+    assert.equal(readDesktop({},[]).floorPanelMode,'single');
+    assert.equal(readDesktop({floorWindows:true,floorPanelMode:'invalid'},[]).floorPanelMode,'single');
+    const saved=readDesktop({floorPanelMode:'multiple',floorMode:'window'},[]);
+    assert.equal(readDesktop(saved,[]).floorPanelMode,'multiple');
+    assert.equal(saved.floorWindows,false);
+});
 
 function setup(t, hooks={}) {
     const {window}=new dom.JSDOM('<main id="chat"></main>');
@@ -98,6 +109,8 @@ ui('从桌面定位到楼内 · 复用展开、折叠、收起和更多里的面
 
 ui('批量收展只作用于本楼已打开面板，更多里点选调序不重挂或启动应用',async t=>{
     const f=setup(t);
+    f.prefs.floorPanelMode='multiple';
+    f.refresh();
     await f.key('writing',0).onclick();
     await f.key('writing').onclick();
     await f.key('reading').onclick();
@@ -126,6 +139,104 @@ ui('批量收展只作用于本楼已打开面板，更多里点选调序不重�
     assert.deepEqual(f.closed,[]);
     f.tool('reading','close').click();
     assert.equal(panels(),null);
+});
+
+ui('默认单开 · 不同楼之间互斥，桌面定位复用原面板，保留输入、独立尺寸和原桌面入口',async t=>{
+    const f=setup(t);
+    await f.key('writing',0).onclick();
+    const first=f.pane('writing',0), draft=first.shadowRoot.querySelector('textarea');
+    draft.value='旧楼输入';
+    f.tool('writing','width',0).click();
+    await f.key('writing').onclick();
+    assert.deepEqual(visible(f),['1/amin.writing']);
+    assert.equal(f.key('writing',0).getAttribute('aria-expanded'),'false');
+    assert.ok(first.hidden && first.parentNode.hidden);
+    await f.key('reading').onclick();
+    assert.deepEqual(visible(f),['1/amin.reading']);
+    assert.equal(f.rows[1].querySelector('[data-testid="floor-panels"]'),null);
+    await f.key('writing',0).onclick();
+    assert.deepEqual(visible(f),['0/amin.writing']);
+    assert.equal(f.pane('writing',0),first);
+    assert.equal(draft.value,'旧楼输入');
+    assert.equal(first.shadowRoot.querySelector('.inline-pane').style.width,'75%');
+    f.tool('writing','desktop',0).click();
+    assert.deepEqual(f.desktop,[['amin.writing']]);
+    assert.deepEqual(visible(f),['0/amin.writing']);
+    assert.equal(await f.floors.openLatest('amin.writing'),true);
+    assert.deepEqual(visible(f),['1/amin.writing']);
+    assert.equal(f.mounted.length,3);
+    assert.deepEqual(f.closed,[]);
+});
+
+ui('多开 · 等待确认的面板按点击次序插入，再开排到末尾，改回单开保留最后一次定位',async t=>{
+    const gate=Promise.withResolvers();
+    const f=setup(t,{beforeSingle:async id=>id==='amin.reading'?gate.promise:true});
+    f.prefs.floorPanelMode='multiple';
+    f.refresh();
+    const opening=f.key('reading').onclick();
+    await f.key('writing').onclick();
+    const input=f.pane('writing').shadowRoot.querySelector('textarea');
+    input.value='保留输入';
+    gate.resolve(true);
+    await opening;
+    assert.deepEqual(visible(f),['1/amin.reading','1/amin.writing']);
+    await f.key('reading').onclick();
+    await f.key('reading').onclick();
+    assert.deepEqual(visible(f),['1/amin.writing','1/amin.reading']);
+    assert.equal(await f.floors.openLatest('amin.status'),true);
+    assert.equal(await f.floors.openLatest('amin.writing'),true);
+    assert.deepEqual(visible(f),['1/amin.writing','1/amin.reading','1/amin.status']);
+    const batch=f.rows[1].querySelector('[data-testid="floor-panels"]');
+    assert.ok(batch);
+    f.prefs.floorPanelMode='single';
+    f.refresh();
+    assert.deepEqual(visible(f),['1/amin.writing']);
+    assert.equal(batch.isConnected,false);
+    batch.click();
+    assert.deepEqual(visible(f),['1/amin.writing']);
+    f.prefs.floorPanelMode='multiple';
+    f.refresh();
+    assert.deepEqual(visible(f),['1/amin.writing']);
+    assert.equal(input.value,'保留输入');
+    assert.equal(input.isConnected,true);
+    assert.deepEqual(f.closed,[]);
+});
+
+ui('单开 · 异步挂载失败、再次点击取消和迟到完成都不抢走当前面板',async t=>{
+    const slow=Promise.withResolvers(), cancel=Promise.withResolvers();
+    let writing=0;
+    const f=setup(t,{mount:id=>{
+        if (id==='amin.status') throw Error('暂时无法加载');
+        if (id==='amin.writing') return ++writing===1?cancel.promise:slow.promise;
+    }});
+    await f.key('reading').onclick();
+    await assert.rejects(f.floors.openLatest('amin.status'),/暂时无法加载/);
+    assert.deepEqual(visible(f),['1/amin.reading']);
+    const pending=f.key('writing',0).onclick();
+    assert.deepEqual(visible(f),['1/amin.reading']);
+    await f.key('writing',0).onclick();
+    cancel.resolve();
+    await pending;
+    assert.equal(f.pane('writing',0),null);
+    const delayed=f.key('writing',0).onclick();
+    assert.equal(await f.floors.openLatest('amin.reading'),true);
+    slow.resolve();
+    await delayed;
+    assert.deepEqual(visible(f),['1/amin.reading']);
+    await f.key('writing',0).onclick();
+    assert.deepEqual(visible(f),['0/amin.writing']);
+});
+
+ui('单窗应用跨楼 · 新实例挂载失败不释放已确认切换的旧面板',async t=>{
+    let calls=0;
+    const f=setup(t,{confirm:()=>true,mount:()=>{if (++calls>1)throw Error('加载失败');}});
+    await f.key('reading',0).onclick();
+    const old=f.pane('reading',0);
+    await assert.rejects(f.floors.openLatest('amin.reading'),/加载失败/);
+    assert.equal(old.isConnected,true);
+    assert.deepEqual(visible(f),['0/amin.reading']);
+    assert.equal(f.floors.getSingle('amin.reading').host,old);
+    assert.deepEqual(f.closed,[]);
 });
 
 ui('仅最新楼 · 保留同聊仍有效的旧楼输入，关闭最后一个面板后移除旧楼工具栏',async t=>{

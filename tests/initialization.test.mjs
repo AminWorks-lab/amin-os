@@ -100,26 +100,23 @@ test('preview does not generate, keeps explicit selection private and accounts f
     assert.doesNotMatch(prompt,/手表|persona-id/);
     assert.equal(state.prompts.length,0);
     const detail=get('budget').textContent;
-    assert.ok(detail.includes(prompt.length+' / 80000'));
+    assert.ok(detail.includes(prompt.length+' 字符'));
     assert.equal(detail.split('\n')[1].split(' · ').reduce((n,part)=>n+Number(part.split(' ')[1]),0),prompt.length);
     assert.deepEqual(state.lookups.at(-1),['persona',['persona-id']]);
     await click('generate');
     assert.deepEqual(state.prompts,[prompt]);
 });
 
-test('oversize preview keeps full text with advice and refuses generation until reduced',async()=>{
+test('long generation passes the full preview to the connection with no local character cap',async()=>{
     const {click,check,get,state}=fixture();
     await click('open');
     check('amin.scene');
-    get('instruction').value='长'.repeat(80000)+'最后';
+    get('instruction').value='长'.repeat(100001)+'最后';
     await click('preview');
-    assert.match(get('budget').textContent,/超出.*分批/);
+    assert.match(get('budget').textContent,/按连接上下文/);
     assert.match(get('prompt').value,/最后/);
     await click('generate');
-    assert.equal(state.prompts.length,0);
-    get('instruction').value='精简';
-    await click('generate');
-    assert.equal(state.prompts.length,1);
+    assert.deepEqual(state.prompts,[get('prompt').value]);
 });
 
 test('paste through real batch rejects unknown owners, keeps edits on cancellation and never sends',async()=>{

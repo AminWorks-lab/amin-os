@@ -271,8 +271,8 @@ export function importFile(v,raw,newId) {
 
 export function generationSpec(){
     return {
-        description:'新增一条任务、线索、事实、伏笔或编年史。kind 只能为 task、clue、fact、hook 或 chronicle。只依据选定剧情。',
-        example:{kind:'chronicle',title:'抵达车站',body:'一行人来到车站。',time:''}
+        description:'仅按选定剧情新增一条档案。kind 取 task（明确任务）、clue（线索）、fact（事实）、hook（伏笔）或 chronicle（已发生事件的编年史待审稿）。title 为 160 字内的非空单行标题，body 为 12000 字内的非空正文，time 为 160 字内的剧情时间，未知写空字符串。区分同卡多人和消息署名，传闻、计划与猜测不得当成既成事实。不返回来源、奖励、进度、权限或确认状态。',
+        example:{kind:'chronicle',title:'示例标题',body:'示例事件正文',time:''}
     };
 }
 export function applyGeneration(value,data,{id,source,mode='add',targetId}={}){

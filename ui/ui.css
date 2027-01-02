@@ -279,6 +279,16 @@ details + details { border-top: 1px solid var(--line); }
 }
 .status-home .status-group:not(.status-profile) > .stack { gap: 0; }
 .status-generator > .stack:empty { display:none; }
+.status-generator .status-presets { gap:6px; }
+.status-preset-row { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:10px; }
+.status-preset-row .field { gap:4px; }
+.status-preset-row select { padding-inline:6px; }
+.status-roster .row, .status-targets { max-height:10rem; overflow:auto; }
+.status-roster button, .status-targets .check { max-width:100%; overflow-wrap:anywhere; }
+.status-targets .check { padding-block:5px; }
+@container (max-width: 240px) {
+    .status-preset-row { grid-template-columns:minmax(0, 1fr); }
+}
 .status-generator .status-materials, .status-generator .status-materials .stack { gap: 4px; }
 .status-materials .status-material-list > .stack, .status-book-list > .stack { border-top: 1px solid var(--line); }
 .status-material-list > .stack:not(.status-book-list) > .row > label.check { flex: 1 1 120px; }

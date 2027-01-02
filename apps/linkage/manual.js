@@ -1,4 +1,4 @@
-import { actions } from './analysis.js';
+import { actions, validLimit } from './analysis.js';
 import { sources } from './selection.js';
 import { worldPicker } from './books.js';
 
@@ -78,10 +78,10 @@ export function manualOptions(parent, ui, { fields, host, check, initial, change
     };
     const scene = flag(panel,'scene','按已选当前场景筛选只读字段',old.scene === true);
     const budget = flag(panel,'limit-enabled','限制手动核对提示字符数',old.budget === true);
-    const limit = add(add(panel,'label','字符上限（1000 至 78000）','field'),'input',undefined,'','limit');
+    const limit = add(add(panel,'label','字符上限（1000 至 1000000）','field'),'input',undefined,'','limit');
     limit.type='number';
     limit.min='1000';
-    limit.max='78000';
+    limit.max='1000000';
     limit.value=String(old.limit ?? 24000);
     limit.disabled = !budget.checked;
     budget.onchange = () => { limit.disabled = !budget.checked; changed(); };
@@ -101,7 +101,8 @@ export function manualOptions(parent, ui, { fields, host, check, initial, change
     function options() {
         return {
             origin:origin.value, action:action.value, position:position.value, delivery:delivery.value,
-            scene:scene.checked, budget:budget.checked, limit:Number(limit.value),
+            scene:scene.checked, budget:budget.checked,
+            limit:!budget.checked && !validLimit(Number(limit.value)) ? 24000 : Number(limit.value),
             via:Object.fromEntries([...owners].filter(([,item])=>item.via.value !== 'inherit').map(([id,item])=>[id,item.via.value])),
             pinned:[...pins].filter(([,toggle])=>toggle.checked).map(([id])=>id),
         };
@@ -121,7 +122,7 @@ export function manualOptions(parent, ui, { fields, host, check, initial, change
             add(results,'div',text,row.keep ? '' : 'muted');
         }
         stats.textContent = '显示 ' + shown + '/' + plan.report.length + ' 项。核对资料和规则共 ' +
-            plan.total + '/' + plan.cap + ' 字符，含本楼、规则及格式 ' + plan.overhead +
+            plan.total + (plan.cap === null ? ' 字符（按连接上下文）' : '/' + plan.cap + ' 字符') + '，含本楼、规则及格式 ' + plan.overhead +
             ' 字符。按序列化后的字符计数，不是模型 token，不包含预设自带文字。' + plan.issues.join(' ');
     }
     details.ontoggle = state.onchange = query.oninput = changed;

@@ -56,13 +56,21 @@ test('catalogue includes unselected files, attached books and card data without 
     assert.deepEqual(calls, ['卡内', '书']);
 });
 
+test('book reader preserves a 120k entry through its last character', async () => {
+    const content = '原'.repeat(119999) + '尾';
+    const api = library({ aminPreview: true, chatMetadata: { world_info: 'W' },
+        readPreviewWorld: () => ({ entries: [{ uid: 0, content }] }) });
+    const { rows } = await api.read(file('W'));
+    assert.equal(rows[0].text, content);
+});
+
 test('ids survive reorder, ambiguous or unsafe rows stay visible but unavailable, long text is not clipped', async () => {
     const entries = [
         { uid: 0, key: ['', '<img>', '风'], content: 'data: 恢复体力', disabled: true },
         { keys: ['石'], content: '石化', enabled: false },
         { name: '水', content: '一' }, { comment: '水', content: '二' },
         { uid: 2, content: '三' }, { id: '2', content: '四' },
-        { content: '无名' }, { uid: 3, content: '<script>' }, { uid: 4, content: 'x'.repeat(100001) },
+        { content: '无名' }, { uid: 3, content: '<script>' }, { uid: 4, content: 'x'.repeat(2_000_001) },
         { uid: 5, content: 'data:text/html,hello' }, { uid: 6, content: '' },
     ];
     const api = library({ aminPreview: true, chatMetadata: { world_info: 'W' }, readPreviewWorld: () => ({ entries }) });

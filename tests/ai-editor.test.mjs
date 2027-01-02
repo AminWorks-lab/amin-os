@@ -50,6 +50,47 @@ function fixture(key) {
         change(id,v){const e=get(id);e.value=v;(e.oninput??e.onchange)();},
     };
 }
+test('新建连接只复用纯净用户要求，原预设不变，可明确改选',async()=>{
+    const f=fixture('新建连接隔离');
+    await f.click('presets');
+    await f.click('block-add');
+    f.change('text-1','旧连接专用文字');
+    await f.click('save');
+    const original=f.store.read().value;
+    await f.click('profiles');
+    await f.click('new');
+    const clean=f.get('use-preset').value;
+    assert.notEqual(clean,original.presets[0].id);
+    await f.click('new');
+    assert.equal(f.get('use-preset').value,clean);
+    f.change('use-preset',original.presets[0].id);
+    await f.click('save');
+    const {profiles,presets}=f.store.read().value;
+    assert.deepEqual(profiles[0],original.profiles[0]);
+    assert.deepEqual(profiles.map(p=>p.preset),[original.presets[0].id,clean,original.presets[0].id]);
+    assert.equal(presets.length,2);
+    assert.deepEqual(presets[0],original.presets[0]);
+    assert.deepEqual(presets[1].blocks,[{type:'request',role:'user',enabled:true,text:''}]);
+    f.close();
+});
+test('非用户角色实时提示但可保存，新连接不继承该角色',async()=>{
+    const f=fixture('预设角色');
+    await f.click('presets');
+    const hint=f.get('request-role-hint');
+    for(const role of ['assistant','user','system']){
+        f.change('role-0',role);
+        assert.equal(hint.hidden,role==='user');
+    }
+    await f.click('save');
+    assert.equal(f.get('request-role-hint').hidden,false);
+    assert.equal(f.store.read().value.presets[0].blocks[0].role,'system');
+    await f.click('profiles');
+    await f.click('new');
+    await f.click('presets');
+    assert.equal(f.get('role-0').value,'user');
+    assert.equal(f.get('request-role-hint').hidden,true);
+    f.close();
+});
 test('窗口从新建连接、设置本页密钥、拉取模型到分配应用，全程不把凭据交给存储',async()=>{
     const f=fixture('界面甲');
     await f.click('new');

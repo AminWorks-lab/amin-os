@@ -1,6 +1,6 @@
 import { checkLive, connect, ensure, uniqueId, untilAborted } from '../core/guard.js';
 import { characterLore, enabledWorlds } from './book-index.js';
-import { plainSource, readBoundBook } from './sources.js';
+import { plainSource, readBoundBook, sourceTextLimit } from './sources.js';
 import { createScanControl } from './world-scan.js';
 import { supportsWorldScan } from './prompts.js';
 
@@ -81,7 +81,7 @@ function libraryRows(item, table) {
         if (!uid && (raw !== undefined || !title)) problem = '缺少可识别的编号或标题';
         else if (title.length > 512 || row.comment?.length > 512 || (!comment && row.name?.length > 512)) problem = '标题超过 512 字符';
         else if (typeof row.content !== 'string' || !row.content.trim()) problem = '正文为空';
-        else if (row.content.length > 100000) problem = '正文超过 10 万字符';
+        else if (row.content.length > sourceTextLimit) problem = '正文超过 200 万字符';
         else if (!plainSource(row.content) || !plainSource(source) || (uid && !plainSource(uid))) problem = '包含不支持的代码、命令或媒体';
         const id = uid || (raw === undefined && title) ? JSON.stringify([...origin, ...(uid ? ['id', uid] : ['title', title])]) : '';
         const entry = {

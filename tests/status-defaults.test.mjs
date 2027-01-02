@@ -98,10 +98,16 @@ check('已存字段只预选未锁定项，切页、取消整组、重读目录�
     assert.equal(h.get('mode').value,'update');
     assert.ok(h.get('source-0').checked);
     assert.ok(h.get('source-1').disabled && !h.get('source-1').checked);
+    assert.equal(h.get('include-settings').checked,false);
+    assert.equal(h.get('default-character-0'),null);
     const text = await h.prompt();
     assert.match(text,/余款/u);
-    assert.doesNotMatch(text,/锁定内容|不自动附加聊天/u);
+    assert.match(text,/不自动附加聊天/u);
+    assert.doesNotMatch(text,/锁定内容|纸笔与香料|人物简介|主书|用户甲|角色甲/u);
+    assert.deepEqual(h.reads,[]);
     await h.click('none');
+    await h.click('include-settings');
+    assert.ok(h.get('default-persona-0').checked);
     await h.click('default-persona-0');
     await h.click('tab-settings');
     await h.click('tab-generate');
@@ -189,8 +195,8 @@ check('书籍读取中取消、改选或关闭窗口，迟到结果不发送、�
     }
 });
 
-check('目录过长、书籍失败均可局部绕过，提交长度超限不会自动截断', async t => {
-    const h = await setup(t, {init(ctx){ctx.characters[0].data.description = '长'.repeat(100001);}, read() { throw Error('模拟失败'); }});
+check('目录过长、书籍失败均可局部绕过，长卡按本次连接上下文整份提交', async t => {
+    const h = await setup(t, {init(ctx){ctx.characters[0].data.description = '长'.repeat(2000001);}, read() { throw Error('模拟失败'); }});
     await h.click('tab-generate');
     assert.match(h.get('materials').textContent,/超出读取上限/u);
     assert.ok(!h.get('default-character-0') && h.get('default-persona-0').checked);
@@ -200,12 +206,15 @@ check('目录过长、书籍失败均可局部绕过，提交长度超限不会�
     await h.click('default-book-0');
     await h.click('generate');
     assert.equal(h.sends.length,1);
-    const long = await setup(t, {init(ctx){ctx.characters[0].data.description = '甲'.repeat(81000);}});
+    const description = '甲'.repeat(120000) + '留到最后的原文';
+    const long = await setup(t, {init(ctx){ctx.characters[0].data.description = description;}});
     await long.click('tab-generate');
+    const full = await long.prompt();
     await long.click('generate');
-    assert.equal(long.sends.length,0);
-    assert.match(long.get('request-notice').textContent,/超过 8 万/u);
-    assert.ok((await long.prompt()).length > 80000);
+    assert.equal(long.sends.length,1);
+    assert.ok(long.sends[0].includes(description));
+    assert.equal(long.sends[0], full);
+    assert.match(long.get('budget').textContent,/单独计算上下文/u);
 });
 
 check('取消、接口拒绝和再次成功各自显示本次结果，不覆盖工作区提示或残留上次报错', async t => {
@@ -249,11 +258,10 @@ check('状态排版写入失败后下拉框与显示一并回滚', async t => {
     assert.match(h.notices.at(-1),/未保存/u);
 });
 
-check('更新可一键附上最新发言，选择列表与快捷开关同步，不重复发送', async t => {
+check('更新仅默认附上最新发言，选择列表与快捷开关同步，不重复发送', async t => {
     const h = await setup(t, { value:sample() });
     await h.click('tab-generate');
-    assert.equal(h.get('include-latest').checked,false);
-    await h.click('include-latest');
+    assert.equal(h.get('include-latest').checked,true);
     assert.equal((await h.prompt()).split('不自动附加聊天').length,2);
     h.get('recent').open = true;
     await new Promise(resolve => setTimeout(resolve, 10));
@@ -261,6 +269,7 @@ check('更新可一键附上最新发言，选择列表与快捷开关同步，�
     assert.equal((await h.prompt()).split('不自动附加聊天').length,2);
     await h.click('recent-0');
     assert.equal(h.get('include-latest').checked,false);
+    h.get('instructions').value='仅按指定说明';
     assert.doesNotMatch(await h.prompt(),/不自动附加聊天/u);
 });
 
@@ -270,4 +279,178 @@ check('无名称的角色不会用头像文件名代替供模型使用的角色�
     const text = await h.prompt();
     assert.match(text,/人物简介/u);
     assert.doesNotMatch(text,/unrelated-file|\.png/u);
+});
+
+const cast = ['林岚','阿澈','季秋'];
+const freshCard = ctx => {
+    ctx.characters[0].name = '夜班候车室';
+    ctx.characters[0].data.description = '林岚是检票员，阿澈来接她。';
+    ctx.name1 = '季秋';
+};
+const group = title => ({ title, fields: [{ name:'近况', type:'text', value:title+'留在站台' }] });
+const grouped = names => JSON.stringify({groups:names.map(group)});
+const storedCast = () => ({ groups:cast.map((title,i) => ({
+    title, id:'g'+i, fields:[{ ...group(title).fields[0], id:'f'+i }],
+})) });
+const payload = prompt => JSON.parse(prompt.split('\n').at(-1));
+async function fill(h, key, value) {
+    const node = h.get(key);
+    node.value = value;
+    node.dispatchEvent(new node.ownerDocument.defaultView.Event(node.tagName === 'SELECT' ? 'change' : 'input'));
+    await settle();
+}
+
+check('多人卡首次默认自动识别，保留同级用户，采用前可排除分组，不把卡名存成人物', async t => {
+    const h = await setup(t,{ init:freshCard, reply:grouped(cast) });
+    await h.click('open-assistant');
+    assert.equal(h.get('audience').value,'main');
+    assert.equal(h.get('theme').value,'adaptive');
+    const preview = await h.prompt();
+    const p = payload(preview);
+    assert.equal(p.角色,'夜班候车室');
+    assert.equal(p.用户,'季秋');
+    assert.deepEqual(p.名单,[]);
+    assert.equal(p.跟踪对象,'主要人物');
+    assert.match(preview,/一张角色卡可包含多人.*地位相同/u);
+    assert.equal(h.sends.length + h.changes.length + h.records.length,0);
+    await h.click('generate');
+    assert.equal(h.sends[0],preview);
+    assert.equal(h.changes.length,0);
+    for (const i of [0,1,2]) await h.click('pick-group-'+i);
+    assert.ok(h.get('apply').disabled);
+    for (const i of [0,2]) await h.click('pick-group-'+i);
+    assert.doesNotMatch(h.get('new-preview').textContent,/阿澈/u);
+    await h.click('apply');
+    assert.deepEqual(h.changes.at(-1).groups.map(g => g.title),['林岚','季秋']);
+});
+
+check('对象和内容可自由组合，名单临时生效，用户快捷键不重复添加，返回乱序照名单整理', async t => {
+    const h = await setup(t,{ init:freshCard, reply:grouped([...cast].reverse()) });
+    await h.click('tab-generate');
+    await fill(h, 'theme', 'daily');
+    await fill(h, 'audience', 'all');
+    assert.equal(payload(await h.prompt()).跟踪对象,'资料全员');
+    await fill(h, 'audience', 'named');
+    for (const bad of ['','林岚、林岚','Ａ, a','同名， 同\u200b名']) {
+        await fill(h, 'roster', bad);
+        await h.click('generate');
+        assert.match(h.get('request-notice').textContent,/重名|填写/u);
+        assert.equal(h.sends.length,0);
+    }
+    await fill(h, 'roster', '林岚， 阿澈\n');
+    await h.click('include-user');
+    await h.click('include-user');
+    const info = payload(await h.prompt());
+    assert.deepEqual(info.名单, cast);
+    assert.equal(info.内容预设,'日常生活');
+    assert.equal(h.records.at(-1).generationTheme, 'daily');
+    assert.doesNotMatch(JSON.stringify(h.records),/林岚|阿澈|季秋|夜班候车室/u);
+    await h.click('generate');
+    await h.click('apply');
+    assert.deepEqual(h.changes.at(-1).groups.map(g => g.title),cast);
+    const next = await setup(t, {pref:h.records.at(-1)});
+    await next.click('tab-generate');
+    assert.equal(next.get('theme').value, 'daily');
+    assert.equal(next.get('audience').value,'main');
+    assert.equal(next.get('roster').value,'');
+    const failure = await setup(t, {reject:true});
+    await failure.click('tab-generate');
+    await fill(failure, 'theme', 'adventure');
+    assert.equal(failure.get('theme').value,'adaptive');
+});
+
+check('指定名单严格匹配，缺人、额外公共组、同组重名字段或空组不能挤进草稿', async t => {
+    const both = cast.slice(0,2);
+    const repeated = group('林岚');
+    repeated.fields.push({...repeated.fields[0],name:' 近况 '});
+    for (const groups of [[group('林岚')],[...both.map(group),group('公共')],[...both.map(group),group('阿澈')],
+        [repeated,group('阿澈')],[group('林岚'),{ title:'阿澈',fields:[] }]]) {
+        const h = await setup(t, { reply:JSON.stringify({groups}) });
+        await h.click('tab-generate');
+        await fill(h,'audience','named');
+        await fill(h,'roster',both.join('、'));
+        await h.click('generate');
+        assert.match(h.get('request-notice').textContent,/指定名单|重复|没有状态项/u);
+        assert.equal(h.get('apply'),null);
+        assert.equal(h.changes.length,0);
+    }
+});
+
+check('更新默认不读取人设或绑定书，只有指定分组的现值和规则，勾选额外设定后也不带别人的专属规则', async t => {
+    const pref = { locked:['f0'], rules:cast.concat('夜班候车室').map(role => ({
+        title:'记录', role, mode:'update', enabled:true, body:'限{{char}}本人的规则',
+    })) };
+    const h = await setup(t,{ init:freshCard, value:storedCast(), pref, reply:JSON.stringify({
+        edits:[{index:1,type:'text',value:'车已到站',reason:'到站'}],
+    }) });
+    await h.click('tab-generate');
+    await fill(h,'audience','named');
+    await h.click('target-0');
+    await h.click('all');
+    assert.equal(await h.prompt(),undefined);
+    await h.click('target-1');
+    const first = payload(await h.prompt());
+    assert.deepEqual(first.名单,['阿澈']);
+    assert.deepEqual(first.已选字段.map(r => [r.group,r.name,r.value]),[['阿澈','近况','阿澈留在站台']]);
+    assert.equal(first.规则[0].要求,'限阿澈本人的规则');
+    assert.equal(first.角色 + first.用户,'');
+    assert.equal(first.参考资料.length,1);
+    assert.deepEqual(h.reads,[]);
+    await h.click('include-settings');
+    assert.deepEqual(payload(await h.prompt()).规则,first.规则);
+    await h.click('include-settings');
+    await h.click('generate');
+    assert.deepEqual(payload(h.sends[0]),first);
+    await h.click('suggestion-0');
+    await h.click('apply');
+    assert.deepEqual(h.changes.at(-1).groups.map(g=>g.fields[0].value),
+        ['林岚留在站台','车已到站','季秋留在站台']);
+});
+
+check('从补缺切回更新后不继承设定，变更名单、重名和确认期间改选均不串写', async t => {
+    const h = await setup(t,{ init:freshCard, value:storedCast() });
+    await h.click('tab-generate');
+    await fill(h,'mode','fill');
+    assert.match(await h.prompt(),/人物简介|检票员/u);
+    await fill(h,'mode','update');
+    assert.doesNotMatch(await h.prompt(),/检票员|夜班候车室|纸笔与香料/u);
+    const duplicate = storedCast();
+    duplicate.groups[1].title = ' 林岚 ';
+    const d = await setup(t,{value:duplicate});
+    await d.click('tab-generate');
+    await d.click('generate');
+    assert.match(d.get('request-notice').textContent,/重名/u);
+    assert.equal(d.sends.length,0);
+    await fill(d,'audience','named');
+    await d.click('target-1');
+    assert.equal(payload(await d.prompt()).已选字段.length,1);
+
+    let alter;
+    const e = await setup(t,{reply:grouped(cast),onConfirm:() => alter()});
+    await e.click('tab-generate');
+    await e.click('generate');
+    alter = () => e.get('pick-group-1').click();
+    await e.click('apply');
+    assert.equal(e.changes.length,0);
+    await fill(e,'audience','named');
+    assert.equal(e.get('apply'),null);
+    await fill(e,'roster',cast.join('、'));
+    await e.click('generate');
+    await fill(e,'roster','阿澈');
+    assert.equal(e.get('apply'),null);
+    assert.equal(e.changes.length,0);
+});
+
+test('状态建议按分组身份和字段身份回写，同名字段换组或改名后失效', async () => {
+    const { selectedFields, applySuggestions } = await import('../apps/status/suggestions.js');
+    const value = storedCast(), [before] = selectedFields(value,new Set(['f0']),[]);
+    const edit = {before, type:'text',value:'到站'};
+    for (const change of [g => { g.id='another'; }, g => { g.title='另一人'; },
+        g => { g.fields[0].name='心情'; },g => { g.fields[0].id='new'; }]) {
+        const changed = structuredClone(value);
+        change(changed.groups[0]);
+        assert.throws(()=>applySuggestions(changed,[edit],[]),/已改变/);
+    }
+    assert.throws(()=>applySuggestions(value,[edit],['f0']),/已改变/);
+    assert.equal(applySuggestions(value,[edit],[]).groups[0].fields[0].value,'到站');
 });

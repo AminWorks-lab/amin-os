@@ -443,7 +443,7 @@ export async function openSession({ scope, directory, contracts, storage, signal
                 if (source === id || grant.target === id) delete next.grants[source];
             }
             for (const [owner, app] of Object.entries(next.apps)) {
-                if (app.analysis && (owner === id || manifest.permissions.includes('modelSettings') ||
+                if (app.analysis && (owner === id || manifest.permissions.includes('modelSettings') && app.analysis.delivery !== 'inline' ||
                     app.analysis.fields.some(row => row.owner === id))) delete app.analysis;
             }
             if (Array.isArray(next.appearance?.live)) next.appearance.live = next.appearance.live.filter(tile => tile.id !== id);
@@ -681,6 +681,45 @@ export async function openSession({ scope, directory, contracts, storage, signal
         return (await getProgress()).material({ owners: list.map(m => m.id), active, prefs, clock,
             matches: record => record.token === base, preparing: !preview && !review, excludeLast });
     }
+    function reviewer() {
+        return directory.list().find(m => m.permissions.includes('analysis') && !retiring.has(m.id) &&
+            state.apps[m.id]?.enabled && state.apps[m.id].analysis);
+    }
+    // Only the live generation hook can request an inline attachment. The
+    // ordinary materials preview and app selectors never receive its fields.
+    async function generationMaterials({ signal: caller = signal, excludeLast = false } = {}) {
+        const regular = await materials({ signal:caller, excludeLast });
+        const m = reviewer(), rule = state.apps[m?.id]?.analysis;
+        if (rule?.delivery !== 'inline' || !scope.generating) return regular;
+        const base = state.token;
+        try {
+            const { app, runtime } = await load(m.id);
+            const { background, host } = runtime.services;
+            const { prepareInline } = await import('../services/inline-analysis.js');
+            const check = () => {
+                runtime.active();
+                checkLive(caller);
+                ensure(base === state.token && !withdrawing.has(rule.id) && !retiring.has(m.id) &&
+                    !rule.fields.some(f => retiring.has(f.owner)) && background.inlineRoute().stamp === rule.stamp,
+                    'EXPIRED', '当前正文连接或资料权限已变化，请重新核对同次生成授权。');
+            };
+            check();
+            const permission = runtime.analysis.authorization(rule, state, background.inlineRoute(), host.timeline);
+            const list = participants(row => permission.owners.includes(row.id));
+            const ticket = selection(progressScope, undefined, { preparing:true, excludeLast });
+            const frame = await (await getProgress()).inspect(list.map(o => o.id), check,
+                { ticket, matches:stored => stored.token === base });
+            await frame.verify();
+            const inline = prepareInline({ app, permission, rule, frame, list, base, parent:ticket.key,
+                preferences:id => structuredClone(state.preferences?.[id]?.value ?? {}) });
+            return { ...regular, inline };
+        } catch (error) {
+            guard();
+            checkLive(caller);
+            report?.({ error:true, text:'同次更新未附加。' + error.message });
+            return regular;
+        }
+    }
     async function configurePrompt(id, enable, caller = signal, active = guard) {
         active();
         const base = state.token, instance = access(id), m = directory.get(id).manifest;
@@ -859,15 +898,65 @@ export async function openSession({ scope, directory, contracts, storage, signal
         };
     }
     function analysis(id, runtime) {
-        const { active, services } = runtime;
-        return Object.freeze({
+        const { active, services, analysis:rules } = runtime;
+        const routeFor = (rule, preview = false) => rule?.delivery === 'inline'
+            ? services.background.inlineRoute() : services.background.route(preview);
+        const api = {
+            canAutoStatus: rules.canAutoStatus,
+            async enableStatus(caller) {
+                const check = () => {
+                    active();
+                    checkLive(caller);
+                    ensure(!state.apps[id]?.analysis, 'CONFLICT', '已有自动分析范围，请在自动分析页核对。');
+                };
+                check();
+                ensure(state.apps['amin.status']?.enabled && state.progress?.owners?.['amin.status'], 'UNAVAILABLE',
+                    '请先启用状态面板并保存要跟踪的字段。');
+                const tx = await openBatch(directory.get(id).manifest, runtime,
+                    { signal:caller, assertActive:check }, { owners:['amin.status'], canWrite:() => false });
+                check();
+                const fields = rules.quickStatusFields(tx);
+                approvals.set(tx, runtime);
+                return api.enable({ delivery:'inline', limit:null, includeUser:false, fields }, tx, caller);
+            },
+            // Reuse just the authorized targets. Retrying an analysis is a
+            // manual transaction and must never inherit automatic writes.
+            async reopen(grant, caller) {
+                active();
+                const saved = state.apps[id]?.analysis;
+                const check = () => {
+                    active();
+                    checkLive(caller);
+                    ensure(saved && saved.id === grant && saved === state.apps[id]?.analysis &&
+                        !withdrawing.has(grant) && routeFor(saved).stamp === saved.stamp,
+                        'EXPIRED', '本聊天的授权已发生变化，请重新核对。');
+                };
+                check();
+                const { owners, permitted, canWrite } = rules.authorization(saved, state, routeFor(saved), services.host.timeline);
+                const tx = await openBatch(directory.get(id).manifest, runtime,
+                    { signal:caller, assertActive:check }, { owners, permitted, canWrite });
+                check();
+                ensure(tx.owners.reduce((n,g) => n + g.targets.length, 0) === saved.fields.length,
+                    'EXPIRED', '已授权的字段已改变，请重新核对授权范围。');
+                return tx;
+            },
+            permitted(owner, target) {
+                active();
+                const saved = state.apps[id]?.analysis;
+                if (!saved || withdrawing.has(saved.id)) return false;
+                try {
+                    const permission = rules.authorization(saved, state, routeFor(saved), services.host.timeline);
+                    return permission.permitted(owner, target);
+                } catch { return false; }
+            },
+            fixedChars() { active(); return services.background.fixedChars(); },
             refresh() { active(); changed(); },
             current() {
                 active();
                 const saved = structuredClone(state.apps[id]?.analysis ?? null);
                 if (saved) {
                     try {
-                        if (services.background.route().stamp !== saved.stamp ||
+                        if (routeFor(saved).stamp !== saved.stamp ||
                             saved.fields.some(r => r.version !== (state.preferences?.[r.owner]?.version ?? 0))) {
                             saved.paused = '连接或资料权限已变化，请重新核对范围。';
                         }
@@ -878,16 +967,22 @@ export async function openSession({ scope, directory, contracts, storage, signal
             async enable(options, tx, caller) {
                 active();
                 ensure(approvals.get(tx) === runtime && services?.background, 'DENIED', '本次资料或模型未获授权。');
-                const { makeRule, confirmRule } = await import('../services/analysis.js');
-                const rule = makeRule(tx, options, { state, route: services.background.route() });
+                const route = routeFor(options, true);
+                const rule = rules.makeRule(tx, options, { state, route });
                 const verify = () => {
                     active();
                     checkLive(caller);
                     tx.assertActive();
-                    ensure(rule.stamp === services.background.route().stamp, 'EXPIRED', '模型设置已经变化。');
+                    ensure(rule.stamp === routeFor(rule).stamp, 'EXPIRED', '模型设置已经变化。');
                 };
+                let example;
+                if (rule.delivery === 'inline') {
+                    const { previewInline } = await import('../services/inline-analysis.js');
+                    const permission = rules.authorization(rule, state, route, services.host.timeline);
+                    example = previewInline(runtime.app, permission, tx.owners).text;
+                }
                 verify();
-                const ok = await confirm({ ...confirmRule(rule, scope.label), signal: caller });
+                const ok = await confirm({ ...rules.confirmRule(rule, scope.label, route.preset, example), signal: caller });
                 if (ok !== true) return false;
                 await tx.verify();
                 await serialize(next => { next.apps[id].analysis = rule; }, verify);
@@ -897,45 +992,59 @@ export async function openSession({ scope, directory, contracts, storage, signal
                 active();
                 await revoke(id, 'analysis');
             },
-        });
+        };
+        return Object.freeze(api);
     }
     async function afterReply() {
         guard();
         if (!scope.completed || completed || scope.generating) return;
         completed = true;
-        const m = directory.list().find(item => item.permissions.includes('analysis') &&
-            state.apps[item.id]?.enabled && state.apps[item.id].analysis);
+        const m = reviewer();
         if (!m) return;
         const rule = state.apps[m.id].analysis, base = state.token;
         if (withdrawing.has(rule.id)) return;
+        const inline = rule.delivery === 'inline';
+        if (!inline && scope.inlineResult) return;
+        if (inline && !scope.inlineResult?.output) {
+            report?.({ text:'本楼没有收到可用的同次更新。已保留正文，需要时可在剧情联动点「手动再分析本楼」。' });
+            return;
+        }
         assertCompleted();
         const { app, runtime } = await load(m.id);
         const { background, host } = runtime.services;
         const control = new AbortController(), disconnect = connect(runtime.control.signal, control);
         automatic.set(m.id, control);
         try {
-            const { authorization } = await import('../services/analysis.js');
+            const route = () => inline ? background.inlineRoute() : background.route();
             const check = () => {
                 runtime.active();
                 checkLive(control.signal);
                 assertCompleted();
                 ensure(!withdrawing.has(rule.id) && base === state.token && state.apps[m.id].analysis?.id === rule.id &&
-                    background.route().stamp === rule.stamp, 'EXPIRED', '自动分析已撤销或设置有变动。');
+                    route().stamp === rule.stamp, 'EXPIRED', '自动分析已撤销或设置有变动。');
             };
             check();
-            const permission = authorization(rule, state, background.route(), host.timeline);
+            const permission = runtime.analysis.authorization(rule, state, route(), host.timeline);
             const tx = await openBatch(m, runtime, { signal: control.signal, assertActive: check }, permission);
             const fields = permission.fields(tx);
             let sent = false;
-            const limit = rule.limit ?? 24000;
+            const { limit } = permission;
+            if (inline) {
+                const { acceptInline } = await import('../services/inline-analysis.js');
+                await tx.verify();
+                check();
+                const inlineOutput = acceptInline(scope.inlineResult, rule, base, selection(progressScope), fields);
+                return await app.afterReply({ tx, fields, includeUser:false, inlineOutput, limit });
+            }
             await app.afterReply({ tx, fields, includeUser: rule.includeUser, limit, request: async prompt => {
                 ensure(!sent, 'DENIED', '当前回复已触发过一次分析。');
-                ensure(typeof prompt === 'string' && prompt.length <= limit,
+                ensure(typeof prompt === 'string', 'BUDGET', '自动分析请求格式无效，本次未发送。');
+                ensure(limit === null || prompt.length <= limit,
                     'BUDGET', '超出本聊天自动分析的 ' + limit + ' 字符上限，本次未发送。');
                 sent = true;
                 await tx.verify();
                 return background.generate(prompt, { signal: control.signal, verify: tx.verify,
-                    assertActive: tx.assertActive }, rule.stamp);
+                    assertActive: tx.assertActive }, rule.stamp, limit);
             } });
         } finally {
             automatic.delete(m.id);
@@ -945,7 +1054,7 @@ export async function openSession({ scope, directory, contracts, storage, signal
     function invalidateAnalysis(next, id, all = false) {
         const cleared = [];
         for (const [owner, app] of Object.entries(next.apps)) {
-            if (!app.analysis || !all && !app.analysis.fields.some(row => row.owner === id)) continue;
+            if (!app.analysis || (all ? app.analysis.delivery === 'inline' : !app.analysis.fields.some(row => row.owner === id))) continue;
             delete app.analysis;
             cleared.push(owner);
         }
@@ -995,10 +1104,21 @@ export async function openSession({ scope, directory, contracts, storage, signal
             async write(value, version) {
                 active();
                 const copy = structuredClone(value);
+                const same = id === 'amin.status' && Object.values(state.apps).some(app => app.analysis)
+                    ? (await import('../services/analysis.js')).sameStatusPermissions : null;
                 await serialize(next => {
                     ensure((next.preferences?.[id]?.version ?? 0) === version,
                         'CONFLICT', '应用偏好已经更新，请核对后重试。');
+                    const keep = same?.(next.preferences?.[id]?.value, copy);
                     (next.preferences ??= {})[id] = { value: copy, version: version + 1 };
+                    if (keep) {
+                        for (const app of Object.values(next.apps)) {
+                            for (const row of app.analysis?.fields ?? []) {
+                                if (row.owner === id && row.version === version) row.version++;
+                            }
+                        }
+                        return;
+                    }
                     return invalidateAnalysis(next, id);
                 }, active);
                 active();
@@ -1327,6 +1447,7 @@ export async function openSession({ scope, directory, contracts, storage, signal
                 if (control.signal.aborted) services?.dispose?.();
                 active();
                 runtime.services = services;
+                if (pkg.manifest.permissions.includes('analysis')) runtime.analysis = await import('../services/analysis.js');
                 const namePicker = pkg.manifest.namePicker === true && pkg.manifest.permissions.includes('references')
                     ? await import('../services/progress/names.js') : null;
                 const locationPicker = pkg.manifest.locationPicker === true && pkg.manifest.permissions.includes('references')
@@ -1524,13 +1645,14 @@ export async function openSession({ scope, directory, contracts, storage, signal
             const copy = structuredClone(value);
             return serialize(next => { next.appearance = copy; });
         },
-        search, tileData, materials, enablePrompt, enablePrompts, afterReply, turnSummaries, worldScan,
+        search, tileData, materials, generationMaterials, enablePrompt, enablePrompts, afterReply, turnSummaries, worldScan,
         canExport() {
             guard();
             return !!state.progress || directory.list().some(m => m.shareBackup &&
                 (own(state.data, m.id) || m.backupLibrary && !!state.preferences?.[m.id]?.value));
         },
         hasPrompts() { guard(); return Object.values(state.apps).some(app => app.enabled && app.prompt); },
+        hasInline() { guard(); return state.apps[reviewer()?.id]?.analysis?.delivery === 'inline'; },
         async restoreChat(file) {
             guard();
             const { restoreChat } = await import('../services/transfer.js');

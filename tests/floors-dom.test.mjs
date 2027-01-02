@@ -23,6 +23,11 @@ class El {
     set textContent(text){this.children=[{nodeType:3,nodeValue:text}];}
     matches(){return false;}
     append(...nodes){for (const n of nodes){this.children.push(n);n.parentNode=this;}}
+    insertBefore(node,next){
+        this.children=this.children.filter(n=>n!==node);
+        this.children.splice(next?this.children.indexOf(next):this.children.length,0,node);
+        node.parentNode=this;
+    }
     after(node){this.parentNode.append(node);}
     replaceChildren(){for(const n of this.children)n.isConnected=false;this.children=[];}
     remove(){this.isConnected=false;this.parentNode.children=this.parentNode.children.filter(n=>n!==this);}
@@ -333,8 +338,40 @@ test('单窗跨楼 · 等待确认期间回收目标楼层不应关闭原来的�
     f.floors.dispose();
 });
 
+test('全聊天单开 · 历史和变更与应用互斥，加载失败不误收起已打开的面板',async()=>{
+    const f=setup(undefined,()=>assert.fail('不应打开主窗'));
+    f.apps[1].stores=['progress'];
+    let fail=true;
+    f.session.mountHistory=async()=>{if(fail)throw Error('历史尚未就绪');};
+    f.session.turnSummaries=async()=>({detail:()=>fail?null:{versions:[]}});
+    f.floors.reset(f.scope,f.apps,f.prefs);f.tick();
+    const visible=()=>[...f.windows(0),...f.windows(1)].filter(w=>!w.hidden).map(w=>w.dataset.floorWindow);
+    const open=type=>f.toolbar(1).find('floor-'+type).onclick();
+    await f.button(0,'amin.scene').onclick();
+    await open('history');
+    await open('summary');
+    assert.deepEqual(visible(),['amin.scene']);
+    assert.equal(f.windows(1).length,0);
+    fail=false;
+    await open('history');
+    assert.deepEqual(visible(),['history']);
+    assert.equal(f.button(0,'amin.scene').getAttribute('aria-expanded'),'false');
+    await open('summary');
+    assert.deepEqual(visible(),['summary']);
+    assert.equal(f.toolbar(1).find('floor-history').getAttribute('aria-expanded'),'false');
+    assert.equal(f.toolbar(1).find('floor-panels'),undefined);
+    await f.floors.openLatest('amin.dice');
+    assert.deepEqual(visible(),['amin.dice']);
+    assert.equal(f.toolbar(1).find('floor-summary').getAttribute('aria-expanded'),'false');
+    await open('history');
+    assert.deepEqual(visible(),['history']);
+    assert.deepEqual(f.errors,[]);
+    f.floors.dispose();
+});
+
 test('楼内历史和变更 · 同楼并列，新楼或切换候选后回收相应面板',async()=>{
     const f=setup(undefined,()=>assert.fail('不应打开主窗'));
+    f.prefs.floorPanelMode='multiple';
     f.apps[1].stores=['progress'];
     let source,closed=false;
     f.session.mountHistory=(host,floor,signal)=>{
@@ -347,6 +384,7 @@ test('楼内历史和变更 · 同楼并列，新楼或切换候选后回收相�
     await f.toolbar(1).find('floor-history').onclick();
     await f.toolbar(1).find('floor-summary').onclick();
     assert.deepEqual(f.windows(1).map(w=>w.dataset.floorWindow),['history','summary']);
+    assert.ok(f.windows(1).every(w=>!w.hidden));
     assert.deepEqual(f.summaries,[]);
     assert.ok(f.windows(1)[1].shadowRoot.find('turn-view'));
     f.messages.push({mes:'新楼'});
@@ -460,6 +498,8 @@ test('托管楼层 · 静默删除和追加只回收身份变化的进度面板�
 
 test('模拟托管楼层 · 多窗按打开次序保留，每个尺寸和折叠独立，关闭和单独停用不抹除其余草稿',async()=>{
     const f=setup();
+    f.prefs.floorPanelMode='multiple';
+    f.floors.reset(f.scope,f.apps,f.prefs);f.tick();
     f.button(0,'amin.scene').onclick();
     f.button(1,'amin.dice').onclick();
     f.button(1,'amin.scene').onclick();

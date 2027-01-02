@@ -3,12 +3,44 @@ const widths = ['100%', '75%', '50%'];
 const heights = ['min(58vh, 560px)', 'min(80vh, 850px)', 'none'];
 const alignments = ['0 auto 0 0', '0 auto', '0 0 0 auto'];
 
-export function floorWindows(anchor, services, reflect, openApp, report, onEmpty) {
+// One coordinator per chat scope. Tickets are issued before dialogs and mounts
+// so a slow first click cannot take over from a later successful one.
+export function floorPanels(prefs) {
+    const visible=new Set();
+    let multiple=prefs?.floorPanelMode==='multiple', serial=0, latest=0;
+    const accepts=order=>multiple || order>=latest;
+    function keep(selected) {
+        for (const record of visible) if (record!==selected) record.hide();
+    }
+    return {
+        get multiple(){return multiple;},
+        next:()=>++serial, accepts,
+        configure(next){
+            multiple=next?.floorPanelMode==='multiple';
+            if (multiple || visible.size<2) return;
+            let last;
+            for (const record of visible) if (!last || record.activated>last.activated) last=record;
+            keep(last);
+        },
+        activate(record,order){
+            if (!accepts(order)) return false;
+            latest=Math.max(latest,order);
+            record.activated=order;
+            if (!multiple) keep(record);
+            visible.add(record);
+            return true;
+        },
+        forget:record=>visible.delete(record),
+    };
+}
+
+export function floorWindows(anchor, services, reflect, openApp, report, onEmpty, panels) {
     const doc=anchor.ownerDocument, records=new Map();
     let group,batch;
     const expanded=id=>records.get(id)?.expanded() ?? false;
     function updateBatch() {
-        if (records.size<2) {
+        const count=[...records.values()].filter(r=>r.ready).length;
+        if (!panels.multiple || count<2) {
             if (batch && anchor.contains(batch)) batch.remove();
             return;
         }
@@ -17,15 +49,16 @@ export function floorWindows(anchor, services, reflect, openApp, report, onEmpty
             batch.type='button';
             batch.dataset.testid='floor-panels';
             batch.onclick=()=>{
-                if (!anchor.contains(batch)) return;
+                if (!panels.multiple || !anchor.contains(batch)) return;
                 const hide=!group.hidden;
                 try {
-                    if (!hide) for (const record of records.values()) record.check();
-                    for (const record of records.values()) record.setHidden(hide);
+                    const ready=[...records.values()].filter(r=>r.ready).sort((a,b)=>a.order-b.order);
+                    if (!hide) for (const record of ready) record.check();
+                    for (const record of ready) hide ? record.hide() : record.show(panels.next());
                 } catch(error) {report(error);}
             };
         }
-        const label=(group.hidden?'展开本楼面板':'收起本楼面板')+' · '+records.size;
+        const label=(group.hidden?'展开本楼面板':'收起本楼面板')+' · '+count;
         if (batch.textContent!==label) batch.textContent=label;
         batch.setAttribute('aria-expanded',String(!group.hidden));
         if (!anchor.contains(batch)) anchor.append(batch);
@@ -38,6 +71,7 @@ export function floorWindows(anchor, services, reflect, openApp, report, onEmpty
     function close(record) {
         if (records.get(record.app.id)!==record) return;
         records.delete(record.app.id);
+        panels.forget(record);
         record.control.abort();
         try { record.release?.(); } finally {
             record.host.remove();
@@ -45,18 +79,30 @@ export function floorWindows(anchor, services, reflect, openApp, report, onEmpty
             update(record.app.id);
         }
     }
-    async function open(app,floor,prefs,checkLatest) {
+    function place(record,order) {
+        let next;
+        for (const item of records.values()) {
+            if (item!==record && item.order>order && (!next || next.order>item.order)) next=item;
+        }
+        record.order=order;
+        group.insertBefore(record.host,next?.host ?? null);
+    }
+    async function open(app,floor,prefs,checkLatest,order=panels.next(),mounted) {
         floor.assertActive();
         const existing=records.get(app.id);
         if (existing) {
-            if (checkLatest) return existing.ready ? existing : null;
-            if (!existing.expanded()) existing.check();
-            existing.toggle();
-            return;
+            if (!existing.ready) {
+                if (!checkLatest) close(existing);
+                return;
+            }
+            if (!checkLatest && existing.expanded()) {existing.hide();return;}
+            existing.check();
+            return existing.show(order) ? existing : null;
         }
         const session=services.session();
         if (!session) throw Error('聊天还没有就绪。');
         const host=doc.createElement('div');
+        host.hidden=true;
         host.className='amin-floor-window';
         host.dataset.floorWindow=app.id;
         host.style.minWidth='0';
@@ -92,15 +138,21 @@ export function floorWindows(anchor, services, reflect, openApp, report, onEmpty
         const record={app,host,control:new AbortController(), check:floor.assertActive,
             single:app.floor?.single || floor.latest && app.stores?.includes('progress'),
             expanded:()=>!host.hidden && !content.hidden,
-            toggle(){record.setHidden(record.expanded());},
-            setHidden(hidden){
-                host.hidden=hidden;
+            hide(){
+                panels.forget(record);
+                host.hidden=true;
                 fold(false);
             },
+            show(position){
+                if (!panels.activate(record,position)) return false;
+                if (host.hidden && record.order!==position) place(record,position);
+                host.hidden=false;
+                fold(false);
+                return true;
+            },
             locate(){
-                if (record.control.signal.aborted || !host.isConnected) return false;
+                if (record.control.signal.aborted || !host.isConnected || !record.expanded()) return false;
                 record.check();
-                record.setHidden(false);
                 title.focus({preventScroll:true});
                 pane.scrollIntoView?.({block:'start',inline:'nearest'});
                 return true;
@@ -138,7 +190,11 @@ export function floorWindows(anchor, services, reflect, openApp, report, onEmpty
             });
             desktop.title='打开桌面应用，不转交本楼正文或临时输入';
         }
-        const collapse=button('fold','折叠',()=>fold(!content.hidden));
+        const collapse=button('fold','折叠',()=>{
+            if (host.hidden) return;
+            if (content.hidden) record.show(panels.next());
+            else fold(true);
+        });
         function fold(hidden) {
             content.hidden=hidden;
             collapse.textContent=hidden?'展开':'折叠';
@@ -151,7 +207,7 @@ export function floorWindows(anchor, services, reflect, openApp, report, onEmpty
             group.className='amin-floor-stack';
             anchor.after(group);
         }
-        group.append(host);
+        place(record,order);
         records.set(app.id,record);
         fold(false);
         applyTheme(record,prefs);
@@ -179,6 +235,7 @@ export function floorWindows(anchor, services, reflect, openApp, report, onEmpty
                         displayTurn(area,{floor,signal,snapshot,openApp,report,refresh:record.refresh});
                     } catch(error) {
                         if (signal.aborted || token!==revision) return;
+                        if (!record.ready) throw error;
                         area.textContent=error.message || '本楼记录已变化。';
                         const retry=add(area,'button','quiet','重新核对');
                         retry.type='button';retry.onclick=record.refresh;
@@ -193,7 +250,9 @@ export function floorWindows(anchor, services, reflect, openApp, report, onEmpty
             record.release=release;
             if (checkLatest) checkLatest();
             else floor.assertActive();
+            mounted?.();
             record.ready=true;
+            if (!record.show(order)) {update(app.id);return;}
             return record;
         } catch(error) {
             if (!record.control.signal.aborted) {close(record);throw error;}
@@ -209,7 +268,14 @@ export function floorWindows(anchor, services, reflect, openApp, report, onEmpty
         get size(){return records.size;},
         single(id) {const record=records.get(id);return record?.single ? record : null;},
         close,
-        refreshSummary(){void records.get('summary')?.refresh?.();},
+        cancelPending(id){
+            const record=records.get(id);
+            if (record && !record.ready) close(record);
+        },
+        refreshSummary(){
+            const record=records.get('summary');
+            if (record?.ready) void record.refresh();
+        },
         sync(apps,prefs,history,summary) {
             for (const record of records.values()) {
                 const id=record.app.id;

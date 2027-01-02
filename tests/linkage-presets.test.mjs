@@ -25,6 +25,9 @@ test('仅保存内置应用级统一意图，忽略混选、单项固定、扩�
     assert.doesNotMatch(JSON.stringify(item),/s1|s2|j1|custom-user|隐藏字段|私人值|世界书原文|临时密码/u);
     assert.match(describeRange(item,[]),/无可用项/u);
     assert.equal(validateRangePresets({items:[item]}),true);
+    for (const limit of [1000,78000,1000000])
+        assert.equal(validateRangePresets({items:[{...item,options:{...item.options,limit}}]}),true);
+    assert.match(describeRange({...item,options:{...item.options,budget:false}},[]),/按连接上下文/u);
     const fresh=structuredClone(base);
     fresh.fields[1].applied=true;
     fresh.choices[0].mode='read';
@@ -39,7 +42,7 @@ test('模板库双向严格校验，不接受连接、字段、自动授权、�
         {extra:'{"chatId":"private-id"}'}, {fields:[]},{rules:[]},{world:[]},
         {modes:{[status]:'auto'}},{modes:{'amin.private':'read'}},{modes:{[status]:'skip'}},
         {includeUser:'true'}, {options:{...item.options,pinned:['s1']}},{options:{...item.options,limit:999}},
-        {options:{...item.options,limit:78001}}, {options:{...item.options,via:{[status]:'__proto__'}}},
+        {options:{...item.options,limit:1000001}}, {options:{...item.options,via:{[status]:'__proto__'}}},
         {options:{...item.options,action:'prototype'}}, {options:{...item.options,position:'between'}},
         {options:{...item.options,secret:'不允许'}},
     ]) assert.throws(()=>validateRangePresets({items:[{...item,...patch}]}));

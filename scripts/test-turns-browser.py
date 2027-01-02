@@ -139,6 +139,7 @@ def proposals(page):
     click('linkage-tab-automatic')
     click('link-start')
     click('consent-yes')
+    tid('link-delivery').select_option('separate')
     tid('link-field-0').select_option('review')
     click('link-authorize')
     click('consent-yes')

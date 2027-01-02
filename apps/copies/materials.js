@@ -1,6 +1,5 @@
 import { sourcesOf } from './model.js';
 
-const limit = 60000;
 const same = (a,b) => JSON.stringify(a) === JSON.stringify(b);
 const key = id => 'materials-' + id;
 
@@ -149,7 +148,7 @@ export function materials(body,ui,invalidate) {
         return picker;
     }
     books=newBooks();
-    add(body,'small','追加取材仅本次使用，原卡、聊天和世界书合计最多 60000 字符。','muted');
+    add(body,'small','追加取材仅本次使用。请在发送前核对勾选内容，请求长度由当前 AI 连接处理。','muted');
     function snapshot() {
         live();
         const verifyPanel=guard(), stamp=version;
@@ -162,7 +161,6 @@ export function materials(body,ui,invalidate) {
             ...lines.map(({item:{title,text}})=>({title,text})),
             ...(world?.bookEntries || []).map(({title,text},i)=>({title:'世界书 '+(i+1)+' · '+title,text})),
         ];
-        if (JSON.stringify(items).length>limit) throw Error('追加取材超过 60000 字符，请减少勾选。未截断或发送。');
         function assertActive() {
             live();
             verifyPanel();

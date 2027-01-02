@@ -583,7 +583,7 @@ function mount(root, ctx, floor, views, inline, editing, identity, enqueue) {
         const { settings, style } = options.read();
         if (styleOnly && settings.writingId === 'sample')
             throw Error('只转文风不会读取聊天。请改选文风预设或填写补充文风要求并取消模仿近文。');
-        const presets = options.presets.verify();
+        const presets = options.presets.verify({styleOnly});
         const directions = styleOnly ? [] : sampleDirections(settings);
         let input;
         try { input = ctx.host.input(); }
@@ -599,7 +599,7 @@ function mount(root, ctx, floor, views, inline, editing, identity, enqueue) {
         source.reference = selected;
         function checkSources() {
             assertCurrent();
-            options.presets.verify();
+            options.presets.verify({styleOnly});
             selected?.assertActive();
             if (!styleOnly && JSON.stringify(recent) !== JSON.stringify(sources(ctx.host, floor, settings))) {
                 batch = null;

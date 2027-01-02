@@ -86,7 +86,7 @@ test('空白、可执行人设不暴露，大人设不静默截断', async () =>
         ctx.powerUserSettings.persona_description=text;
         assert.deepEqual(await list('persona'),[]);
     }
-    ctx.powerUserSettings.persona_description='x'.repeat(100001);
+    ctx.powerUserSettings.persona_description='x'.repeat(2_000_001);
     await assert.rejects(list('persona'),{code:'SOURCE_LIMIT'});
 });
 

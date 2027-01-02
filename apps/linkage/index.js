@@ -1,10 +1,11 @@
-import { fieldsOf, automaticPlan, defaultAutoLimit, sourceOf, evaluate, selectedActions, literalStatus } from './analysis.js';
+import { fieldsOf, automaticPlan, defaultAutoLimit, validLimit, sourceOf, evaluate, selectedActions, literalStatus, requestFor } from './analysis.js';
 import { mountGeneration } from './generation.js';
 import { manualOptions, copyPreview } from './manual.js';
 import { planRequest } from './selection.js';
 import { mountRangePresets } from './range-presets.js';
 import { verifyWorld } from './books.js';
 import { recoverEvents } from './recovery.js';
+import { inlinePrompt } from './inline.js';
 
 function elements(root, visible) {
     let working = 0;
@@ -48,7 +49,7 @@ function elements(root, visible) {
     return { add, run, flag, notice, busy: () => working > 0 };
 }
 
-const title = mode => ({ read: '只作参考', review: '每次核对', auto: '明确赋值时自动', skip: '不提供' }[mode]);
+const title = mode => ({ read: '只作参考', review: '每次核对', auto: '符合条件时自动保存', skip: '不提供' }[mode]);
 function fieldSelector(root, fields, ui, options) {
     const { add, run } = ui;
     const { automatic, initial } = options;
@@ -61,6 +62,11 @@ function fieldSelector(root, fields, ui, options) {
     const fieldsBox = add(root, 'div', '', 'stack');
     options.groups = fieldsBox;
     const selected = new Map(), panels = new Map(), cards = new Map();
+    const statusTitles = new Map();
+    if (automatic) for (const field of fields) if (field.owner === 'amin.status')
+        statusTitles.set(field.title,(statusTitles.get(field.title) ?? 0)+1);
+    const canAuto = field => automatic && field.owner === 'amin.status' && statusTitles.get(field.title) === 1 &&
+        options.analysis?.canAutoStatus?.(field,options.delivery.value) === true;
     function stats() {
         const needle = filter.value.toLocaleLowerCase().trim();
         let visible = 0, count = 0, chars = 0, hidden = 0;
@@ -82,7 +88,7 @@ function fieldSelector(root, fields, ui, options) {
         }
         summary.textContent = '显示 ' + visible + ' 项，选中 ' + count + '/120 · 字段内容 ' + chars + ' 字符' +
             (hidden ? '，其中有 ' + hidden + ' 个已选字段被筛选隐藏' : '') +
-            (count > 120 || chars > 78000 ? '。范围过大，请减少选材。' : '。实际提示还包括正文及格式说明。');
+            (count > 120 ? '。范围过大，请减少选材。' : '。实际提示还包括正文及格式说明。');
         options.changed?.();
     }
     filter.oninput = stats;
@@ -102,11 +108,11 @@ function fieldSelector(root, fields, ui, options) {
         if (field.hint) add(card, 'small', field.hint, 'muted');
         const select = add(card, 'select', undefined, '', 'field-' + i);
         const modes = ['skip', 'read', 'review'];
-        if (automatic && field.owner === 'amin.status' && field.kind === 'number') modes.push('auto');
+        if (canAuto(field)) modes.push('auto');
         for (const mode of modes) add(select, 'option', title(mode)).value = mode;
         const last = initial?.fields?.find(f => f.key === field.key && (f.title == null || f.title === field.title));
         const mode = !automatic && last?.mode === 'auto' ? 'review' : last?.mode;
-        select.value = mode && modes.includes(mode) ? mode : 'skip';
+        select.value = mode && modes.includes(mode) ? mode : mode === 'auto' ? 'review' : 'skip';
         if (field.applied && !automatic) {
             select.value = 'skip';
             select.disabled = true;
@@ -124,6 +130,31 @@ function fieldSelector(root, fields, ui, options) {
     run(tools, 'all', '显示项设为核对', () => change('review'));
     run(tools, 'readonly', '显示项只读', () => change('read'), 'quiet');
     run(tools, 'none', '全部不提供', () => change('skip'), 'quiet');
+    if (automatic) {
+        const quick = run(tools,'auto-status','可自动的状态栏全选',()=>{
+            for (const [field,select] of selected) if (canAuto(field) && !cards.get(field).hidden)
+                select.value = 'auto';
+            stats();
+        },'primary');
+        quick.title = '将当前显示且符合条件的状态栏字段设为自动保存，其余选择保持不变。仍需核对授权。';
+        tools.prepend(quick);
+        options.updateModes = () => {
+            let count = 0;
+            for (const [field,select] of selected) {
+                const auto = select.querySelector('option[value="auto"]');
+                if (canAuto(field)) {
+                    if (!auto) add(select,'option',title('auto')).value='auto';
+                    count++;
+                } else if (auto) {
+                    if (select.value === 'auto') select.value='review';
+                    auto.remove();
+                }
+            }
+            quick.hidden = !count;
+            stats();
+        };
+        options.updateModes();
+    }
     if (!automatic) options.loadModes = modes => {
         filter.value = '';
         for (const [field,select] of selected) {
@@ -197,34 +228,53 @@ function statusRulePicker(root, tx, choices, ui, check, changed) {
     } };
 }
 
-function automaticBudget(pane, ui, host, saved, include, choices, picker) {
+function automaticBudget(pane, ui, host, saved, include, choices, picker, analysis) {
     const { add } = ui;
-    const label = add(pane,'label','每次自动分析的提示字符上限','field');
+    const previous = !saved ? null : saved.limit === undefined ? defaultAutoLimit : saved.limit;
+    const enabled = ui.flag(pane,'auto-limit-enabled','另设自动分析字符上限',previous !== null);
+    const label = add(pane,'label','每次自动分析的提示字符上限（1000 至 1000000）','field');
     const input = add(label,'input',undefined,'','auto-limit');
     input.type = 'number';
     input.min = '1000';
-    input.max = '78000';
+    input.max = '1000000';
     input.step = '1';
-    input.value = String(saved?.limit === undefined ? defaultAutoLimit : saved.limit);
+    input.value = String(previous ?? defaultAutoLimit);
+    input.disabled = !enabled.checked;
     const estimate = add(pane,'small','','muted','auto-estimate');
     estimate.setAttribute('role','status');
-    add(pane,'small','只计算应用组装的提示，包括规则、格式、所选字段、回复和勾选的相邻输入。回复和输入另限 48000 字符。' +
-        '不含模型预设及宿主附加内容，不等同于模型用量。超限整次跳过，不截断或删字段。调整须重新授权。','muted');
-    function options() {
-        const fields = choices(), limit = Number(input.value);
-        const base = automaticPlan({ floor:1, reply:'' },fields,limit);
-        if (base.overflow) throw Error('仅按当前字段和格式就需要约 ' + base.total +
-            ' 字符，超出上限 ' + base.overflow + ' 字符。请减少字段或调高上限。');
-        return { fields, includeUser:include.checked, limit };
+    const explanation = add(pane,'small','','muted');
+    function options(preview = false) {
+        const fields = choices(), limit = enabled.checked ? Number(input.value) : null;
+        const delivery = picker.delivery.value;
+        if (delivery === 'inline') {
+            if (limit !== null && !validLimit(limit)) throw Error('自动分析上限须为 1000 到 1000000 之间的整数。');
+            if (!fields.length || fields.length > 120 || fields.every(f=>f.mode==='read'))
+                throw Error('请选择至少一个可核对字段，最多 120 项。');
+            const size = inlinePrompt(fields,'0'.repeat(32)).length;
+            if (limit !== null && size > limit) throw Error('附加提示超出上限 ' + (size-limit) + ' 字符，请减少字段或调高上限。');
+            if (preview) return { delivery, size, limit };
+            return { fields, includeUser:false, limit, delivery };
+        }
+        const fixed = analysis?.fixedChars?.() ?? 0;
+        const base = automaticPlan({ floor:1, reply:'' },fields,limit).total + fixed;
+        if (limit !== null && base > limit) throw Error('仅按当前字段、预设和格式就需要约 ' + base +
+            ' 字符，超出上限 ' + (base-limit) + ' 字符。请减少字段或调高上限。');
+        return { fields, includeUser:include.checked, limit, delivery, ...(preview ? {fixed} : {}) };
     }
     function display() {
         try {
-            const { fields, includeUser, limit } = options();
+            const { fields, includeUser, limit, delivery, size, fixed } = options(true);
+            if (delivery === 'inline') {
+                estimate.className = 'muted';
+                estimate.textContent = '同次生成附加提示约 ' + size +
+                    (limit === null ? ' 字符，按连接上下文。' : ' / ' + limit + ' 字符。');
+                return;
+            }
             const source = sourceOf(host.timeline(),includeUser);
-            const plan = automaticPlan(source,fields,limit);
-            estimate.className = plan.overflow ? 'notice error' : 'muted';
-            estimate.textContent = '以当前回复试算 ' + plan.total + ' / ' + limit + ' 字符。' +
-                (plan.overflow ? '超出 ' + plan.overflow + ' 字符，同等长度将跳过。' : '还可容纳 ' + (limit-plan.total) + ' 字符。') +
+            const total = automaticPlan(source,fields,limit).total + fixed;
+            estimate.className = limit !== null && total > limit ? 'notice error' : 'muted';
+            estimate.textContent = '以当前回复试算 ' + total + (limit === null ? '' : ' / ' + limit) + ' 字符，含固定预设 ' + fixed + ' 字符。' +
+                (limit === null ? '按连接上下文，不另设字符上限。' : total > limit ? '超出 ' + (total-limit) + ' 字符，同等长度将跳过。' : '还可容纳 ' + (limit-total) + ' 字符。') +
                 '新回复会重新计算。';
         } catch (error) {
             estimate.className = 'muted';
@@ -232,7 +282,18 @@ function automaticBudget(pane, ui, host, saved, include, choices, picker) {
         }
     }
     picker.changed = include.onchange = input.oninput = display;
-    display();
+    enabled.onchange = () => { input.disabled = !enabled.checked; display(); };
+    picker.delivery.onchange = () => {
+        const inline = picker.delivery.value === 'inline';
+        include.parentElement.hidden = include.disabled = inline;
+        if (inline) include.checked = false;
+        explanation.textContent = (inline ?
+            '只计随正文附加的字段和规则。不重发本楼，不附加分析预设。不符合自动条件的变化留待核对。' :
+            '另发一次请求，计入固定分析预设、规则、字段、回复及勾选的用户输入。仅完整回复恰为“组名 · 字段名=数值”时可自动保存单项。') +
+            '确认超限时跳过，不截断。更改需重新授权。';
+        picker.updateModes();
+    };
+    picker.delivery.onchange();
     return options;
 }
 
@@ -245,7 +306,7 @@ function review(root, job, ui, commit, discard) {
     if (!events.length) {
         add(box, 'p', '本次没有可确认的变化。正文和资料保持不变。');
         run(box, 'done', '返回', discard);
-        return;
+        return box;
     }
     add(box, 'p', '同一事件的动作一起选择。取消勾选可以略过独立事件。', 'muted');
     if (recovery) {
@@ -288,6 +349,7 @@ function review(root, job, ui, commit, discard) {
         } catch (error) { total.textContent = error.message; apply.disabled = true; }
     }
     refresh();
+    return box;
 }
 
 // Only the lifetime of this chat and this candidate can retain a suggestion.
@@ -325,20 +387,28 @@ export function activate(ctx) {
         return {floor:job.source.floor,events:job.events.map(({reason,quote,descriptions})=>
             ({reason,quote,descriptions:[...descriptions]}))};
     }
-    async function afterReply({ tx, fields, includeUser, request, limit = defaultAutoLimit }) {
+    async function afterReply({ tx, fields, includeUser, request, limit = defaultAutoLimit, inlineOutput }) {
         if (running || disposed || ctx.signal.aborted) return;
         running = true;
         try {
             if (pending) { pending=null; announce(); }
-            status = '正在单独分析已完成的回复…';
+            const inline = typeof inlineOutput === 'string';
+            status = inline ? '正在核对随正文生成的变化…' : '正在单独分析已完成的回复…';
             refresh?.();
+            if (inline) includeUser = false;
             const source = sourceOf(ctx.host.timeline(), includeUser);
-            const job = {source,tx,includeUser,limit,authorization:ctx.analysis?.current?.()?.id};
+            const grant = ctx.analysis?.current?.();
+            if (grant && (grant.delivery ?? 'separate') !== (inline ? 'inline' : 'separate'))
+                throw Error('本楼结果与当前授权方式不匹配，未另发请求。');
+            const job = {source,tx,includeUser,limit,authorization:grant?.id};
             requireCandidate(job);
-            const { prompt, total, overflow } = automaticPlan(source,fields,limit);
-            if (overflow) throw Error('自动分析提示 ' + total + ' / ' + limit + ' 字符，超出 ' + overflow +
-                ' 字符。已跳过，未向模型发送。可减少字段或调整上限后重新授权。');
-            const output = await request(prompt);
+            let output = inlineOutput;
+            if (!inline) {
+                const { prompt, total, overflow } = automaticPlan(source,fields,limit);
+                if (overflow) throw Error('自动分析提示 ' + total + ' / ' + limit + ' 字符，超出 ' + overflow +
+                    ' 字符。已跳过，未向模型发送。可减少字段或调整上限后重新授权。');
+                output = await request(prompt);
+            }
             await tx.verify();
             requireCandidate(job);
             let events, recovery;
@@ -351,9 +421,13 @@ export function activate(ctx) {
                 catch { throw error; }
                 events = recovery.events;
             }
-            if (!recovery && literalStatus(source, fields, events) && tx.applyAutomatic) {
-                await tx.applyAutomatic(selectedActions(events).commands);
-                status = '已按授权更新本楼明确指定的数值，可在进度历史撤销。';
+            const commands = !recovery && tx.applyAutomatic ? events.flatMap(event=>event.commands) : [];
+            const permitted = commands.length && commands.every(c=>c.method === 'applyTarget' &&
+                c.owner === 'amin.status' && fields.some(f=>f.owner === c.owner && f.id === c.arg.id && f.mode === 'auto'));
+            if (permitted && (inline ? tx.canApplyAutomatic?.(commands) === true :
+                literalStatus(source,fields,events) && (!tx.canApplyAutomatic || tx.canApplyAutomatic(commands) === true))) {
+                await tx.applyAutomatic(commands);
+                status = '已按授权更新本楼 ' + commands.length + ' 项状态，可在进度历史撤销。';
             } else {
                 pending = events.length ? { ...job, events, recovery } : null;
                 status = recovery ? '分析结果有缺漏，取回 ' + events.length + ' 个完整事件待手动核对，未自动保存。'
@@ -442,15 +516,94 @@ export function activate(ctx) {
             }
             const automatic = tab === 'automatic';
             const saved = ctx.analysis?.current();
+            const method = saved?.delivery === 'inline' ? '同次生成' : '独立分析';
+            function enableStatus(parent) {
+                if (saved || !ctx.analysis?.enableStatus) return;
+                const group = add(parent,'div','','stack');
+                work.shortcut = group;
+                run(group,automatic ? 'enable-status' : 'quick-status','随正文更新状态栏',async ()=>{
+                    check();
+                    if (ctx.analysis.current()) throw Error('已有自动分析授权，请先核对现有范围。');
+                    const enabled = await ctx.analysis.enableStatus(signal);
+                    check();
+                    if (enabled !== true) return notice('已取消，未开启自动分析。');
+                    if (!automatic) drop('automatic');
+                    draw();
+                    sessions.get(tab)?.notice('已授权随正文更新状态栏。可在自动分析页查看或撤销。');
+                },'primary');
+                add(group,'small','只选可自动保存且能明确区分的状态字段。确认明细后随正文生成，不另发请求。','muted');
+            }
+            function retry(parent, previous, start) {
+                add(parent,'small',previous ?
+                    '仅用本楼正文和未处理的授权字段。确认发送后，有效的新建议会替换本批，保存仍需确认。' :
+                    '仅用本楼正文和未处理的授权字段。另发一次请求，发送和保存均需确认。','muted');
+                run(parent,'reanalyze','手动再分析本楼',async () => {
+                    if (start?.disabled || start?.hidden || running || pending && pending !== previous) return;
+                    if (start) start.disabled = true;
+                    const old = work.review;
+                    if (old) old.inert = true;
+                    try {
+                        const current = () => {
+                            check();
+                            if ((pending ?? null) !== previous || previous && currentJob() !== previous)
+                                throw Error('待核对的建议已改变，请重新打开。');
+                        };
+                        current();
+                        const source = sourceOf(ctx.host.timeline());
+                        // Only a validated replacement survives closing the editor.
+                        // The model request itself always belongs to this view.
+                        const tx = await ctx.analysis.reopen(saved.id,ctx.signal);
+                        current();
+                        const job = { source, tx, includeUser:false, authorization:saved.id,
+                            limit:saved.limit === undefined ? defaultAutoLimit : saved.limit };
+                        const assertActive = () => { current(); requireCandidate(job); };
+                        assertActive();
+                        const fields = fieldsOf(tx).flatMap(f=>{
+                            const row = saved.fields.find(r=>r.key === f.key && r.owner === f.owner &&
+                                r.id === f.id && r.title === f.title);
+                            if (!row || f.manualOnly || f.applied || !['read','review','auto'].includes(row.mode)) return [];
+                            if (ctx.analysis.permitted(f.owner,f) !== true)
+                                throw Error('授权字段已变化，请先重新核对授权。');
+                            return [{...f,mode:row.mode === 'auto' ? 'review' : row.mode}];
+                        });
+                        if (!fields.some(f=>f.mode === 'review'))
+                            throw Error('没有本楼可核对的授权字段。已处理的字段请在历史中查看或撤销。');
+                        const verify = async () => { assertActive(); await tx.verify(); assertActive(); };
+                        const prompt = requestFor(source,fields);
+                        await verify();
+                        const text = await ctx.host.generate(prompt,{signal,assertActive,verify,inputOnly:true});
+                        await verify();
+                        const events = evaluate(text,source,fields,tx);
+                        if (!events.length) {
+                            if (previous) return notice('没有新变化，原建议和勾选已保留。');
+                            work.overview.hidden = start.hidden = true;
+                            review(area,{source,tx,events},ui,draw,draw);
+                            return;
+                        }
+                        tx.validate(selectedActions(events).commands);
+                        assertActive();
+                        pending = { ...job,events };
+                        status = '再分析得到 ' + events.length + ' 个变化，尚未保存。';
+                        announce();
+                        draw();
+                    } finally {
+                        if (start) start.disabled = false;
+                        if (old) old.inert = false;
+                    }
+                },'primary');
+            }
             if (automatic) {
                 add(area, 'h3', saved?.paused ? '本聊天的自动分析已暂停' : saved ? '本聊天已授权自动分析' : '本聊天尚未授权');
+                enableStatus(area);
                 if (saved?.paused) add(area, 'p', saved.paused, 'notice error');
-                add(area, 'p', '只在酒馆完成新回复后发起一次独立请求，可能产生费用。切换候选、读档和普通编辑不会发起请求。');
+                add(area, 'p', '同次生成随正文返回变化，不另发请求。独立分析在新回复完成后另发一次请求，可能产生费用。');
                 if (saved) {
+                    add(area,'strong','当前方式 · '+method,'','current-delivery');
                     add(area,'p',saved.limit === undefined ? '旧授权没有设置上限，当前按每次 ' + defaultAutoLimit +
-                        ' 字符执行。调整请重新授权。' : '已授权上限 · 每次 ' + saved.limit + ' 字符。','muted','auto-current');
+                        ' 字符执行。调整请重新授权。' : saved.limit === null ? '已授权按连接上下文发送，不另设字符上限。' :
+                        '已授权上限 · 每次 ' + saved.limit + ' 字符。','muted','auto-current');
                     add(area, 'p', saved.route + ' · ' + saved.fields.length + ' 个字段' +
-                        (saved.includeUser ? ' · 带入相邻用户输入' : ' · 仅正文'));
+                        (saved.delivery === 'inline' ? '' : saved.includeUser ? ' · 带入相邻用户输入' : ' · 仅正文'));
                     const scope = add(area, 'details', '', 'stack', 'auto-fields');
                     add(scope, 'summary', '已授权字段 · ' + saved.fields.length);
                     for (const field of saved.fields) add(scope, 'small', field.title + ' · ' + title(field.mode), 'muted');
@@ -465,7 +618,7 @@ export function activate(ctx) {
                         sessions.get(tab)?.notice('已撤销，不会再发起自动分析。');
                     });
                 }
-                add(area, 'p', '默认由你确认所有变化。只有单条完整回复恰好为“组名 · 字段名=数值”，且这个状态数值已逐项授权，才允许自动保存。', 'muted');
+                add(area, 'p', '只自动保存明确授权且符合条件的状态栏字段。一批中有任何一项需要核对，整批交给你确认。', 'muted');
             } else {
                 const existed = !!pending;
                 const job = currentJob();
@@ -490,7 +643,9 @@ export function activate(ctx) {
                             throw Error('本批建议已失效。');
                         }
                     };
-                    review(area, { ...job, verify }, ui, clear, clear);
+                    add(area,'small','当前方式 · '+method,'muted','view-delivery');
+                    if (saved && !saved.paused) retry(area,job);
+                    work.review = review(area, { ...job, verify }, ui, clear, clear);
                     return;
                 }
                 const overview = add(area, 'section', '', 'panel stack', 'summary');
@@ -503,8 +658,9 @@ export function activate(ctx) {
                     add(overview, 'strong', '核对当前回复');
                     add(overview, 'p', error.message, 'muted');
                 }
-                add(overview, 'small', '自动分析' + (saved?.paused ? '已暂停' :
-                    saved ? '已开启 · ' + saved.fields.length + ' 个字段' : '未开启'), 'muted');
+                if (saved) add(overview,'small','当前方式 · '+method+
+                    (saved.paused ? '（已暂停）' : ' · '+saved.fields.length+' 个字段'),'muted','view-delivery');
+                else enableStatus(overview);
                 work.overview = overview;
                 if (running) return;
             }
@@ -513,10 +669,12 @@ export function activate(ctx) {
                 check();
                 if (!tx) return;
                 work.verify = () => tx.assertActive();
-                const fields = fieldsOf(tx).filter(f=>!automatic || !f.manualOnly);
+                // Grant future replies independently of this floor's receipts.
+                const fields = automatic ? fieldsOf(tx).filter(f=>!f.manualOnly).map(f=>({...f,applied:false})) : fieldsOf(tx);
                 if (!fields.length) throw Error('没有可建议修改的字段。请先保存资料，或在人物与世界面板中开启建议权限。');
                 start.hidden = true;
                 if (work.overview) work.overview.hidden = true;
+                if (work.shortcut) work.shortcut.hidden = true;
                 const pane = add(area, 'div', '', 'panel stack');
                 add(pane, 'strong', tx.label + ' · 版本 ' + tx.version);
                 if (!automatic) {
@@ -527,10 +685,17 @@ export function activate(ctx) {
                 }
                 const template = automatic ? null : ctx.preferences?.read();
                 const initial = !automatic && template?.value?.manual ? template.value.manual : saved;
+                let delivery;
+                if (automatic) {
+                    delivery = add(add(pane,'label','分析方式','field'),'select',undefined,'','delivery');
+                    add(delivery,'option','同次生成 · 随正文返回').value='inline';
+                    add(delivery,'option','独立分析 · 另发一次请求').value='separate';
+                    delivery.value = saved && saved.delivery !== 'inline' ? 'separate' : 'inline';
+                }
                 const include = flag(pane, 'input', '包含紧邻本楼的用户输入', !!initial?.includeUser);
-                const picker = { automatic, initial };
+                const picker = { automatic, initial, delivery, analysis:ctx.analysis };
                 const choices = fieldSelector(pane, fields, ui, picker);
-                const readBudget = automatic && automaticBudget(pane,ui,ctx.host,saved,include,choices,picker);
+                const readBudget = automatic && automaticBudget(pane,ui,ctx.host,saved,include,choices,picker,ctx.analysis);
                 const actions = add(pane, 'div', '', 'row');
                 pane.insertBefore(actions, picker.groups);
                 run(actions, 'reset', '重新选择', () => draw(), 'quiet');
@@ -557,8 +722,8 @@ export function activate(ctx) {
                         const items = choices().map(({ key, mode }) => ({ key, mode }));
                         if (items.length > 120) throw Error('请减少选中的字段。');
                         const options = controls.options();
-                        if (!Number.isInteger(options.limit) || options.limit < 1000 || options.limit > 78000)
-                            throw Error('资料上限须为 1000 到 78000 之间的整数。');
+                        if (!validLimit(options.limit))
+                            throw Error('资料上限须为 1000 到 1000000 之间的整数。');
                         await ctx.preferences.write({ ...template.value,
                             manual: { includeUser: include.checked, fields: items, options } }, template.version);
                         check();
@@ -797,6 +962,7 @@ export function activate(ctx) {
                 abort.type = 'button';
                 abort.hidden = true;
             }, 'primary');
+            if (!automatic && saved && !saved.paused) retry(work.overview,null,start);
         }
         refresh = () => { if (tab === 'view') draw(); else drop('view'); };
         function close() {
@@ -829,5 +995,5 @@ export function activate(ctx) {
         if (!tab) switchTo(nav?.current ?? 'view');
         return close;
     }
-    return { mount, afterReply, suggestions, dispose() { disposed=true; pending = null; closeView?.(); } };
+    return { mount, afterReply, inlinePrompt, suggestions, dispose() { disposed=true; pending = null; closeView?.(); } };
 }

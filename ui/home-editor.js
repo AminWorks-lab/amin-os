@@ -101,7 +101,9 @@ export function editDesktop(ui, { items, draft, preview, accept, cancel, session
         select('首排数量', 'desktop-floor-count', { 2:'2 个', 3:'3 个', 4:'4 个', 6:'6 个', 99:'全部' },
             draft.floorCount, n => { draft.floorCount = Number(n); }),
         select('对齐方式', 'desktop-floor-align', { start:'靠左', center:'居中', end:'靠右' },
-            draft.floorAlign, value => { draft.floorAlign = value; }));
+            draft.floorAlign, value => { draft.floorAlign = value; }),
+        select('楼层面板', 'desktop-floor-panels', {single:'单开 · 整个聊天只展开一个',multiple:'多开 · 先打开的排在上方'},
+            draft.floorPanelMode, value => { draft.floorPanelMode = value; }));
     const latest = element('label', 'check'), toggle = element('input');
     toggle.type = 'checkbox';
     toggle.dataset.testid = 'desktop-latest';
@@ -114,7 +116,8 @@ export function editDesktop(ui, { items, draft, preview, accept, cancel, session
     showSaves.checked = draft.floorSaves !== false;
     showSaves.onchange = () => { draft.floorSaves = showSaves.checked; };
     saves.append(showSaves, label('最新楼显示存档与历史'));
-    floor.append(floorOptions, latest, saves, element('p', 'muted', '应用入口可在应用中心单独隐藏。'));
+    floor.append(floorOptions,element('p','muted','单开时，打开新面板会收起其他楼层面板并保留输入。多开时，同一楼按打开顺序排列。'),
+        latest, saves, element('p', 'muted', '应用入口可在应用中心单独隐藏。'));
     editFloorTools(ui,floor,draft,items);
     const available = () => arrangeApps(items, draft).apps;
     if (!available().length) {

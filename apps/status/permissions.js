@@ -16,11 +16,11 @@ export function mountPermissions({ root, add, button, bind, active, confirm, dat
     let revision = 0;
     function measure(rows) {
         const size = rows.reduce((sum, row) => sum + row.title.length + row.text.length, 0);
-        return { size, over: rows.length > 500 || size > 100000 };
+        return { size, over: rows.length > 500 };
     }
     function preview(selected) {
         const rows = reminders(saved, { remind: selected });
-        if (measure(rows).over) throw Error('已超出正文提示的总量限制，请减少所选字段。');
+        if (measure(rows).over) throw Error('正文提示最多提供 500 项，请减少所选字段。');
         return rows.map(row => row.text).join('\n');
     }
     const all = button(actions, '全选当前已存字段', 'share-all', async () => {
@@ -76,7 +76,7 @@ export function mountPermissions({ root, add, button, bind, active, confirm, dat
         heading.textContent = '正文提供与联动锁定 · 已选 ' + count + ' / ' + ids.length;
         state.className = over ? 'notice error' : 'muted';
         state.textContent = '仅提供勾选字段的分组名、名称、类型与已存值。' +
-            (count ? '本候选已选约 ' + size + ' 字符，所有应用合计上限 500 项、10 万字符。' : '') +
+            (count ? '本候选已选约 ' + size + ' 字符，所有应用合计最多 500 项。生成时预留回复空间，放不下则整组跳过。' : '') +
             (over ? '已超限，请排除部分字段。' : '') +
             (other ? '另有 ' + other + ' 项不在本候选中，全部排除时一并取消。' : '');
     }

@@ -1,4 +1,4 @@
-import { definition, draftPrompt, exportSkills, importSkills, removeGroup } from './library.js';
+import { definition, draftPrompt, draftText, exportSkills, importSkills, removeGroup, text } from './library.js';
 import { showBookPicker } from './book-view.js';
 
 export const modes = [['targeted','指定对象'], ['direct','直接发动，无指定目标']];
@@ -45,19 +45,25 @@ function editor(ui, item, verifySource) {
     originalRuleButton(ui, box, fields.rule, () => fields.original.value);
     const current = () => ({ ...item, ...Object.fromEntries(Object.entries(fields).map(([k, el]) => [k, el.value])) });
     if (host.generate && host.canGenerate?.()) {
-        const draft = ui.details(box, '用酒馆模型起草提醒');
+        const draft = ui.details(box, '用 AI 起草提醒');
+        note(draft, '起草材料为名称、能力原文、现有规则和补充要求。需要创作新设定时，请在补充要求里写明范围。');
         const request = field(draft, '补充要求', 'request', '', 'textarea');
         const output = add(draft, 'div', '', 'stack');
         button(draft, '预览并起草', 'draft', async () => {
             const verify = guard();
             const prompt = draftPrompt(current(), request.value);
-            const result = await host.generate(prompt, { signal, assertActive: verify });
+            const result = await host.generate(prompt, { signal, assertActive: verify,
+                verify: verifySource ? () => verifySource(verify) : undefined });
             verify();
-            if (typeof result !== 'string' || !result.trim()) throw Error('模型没有返回可编辑的提醒。');
+            const reminder = draftText(result);
             output.replaceChildren();
-            const candidate = field(output, '可修改的草稿', 'candidate', result, 'textarea');
-            button(output, '采用到提醒规则', 'adopt', () => {
+            const candidate = field(output, '可修改的草稿', 'candidate', reminder, 'textarea');
+            button(output, '采用到提醒规则', 'adopt', async () => {
                 if (prompt !== draftPrompt(current(), request.value)) throw Error('起草依据已变化，请重新起草。');
+                text(candidate.value, '提醒草稿', 8000, true);
+                const active = guard();
+                if (verifySource) await verifySource(active);
+                active();
                 fields.rule.value = candidate.value;
                 fields.rule.oninput();
                 output.replaceChildren();
@@ -65,7 +71,7 @@ function editor(ui, item, verifySource) {
             });
             mark();
         });
-    } else note(box, '酒馆模型未授权或不可用，可以直接手写提醒。');
+    } else note(box, 'AI 未授权或不可用，可以直接手写提醒。');
     button(box, '保存能力', 'save-skill', async () => {
         if (verifySource) {
             const verify = guard();

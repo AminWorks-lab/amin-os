@@ -155,14 +155,15 @@ test('联动取回 · 不从错误根、未闭合事件、夹杂指令和超限�
     assert.equal(env.read(I).accounts[0].balance,10000);
 });
 
-test('联动 · 请求只包括勾选字段和相邻输入，拒绝未完成或超长正文', async () => {
+test('联动 · 请求只包括勾选字段和相邻输入，拒绝未完成正文，保留长回复全文', async () => {
     const { env, fields, source } = await purchaseContext();
     const prompt = requestFor(source, fields);
     assert.match(prompt, /100\.00/u);
     assert.doesNotMatch(prompt, /别带入机密附件|旅店|w\.balance|instance-/u);
     assert.match(requestFor(sourceOf(env.ctx.host.timeline(), true), fields), /机密附件/u);
     assert.throws(() => sourceOf([{ text: '只到用户输入', isUser: true }]));
-    assert.throws(() => sourceOf([{ text: '长'.repeat(48001) }]));
+    const long = '长'.repeat(100001)+'尾';
+    assert.ok(requestFor(sourceOf([{text:long}]),fields).includes(long));
     assert.throws(() => requestFor(source, [{ ...fields[0], mode: 'read' }]));
     assert.equal(env.sent.length, 0);
 });

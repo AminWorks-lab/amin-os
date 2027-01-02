@@ -72,7 +72,10 @@ export function transaction({ source, frame, list, prefs, preferenceVersion, ass
         for (const target of targets) {
             ensure(typeof target.id === 'string' && typeof target.value === 'string' &&
                 typeof target.title === 'string' && !table.has(target.id), 'INVALID_TARGET', '可修改字段的标识重复或格式无效。');
-            if (target.manualOnly && (background || source !== LINK)) continue;
+            // Character bindings, effect cycles and dice settlements choose
+            // status numbers by ID in the foreground, never by matching text.
+            const statusReview = id === STATUS && (source === CHARACTER || source === EFFECTS || source === DICE);
+            if (target.manualOnly && (background || (source !== LINK && !statusReview))) continue;
             if (permitted(id, target)) {
                 if (background && mayAuto && id === STATUS && targets.filter(t => t.title === target.title).length !== 1) {
                     ensure(false, 'AMBIGUOUS', '自动分析字段存在相同名称，请手动确认。');
@@ -233,7 +236,13 @@ export function transaction({ source, frame, list, prefs, preferenceVersion, ass
     return Object.freeze({ owners, label: frame.label, key: frame.key, version: frame.head + 1,
         assertActive: check, verify, query, commit: (commands, label, options) => run(commands, label, false, options?.verify),
         ...(statusRules ? { statusRules } : {}),
-        ...(mayAuto ? { applyAutomatic: commands => run(commands, '已授权的状态更新', true) } : {}),
+        ...(mayAuto ? {
+            canApplyAutomatic(commands) {
+                check();
+                return background && source === LINK && mayAuto(commands) === true;
+            },
+            applyAutomatic: commands => run(commands, '已授权的状态更新', true),
+        } : {}),
         applied(owner, target) { check(); return known.get(owner)?.has(target) && applied(owner, target); },
         validate(input) { prepare(input); return true; },
     });

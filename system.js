@@ -114,8 +114,8 @@ export function startPlatform({ document, getContext, surface, preview = false,
         },
         async provide(request) {
             const ready = session ?? await pending;
-            if (!ready || request.scope !== active || !ready.hasPrompts()) return null;
-            return ready.materials({ signal: request.signal, excludeLast: request.excludeLast });
+            if (!ready || request.scope !== active || !ready.hasPrompts() && !ready.hasInline()) return null;
+            return ready.generationMaterials({ signal: request.signal, excludeLast: request.excludeLast });
         },
         report: notice => { if (!disposed && active) shell.report(notice); },
     });

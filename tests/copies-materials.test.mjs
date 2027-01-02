@@ -127,16 +127,51 @@ ui('确认模型请求时换群成员阻止发送，得到草稿后改世界书�
     }
 });
 
-ui('重复原卡编号或超长追加取材均拒绝，不静默截断',async t=>{
+ui('原卡、聊天和世界书合计超过十万字符仍完整交给连接，不发送未勾选内容',async t=>{
     const f=await fixture(t);
-    f.data.characters[0].description='甲'.repeat(60000);
+    const card='甲'.repeat(70000)+'原卡末尾';
+    const book='乙'.repeat(60000)+'世界书末尾';
+    f.data.characters[0].description=card;
+    f.book.entries[0].content=book;
     await f.click('materials-characters');
     f.get('materials-card-pick-0').click();
+    f.get('recent').click();
+    await f.click('materials-load-world');
+    f.get('materials-book-pick-0').click();
     await f.click('generate');
-    assert.equal(f.sent.length,0);
-    assert.match(f.warnings.at(-1),/60000/u);
+    assert.equal(f.sent.length,1,f.warnings.join());
+    const input=JSON.parse(f.sent[0].split('\n').at(-1));
+    assert.deepEqual(input.取材.map(row=>row.text),[
+        '描述\n'+card,...f.data.chat.slice(-5).map(m=>m.mes),book,
+    ]);
+    assert.doesNotMatch(f.sent[0],/未选条目|旅人乙的特征|private/u);
+    assert.doesNotMatch(JSON.stringify(f.value),/原卡末尾|世界书末尾/u);
+});
+
+ui('单份要求超过十万字符不截断，过长模型回复仍拒绝且可重试',async t=>{
+    const f=await fixture(t);
+    const request='补充'.repeat(51000)+'要求末尾';
+    f.fill('request',request);
+    const send=f.host.generate;
+    f.host.generate=async(...args)=>{
+        await send(...args);
+        return JSON.stringify({title:'不能采用',text:'地点：'+'甲'.repeat(80001)});
+    };
+    await f.click('generate');
+    assert.equal(JSON.parse(f.sent[0].split('\n').at(-1)).要求,request);
+    assert.match(f.warnings.at(-1),/回复过长/u);
+    assert.equal(f.get('use-new'),null);
+    f.host.generate=send;
+    await f.click('generate');
+    assert.equal(f.sent[1],f.sent[0]);
+    assert.ok(f.get('use-new'));
+});
+
+ui('原卡编号重复仍拒绝，不发送歧义资料',async t=>{
+    const f=await fixture(t);
     const row={kind:'character',id:'same',text:'甲',source:'原卡',title:'姓名'};
     f.host.listSources=async()=>[row,row];
     await f.click('materials-characters');
     assert.match(f.warnings.at(-1),/重复/u);
+    assert.equal(f.sent.length,0);
 });

@@ -18,7 +18,7 @@ const wait = () => {
     return { resolve, promise };
 };
 
-async function fixture({ skills = [], count = 3 } = {}) {
+async function fixture({ skills = [], count = 3, generate } = {}) {
     const files = { 海岛:{ entries:Array.from({length:count}, (_, i) => row(i)) }, 其他:{ entries:[row(0)] } };
     const reads = [], writes = [];
     const ctx = { aminPreview:true, worldNames:['其他','海岛'], chatMetadata:{ integrity:'chat', world_info:'海岛' },
@@ -31,7 +31,8 @@ async function fixture({ skills = [], count = 3 } = {}) {
     let prefs = { ...defaults(), groups:[{ id:'group', name:'通用' }], skills };
     const h = { ctx, files, reads, writes, bookLibrary, prefs:() => prefs };
     const ui = setup('effects', mountEditor, effects.empty(), {
-        host:{ bookLibrary, listSources:() => assert.fail('应仅读取所选书'), generate:() => assert.fail('不需要模型') },
+        host:{ bookLibrary, listSources:() => assert.fail('应仅读取所选书'), canGenerate:()=>!!generate,
+            generate:generate??(()=>assert.fail('不需要模型')) },
         preferences:{ read:() => ({value:prefs, version:0}), async write(next, version) {
             if (h.fail) throw Error('磁盘已满');
             assert.equal(version,writes.length);
@@ -217,6 +218,34 @@ test('能力库 · 先后选书乱序返回、确认前变更勾选、关闭窗�
     x.abort();
     closing.resolve(x.files.其他);
     await again;
+    assert.equal(x.writes.length,0);
+});
+
+test('能力库 · 从世界书复制后起草和采用都需原条目仍然有效，草稿可改但不可超长',async()=>{
+    let sent=0;
+    const x=await fixture({async generate(prompt,options) {
+        await options.verify();
+        sent++;
+        await options.verify();
+        return JSON.stringify({text:'注意潮水'});
+    }});
+    await x.open();
+    await x.click('copy-0');
+    x.set('rule','保留');
+    await x.click('draft');
+    assert.equal(x.get('candidate').value,'注意潮水');
+    x.set('candidate','海'.repeat(8001));
+    await x.click('adopt');
+    assert.equal(x.get('rule').value,'保留');
+    x.set('candidate','涨潮才有效');
+    x.files.海岛.entries[0].disable=true;
+    await x.click('adopt');
+    assert.equal(x.get('rule').value,'保留');
+    await x.click('draft');
+    assert.equal(sent,1);
+    x.files.海岛.entries[0].disable=false;
+    await x.click('adopt');
+    assert.equal(x.get('rule').value,'涨潮才有效');
     assert.equal(x.writes.length,0);
 });
 

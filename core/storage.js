@@ -69,10 +69,13 @@ export function validateRecord(record, key) {
         if (own(value, 'analysis')) {
             const rule = value.analysis;
             if (!value.enabled || !object(rule) || !id(rule.id) || typeof rule.includeUser !== 'boolean' ||
-                (own(rule, 'limit') && (!number(rule.limit) || rule.limit < 1000 || rule.limit > 78000)) ||
+                (own(rule, 'delivery') && rule.delivery !== 'separate' && !(rule.delivery === 'inline' && !rule.includeUser)) ||
+                (own(rule, 'limit') && rule.limit !== null && (!number(rule.limit) || rule.limit < 1000 || rule.limit > 1000000)) ||
                 typeof rule.route !== 'string' || !/^[0-9a-f]{64}$/u.test(rule.stamp) ||
                 !Array.isArray(rule.fields) || !rule.fields.length || rule.fields.length > 120 ||
                 rule.fields.some(f => !object(f) || !packageId(f.owner) || !id(f.instance) ||
+                    (rule.delivery === 'inline' && f.mode === 'auto' &&
+                        (f.owner !== 'amin.status' || !['number','text','boolean'].includes(f.kind))) ||
                     !record.apps[f.owner]?.enabled || record.apps[f.owner].instance !== f.instance ||
                     !['read', 'review', 'auto'].includes(f.mode) || !number(f.version) ||
                     typeof f.id !== 'string' || !f.id || typeof f.title !== 'string' ||

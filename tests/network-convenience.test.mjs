@@ -243,7 +243,7 @@ test('势力 · 空白页选书补齐、同类同名跳过，不复制原文，�
     host.generate=async(prompt,grant)=>{
         prompts.push(prompt);
         await grant.verify?.();grant.assertActive();
-        if(prompt.includes('只返回 JSON 数组'))return JSON.stringify([entry,entry,{...entry,name:'第二项'}]);
+        if(prompt.startsWith('从编号材料'))return JSON.stringify({items:[entry,entry,{...entry,name:'第二项'}]});
         if(prompt.includes('独立评估'))return '评估结果';
         return '[]';
     };

@@ -179,6 +179,11 @@ def exercise(page, url, capture):
     print('PASS 03 A/B/group homes, separate drafts, settings and grants, reload, auto playback, stop on leave')
 
     click('nav-home')
+    # This case intentionally keeps the first floor open while reading the second.
+    click('desktop-edit')
+    tid('desktop-floor-panels').select_option('multiple')
+    click('desktop-save')
+    expect(tid('desktop-edit')).to_be_visible()
     click('minimize')
     first = page.locator('.mes[mesid="0"]')
     write_key = first.locator('[data-amin-app="amin.writing"]')

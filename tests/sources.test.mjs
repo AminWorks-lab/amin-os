@@ -136,10 +136,25 @@ test('不携带可执行标记、指令或媒体，来源列表保留普通中�
     assert.deepEqual((await list('world')).map(r => r.text), ['3 < 5']);
 });
 
+test('单条十二万字角色和世界书完整读取，按编号复核仍受总量约束', async () => {
+    const { ctx, list, scope } = fixture();
+    const content = '原'.repeat(119999) + '尾';
+    ctx.characters[0].data = { description: content };
+    ctx.chatMetadata.world_info = '车站';
+    ctx.readPreviewWorld = () => ({ entries: [{ uid: 1, content }] });
+    for (const kind of ['character', 'world']) {
+        const [row] = await list(kind);
+        assert.equal(row.text, kind === 'world' ? content : '描述\n' + content);
+        assert.deepEqual(await listSources(kind, { ...scope, ids: [row.id] }), [row]);
+    }
+    ctx.readPreviewWorld = () => ({ entries: [1, 2].map(uid => ({ uid, content: '字'.repeat(1_000_000) })) });
+    await assert.rejects(list('world'), { code: 'SOURCE_LIMIT' });
+});
+
 test('拒绝未声明来源、大条目和过多条目，不静默截断', async () => {
     const { ctx, list } = fixture();
     await assert.rejects(list('all'), { code: 'SOURCE_KIND' });
-    ctx.characters[0].data.description = '文'.repeat(100001);
+    ctx.characters[0].data.description = '文'.repeat(2_000_001);
     await assert.rejects(list('character'), { code: 'SOURCE_LIMIT' });
     ctx.chatMetadata.world_info = '车站';
     ctx.readPreviewWorld = () => ({ entries: Array.from({ length: 501 }, (_, uid) => ({ uid, content: '测试' })) });

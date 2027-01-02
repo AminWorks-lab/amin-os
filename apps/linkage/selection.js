@@ -1,4 +1,4 @@
-import { composeRequest, duplicateReference, promptField } from './analysis.js';
+import { composeRequest, duplicateReference, promptField, validLimit } from './analysis.js';
 
 export const sources = { app: '应用提供现值', preset: '由模型预设提供现值', world: '由所选世界书提供现值' };
 const reportKey = item => JSON.stringify([item.title, item.text]);
@@ -64,8 +64,8 @@ export function planRequest(source, catalogue, selected, opts = {}) {
         references = [], world = [],
     } = opts;
     const issues = [];
-    const cap = budget ? limit : 78000;
-    if (!Number.isInteger(cap) || cap < 1000 || cap > 78000) issues.push('资料上限须为 1000 到 78000 之间的整数。');
+    const cap = budget ? limit : null;
+    if (budget && !validLimit(limit)) issues.push('资料上限须为 1000 到 1000000 之间的整数。');
     const granted = new Map(catalogue.filter(f => !f.applied).map(f => [f.key, f]));
     const permissions = new Map();
     for (const row of selected) {
@@ -76,11 +76,15 @@ export function planRequest(source, catalogue, selected, opts = {}) {
         }
         const providedBy = Object.hasOwn(via, field.owner) ? via[field.owner] : origin;
         if (!Object.hasOwn(sources, providedBy)) { issues.push('资料来源无效。'); continue; }
-        permissions.set(row.key,{ ...field, mode: row.mode, providedBy });
+        // Restrict the actual evaluator (including pasted and recovered
+        // events), not just the model instructions for a purchase-only run.
+        const mode = action === 'purchase' && !field.paid ? 'read' : row.mode;
+        permissions.set(row.key,{ ...field, mode, providedBy });
     }
     const choices = allocation([...permissions.values()], new Set(pinned), scene);
     const required = choices.filter(r => r.required);
-    if (!required.some(r => r.field.mode === 'review')) issues.push('请选择至少一个可建议修改的字段。');
+    if (!required.some(r => r.field.mode === 'review')) issues.push(action === 'purchase'
+        ? '只核对购入时，请选择一个允许核对的账户。' : '请选择至少一个可建议修改的字段。');
     const separate = delivery === 'preset' && world.length > 0;
     const refs = referencesOf(required.map(r => r.field), references, world, separate);
     const books = refs.books.length ? JSON.stringify(refs.books) : '';
@@ -111,7 +115,7 @@ export function planRequest(source, catalogue, selected, opts = {}) {
     const request = composeRequest(source, fields, { ...fixed, references: ready.references });
     const total = request.prompt.length + material.length;
     if (fields.length > 120) issues.push('核对字段超过 120 项，请缩小范围。');
-    if (total > cap) issues.push('提示超出上限 ' + (total - cap) + ' 字符，不能截断必需内容，请减少选项。');
+    if (budget && total > cap) issues.push('提示超出上限 ' + (total - cap) + ' 字符，不能截断必需内容，请减少选项。');
     if (fields.some(f => f.providedBy === 'world') && !world.length)
         issues.push('请先选取提供现值的世界书条目。');
     const blocks = preset?.blocks?.filter(b => b.enabled) ?? [];

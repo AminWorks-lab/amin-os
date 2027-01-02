@@ -100,7 +100,7 @@ export function remove(value,id) {
 
 export function generationSpec() {
     return {
-        description:'新增一条势力。kind 为 organization、alliance 或 region。date 未知留空，situation 只写有依据的局势。',
+        description:'新增一个组织、联盟或地区。仅含四个字符串，kind 为 organization、alliance 或 region，name 为对象名（1 至 120 字），date 最多 120 字、未知填空字符串，situation 为有依据的局势（1 至 8000 字）。不要把卡名、人物或用户直接当作组织。资料不足跳过，不照抄示例。',
         example:{kind:'organization',name:'船行',date:'',situation:'正在修船'},
     };
 }

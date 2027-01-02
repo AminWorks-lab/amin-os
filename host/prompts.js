@@ -73,8 +73,9 @@ export function composePrompt({ prompt, ctx, manager, activated, reminders = [],
     if (!Array.isArray(reminders) || !Array.isArray(replacements) ||
         !chat && !present(prompt) || chat && (!prompt.length || prompt.some(m => !present(m?.role)))) throw Error();
     const all = [...reminders, ...replacements];
-    if (all.length > 500 || all.some(m => !present(m?.id) || !present(m.title) || !present(m.text)) ||
-        all.reduce((n, r) => n + r.text.length + r.title.length, 0) > 100000) throw Error();
+    // Only the complete prompt, after substitutions and deduplication, determines
+    // whether the authorized material fits the host's remaining token budget.
+    if (all.length > 500 || all.some(m => !present(m?.id) || !present(m.title) || !present(m.text))) throw Error();
     const plain = chat && prompt.every(m => typeof m.content === 'string' && !m.tool_calls);
     const texts = chat ? prompt.map(m => typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? '')) : [prompt];
     const labels = plain ? sections(prompt, manager) : [];
@@ -213,7 +214,7 @@ function limits(ctx, data) {
 
 // At AFTER_DATA the host already trimmed its history. Check the whole final
 // candidate, never trim the user's prompt or split an authorized group.
-export async function checkBudget(ctx, data, candidate, signal, waitMs = 450) {
+export async function checkBudget(ctx, data, candidate, signal, waitMs) {
     const available = limits(ctx, data);
     const skip = reason => ({ allowed: false, available, reason: reason + '，本次整组资料未加入，保留酒馆原提示。' });
     if (available == null) return skip('无法核实上下文上限或回复预留量');
@@ -227,7 +228,8 @@ export async function checkBudget(ctx, data, candidate, signal, waitMs = 450) {
     if (typeof ctx.getTokenCountAsync === 'function' && text.length <= 500000) {
         let timer;
         try {
-            const timeout = new Promise(resolve => { timer = setTimeout(resolve, waitMs); });
+            // The whole operation still shares the outer 2.5 s deadline.
+            const timeout = new Promise(resolve => { timer = setTimeout(resolve, waitMs ?? (text.length >= 80000 ? 1200 : 450)); });
             count = await untilAborted(Promise.race([timeout, Promise.resolve().then(() => ctx.getTokenCountAsync(text))]), signal);
         } catch { signal.throwIfAborted(); }
         finally { clearTimeout(timer); }
@@ -267,6 +269,23 @@ function regenerationBoundary(ctx) {
         if (size > 1 && chat.length === size - 1 && chat.at(-1) === parent) return false;
         return null;
     };
+}
+
+function composeGeneration(options, material, inline) {
+    const covered = new Set(inline?.covered);
+    const result = composePrompt({ ...options, replacements:material.replacements,
+        reminders:material.reminders?.filter(item => !covered.has(item.id)) });
+    if (!inline) return result;
+    const { text } = inline;
+    if (Array.isArray(result.prompt)) {
+        const next = [...result.prompt];
+        const at = next.findIndex(m => m.role !== 'system');
+        next.splice(at < 0 ? next.length : at, 0, { role:'system', content:text });
+        result.prompt = next;
+    } else result.prompt = text + '\n\n' + result.prompt;
+    result.appended++;
+    result.details.push({ id:'inline', title:'同次更新', status:'appended', reason:'随正文返回，不另发模型请求' });
+    return result;
 }
 
 const required = ['GENERATION_STARTED', 'GENERATION_AFTER_COMMANDS', 'GENERATE_AFTER_DATA',
@@ -398,7 +417,7 @@ export function watchPrompts({ getContext, current, provide, provideWorld, repor
                 if (current() === scope) report?.({ error: true, text: '等待资料或核对超时，本次保留酒馆原提示。' });
             }, timeoutMs);
             const material = await untilAborted(provide({ scope, type, signal, excludeLast }), signal);
-            if (!material || !material.reminders?.length && !material.replacements?.length) return;
+            if (!material || !material.inline && !material.reminders?.length && !material.replacements?.length) return;
             const manager = material.replacements?.length && api === 'openai'
                 ? await untilAborted(getManager(live), signal) : null;
             scope.assertActive();
@@ -406,16 +425,31 @@ export function watchPrompts({ getContext, current, provide, provideWorld, repor
             if (task !== ticket || current() !== scope || signal.aborted || now.chat !== task.chat ||
                 now.mainApi !== api || data.prompt !== original || stamp !== JSON.stringify(original)) return;
             if (speaker !== target(now) || (task.boundary && task.boundary(now) !== excludeLast)) return;
-            const compose = ctx => composePrompt({ prompt: original, ctx, manager, activated: task.activated,
-                reminders: material.reminders, replacements: material.replacements });
-            const result = compose(now);
+            let inline = material.inline, skippedInline;
+            // Continuing an existing reply has no new candidate to bind.
+            // Keep ordinary reminders and replacements in that case.
+            if (inline && (type === 'continue' || typeof scope.armInline !== 'function' || scope.canInline === false)) {
+                skippedInline = '本次生成不支持绑定新回复，未附加同次更新。';
+                inline = null;
+            }
+            const compose = ctx => composeGeneration({ prompt:original, ctx, manager, activated:task.activated }, material, inline);
+            let result = compose(now);
             let budget;
             if (result.prompt !== original) {
                 budget = await checkBudget(now, data, result.prompt, signal);
+                // A large update request should not crowd out the user's
+                // existing story reminders. Recompute them independently.
+                if (inline && !budget.allowed) {
+                    skippedInline = budget.reason;
+                    inline = null;
+                    result = compose(now);
+                    budget = result.prompt === original ? null : await checkBudget(now, data, result.prompt, signal);
+                }
             }
             // Diagnostic titles are protected too. Recheck authorization even
             // when every replacement was skipped and no tokens were counted.
             if (material.assertActive) await untilAborted(material.assertActive(), signal);
+            if (inline) await untilAborted(inline.assertActive(), signal);
             scope.assertActive();
             const latest = getContext();
             if (task !== ticket || current() !== scope || signal.aborted || latest.chat !== task.chat ||
@@ -428,8 +462,14 @@ export function watchPrompts({ getContext, current, provide, provideWorld, repor
             if (budget) {
                 if (!budget.allowed || limits(latest, data) !== budget.available)
                     return fail(budget.reason || '上下文设置已变化，本次整组资料未加入。');
+                material.check?.();
+                if (inline) {
+                    inline.check();
+                    if (!scope.armInline?.(inline.ticket)) return fail('无法绑定本次回复，已保留酒馆原提示。');
+                }
                 data.prompt = result.prompt;
             }
+            if (skippedInline) result.details.push({ id:'inline', title:'同次更新', status:'skipped', reason:skippedInline });
             const skipped = result.details.filter(row => row.status === 'skipped');
             report?.({ details:result.details, text: '本次提示附加 ' + result.appended + ' 项，替换 ' + result.replaced + ' 项。' +
                 (budget?.approximate ? '上下文按字节保守估算。' : '') +

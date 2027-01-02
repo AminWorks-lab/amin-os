@@ -112,8 +112,8 @@ test('unsafe and empty fields never create filler material; combined limits and 
     assert.deepEqual(await host.statusContext(),{characters:[],personas:[],group:false,books:[]});
     data.mes_example='纯文本';
     assert.equal((await host.statusContext()).characters[0].text,'对话示例\n纯文本');
-    data.first_mes='甲'.repeat(55000);
-    data.mes_example='乙'.repeat(55000);
+    data.first_mes='甲'.repeat(1_000_000);
+    data.mes_example='乙'.repeat(1_000_000);
     const over = await host.statusContext();
     assert.deepEqual(over.characters,[]);
     assert.match(over.notices[0],/角色资料.*超出/);
@@ -123,11 +123,24 @@ test('unsafe and empty fields never create filler material; combined limits and 
     await assert.rejects(statusContext({context:forbid,assertActive(){throw Error('候选已变更');}}),/候选已变更/);
 });
 
+test('long character and persona sources preserve the tail and detect edits there', async () => {
+    const content = '原'.repeat(119999) + '尾';
+    const data = {description:content};
+    const ctx = {aminPreview:true,characterId:0,characters:[{avatar:'a.png',data}],
+        name1:'当前人设',userAvatar:'person.png',powerUserSettings:{persona_description:content}};
+    const {host} = await services(ctx);
+    const result = await host.statusContext();
+    assert.equal(result.characters[0].text,'描述\n'+content);
+    assert.equal(result.personas[0].text,content);
+    data.description = content.slice(0,-1)+'改';
+    assert.throws(()=>result.assertCurrent({characters:[result.characters[0].id]}),/重读/);
+});
+
 test('oversize cards or persona do not suppress other choices; existing source APIs stay strict', async () => {
     const ctx = {
         aminPreview:true, groupId:1, groups:[{id:1,members:['large.png','small.png']}],
         characters:[
-            {avatar:'large.png',name:'超长姓名',data:{description:'甲'.repeat(70000),personality:'乙'.repeat(40000),extensions:{world:'书'}}},
+            {avatar:'large.png',name:'超长姓名',data:{description:'甲'.repeat(1_980_000),personality:'乙'.repeat(40000),extensions:{world:'书'}}},
             {avatar:'small.png',description:'可用'},
         ],
         name1:'隐藏用户名',userAvatar:'person.png',powerUserSettings:{persona_description:'当前人设'},
@@ -140,7 +153,7 @@ test('oversize cards or persona do not suppress other choices; existing source A
     assert.equal(first.books[0].key,file('书'));
     assert.doesNotMatch(first.notices.join(''),/超长姓名|large|甲|乙/);
     await assert.rejects(host.listSources('character'),{code:'SOURCE_LIMIT'});
-    ctx.powerUserSettings.persona_description='丙'.repeat(100001);
+    ctx.powerUserSettings.persona_description='丙'.repeat(2_000_001);
     const next = await host.statusContext();
     assert.deepEqual(next.personas,[]);
     assert.equal(next.notices.length,2);

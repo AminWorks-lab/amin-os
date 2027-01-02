@@ -66,6 +66,20 @@ async function setup(t) {
     return h;
 }
 
+test('制图 · 超过十万字符的近文完整预览并交给 AI 连接，预算只显示实长', { skip: !dom }, async t => {
+    const h = await setup(t);
+    const text = '长'.repeat(100001) + '末尾的钟楼';
+    h.ctx.chat[35].mes = text;
+    h.input('ai-chat', '30');
+    await h.click('generate');
+    const preview = h.dialogs.find(d => d.title === '本次制图材料');
+    assert.ok(preview, h.notices.join(' / '));
+    assert.ok(preview.preview.includes(text));
+    assert.ok(preview.description.includes('共 ' + preview.preview.length + ' 字符'));
+    assert.doesNotMatch(preview.description, /40000|4 万/);
+    assert.equal(h.prompts[0], preview.preview);
+});
+
 test('地图原件 · 声明授权后提供书目，不自动读角色、聊天或书正文', { skip: !dom }, async t => {
     const manifest = catalog.find(p => p.manifest.id === 'amin.map').manifest;
     assert.ok(['sources', 'recent', 'references'].every(p => manifest.permissions.includes(p)));

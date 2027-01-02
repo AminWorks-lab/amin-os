@@ -266,6 +266,7 @@ export function showGeneration(ui) {
     const generate=button(side,'核对材料并生成','generate',async()=>{
         const verify=guard(),gate=p?.id, ref=ai.retry?undefined:ai.reference;
         check(ai.mode!=='child'||p?.found,'请先在图上选择已发现的入口。');
+        if (ai.mode==='replace') check(!value.maps.some(child=>child.parent===m.id && child.gate),'请先把原图地点上的子图改挂到整图或解绑。');
         const selected=originals?.capture();
         const items=[...(ref?.items??[]),...(selected?.items??[])];
         const build=()=>promptFor(m,ai,gate,items,Number(ai.count)?host.recent(Number(ai.count),floor?.index):selected?.chat);
@@ -294,7 +295,7 @@ export function showGeneration(ui) {
         generate.disabled=true;stop.hidden=false;ui.setPending(control);
         try {
             await verifySource();
-            if (!await confirm({title:'本次制图材料',description:budget+'。共 '+prompt.length+' / 40000 字符。',preview:prompt,accept:'下一步'})) return;
+            if (!await confirm({title:'本次制图材料',description:budget+'。共 '+prompt.length+' 字符。',preview:prompt,accept:'下一步'})) return;
             await verifySource();
             refs.consumed(ref);
             originals?.consume();

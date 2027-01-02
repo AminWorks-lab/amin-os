@@ -1,7 +1,7 @@
 import { ensure } from '../core/guard.js';
 import { readRenderedMessage } from './rendered.js';
 import { floorSort } from '../ui/floor-order.js';
-import { floorWindows } from '../ui/floor-windows.js';
+import { floorPanels, floorWindows } from '../ui/floor-windows.js';
 import { quickChoices, quickPanel, quickPreferences } from '../ui/quick-actions.js';
 
 // These labels accompany local audio history only. They never authorize a
@@ -196,7 +196,7 @@ export function createFloors(document, surface, openApp, onError, services = {})
         }
         const windows=floorWindows(node,services,reflect,openApp,showProblem,()=>{
             if (bound.latest && !info.latest) schedule();
-        });
+        },bound.panels);
         const inline=()=>bound.prefs.floorWindows!==false && !!services.session && !!services.styleURL;
         function bindToggle(button,id) {
             buttons.set(id,button);
@@ -204,8 +204,16 @@ export function createFloors(document, surface, openApp, onError, services = {})
         }
         async function openSingle(app,floor,checkLatest) {
             const {id}=app;
-            if (switching.has(id)) return;
+            const pending=switching.get(id);
+            if (pending) {
+                if (!checkLatest && pending.owner===windows) {
+                    pending.abort();
+                    windows.cancelPending(id);
+                }
+                return;
+            }
             if (windows.single(id)) return windows.open(app,floor,bound.prefs,checkLatest);
+            const order=bound.panels.next();
             const controller=new AbortController();
             controller.owner=windows;
             switching.set(id,controller);
@@ -216,7 +224,7 @@ export function createFloors(document, surface, openApp, onError, services = {})
                     description:'切换会关闭另一楼的同一应用，未保存的勾选和编辑可能丢失。',
                     accept:'切换到这里',signal:controller.signal,
                 })) return;
-                const valid=()=>!controller.signal.aborted && inline() && bound.apps.some(a=>a.id===id &&
+                const valid=()=>!controller.signal.aborted && bound.panels.accepts(order) && inline() && bound.apps.some(a=>a.id===id &&
                     (a.floor.single || a.stores?.includes('progress') && index===latestIndex(bound.scope.context().chat)));
                 function recheck() {
                     if (checkLatest) checkLatest();
@@ -228,8 +236,11 @@ export function createFloors(document, surface, openApp, onError, services = {})
                 if (services.beforeSingle && await services.beforeSingle(id,controller.signal,recheck)===false) return;
                 if (!valid()) return;
                 recheck();
-                if (previous && owner.single(id)===previous) owner.close(previous);
-                return windows.open(app,floor,bound.prefs,checkLatest);
+                // Keep the old window until the replacement actually mounts.
+                return await windows.open(app,floor,bound.prefs,checkLatest,order,()=>{
+                    ensure(!controller.signal.aborted,'EXPIRED','此次窗口切换已取消。');
+                    if (previous && owner.single(id)===previous) owner.close(previous);
+                });
             } finally {switching.delete(id);}
         }
         function openInline(app,floor,checkLatest) {
@@ -475,17 +486,18 @@ export function createFloors(document, surface, openApp, onError, services = {})
         layout.history=typeof services.openHistory==='function' && prefs.floorSaves!==false &&
             layout.apps.some(app=>app.stores?.includes('progress'));
         const signature=JSON.stringify([layout.apps.map(m=>[m.id,!!m.floor.single]),layout.history,layout.limit,layout.align,layout.latest,
-            quick.map(a=>a.id),prefs.floorWindows,prefs.theme,prefs.zoom,prefs.overrides]);
+            quick.map(a=>a.id),prefs.floorWindows,prefs.floorPanelMode,prefs.theme,prefs.zoom,prefs.overrides]);
         const visible=layout.apps.length || services.summary && services.openSummary && entries.some(e=>e.enabled && e.compatible);
         if (active && scope===active.scope && visible) {
             Object.assign(active,layout,{prefs,signature,quick});
+            active.panels.configure(prefs);
             schedule();return;
         }
         observer?.disconnect();
         for (const element of pendingRender.keys()) drop(element);
         for (const element of controls.keys()) drop(element);
         active = scope && visible ?
-            { scope, ...layout, signature,prefs,quick } : null;
+            { scope, ...layout, signature,prefs,quick,panels:floorPanels(prefs) } : null;
         if (!active) return;
         if (!managed) {
             observer ??= new view.MutationObserver(changes => {

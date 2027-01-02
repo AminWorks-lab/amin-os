@@ -3,7 +3,8 @@ import { characterLore, enabledWorlds } from './book-index.js';
 
 // The ordinary world chooser stays bound-only. The separate global chooser
 // reads only enabled books, never the full catalogue.
-const limits = { books: 24, rows: 500, entries: 5000, text: 100000, total: 2000000 };
+export const sourceTextLimit = 2_000_000;
+const limits = { books: 24, rows: 500, entries: 5000 };
 const present = value => typeof value === 'string' && !!value.trim();
 const identifier = value => present(value) || (Number.isSafeInteger(value) && value >= 0);
 // Reject active markup at the source. Returned strings still belong in
@@ -14,7 +15,7 @@ const commands = /\b(?:javascript|vbscript)\s*:|\{\{\s*(?:run|exec|setvar|setglo
 const dataURL = /\bdata\s*:\s*(?:[,;]|base64\s*,|[a-z][\w!#$&^+.-]*\s*\/\s*[\w!#$&^+.-]+\s*(?:[,;]|$))/im;
 const tooLarge = () => failure('SOURCE_LIMIT', '当前来源过大，请减少来源或缩短原文后重试。没有截断内容。');
 
-function plain(value, limit = limits.text) {
+function plain(value, limit = sourceTextLimit) {
     if (typeof value !== 'string') return false;
     if (value.length > limit) throw tooLarge();
     return present(value) && !value.includes('\0') && !markup.test(value) && !commands.test(value) && !dataURL.test(value);
@@ -55,7 +56,7 @@ function collector(kind) {
         const id = JSON.stringify(parts);
         ensure(!seen.has(id), 'SOURCE_ID', '同一来源包含重复编号，请检查原件后再导入。');
         const size = text.length + title.length + source.length + id.length;
-        if (rows.length >= limits.rows || text.length > limits.text || total + size > limits.total) throw tooLarge();
+        if (rows.length >= limits.rows || total + size > sourceTextLimit) throw tooLarge();
         total += size;
         seen.add(id);
         rows.push({ id, kind, title, text, source });

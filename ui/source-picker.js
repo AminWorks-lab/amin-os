@@ -57,7 +57,6 @@ export function sourcePicker(host,ui,invalidate=()=>{}) {
         if(!picked.size)return local;
         const saved=[...picked.values()], stamp=version;
         const text=saved.map(item=>'《'+item.title+'》\n'+item.text).join('\n');
-        if(text.length>80000)throw Error('所选世界书条目已超过模型请求上限，请减少勾选。');
         const assertActive=()=>{
             local?.assertActive?.();
             if(version!==stamp)throw Error('世界书选择已变化，请重新生成。');
@@ -121,7 +120,6 @@ export function sourcePicker(host,ui,invalidate=()=>{}) {
             const selected=row(review);
             for(const [i,item] of chosen.entries())
                 button(selected,'book-remove-'+i,'移除 · '+item.source+' · '+item.title,()=>{picked.delete(item.id);change();});
-            if(length>80000)note(box,'所选正文已超过 80000 字符，请先减少勾选。');
         }
         if(!kind)return;
         note(box,labels[kind]+' · '+(books.length?books.length+' 本':'暂无可选世界书'));

@@ -34,7 +34,7 @@ export function createSettings(ui, {material, styles, settings, quick}, ctx, flo
     const language = select('语言', 'language', { follow:'跟随聊天', zh:'中文' });
     const subject = add(add(options, 'label', 'field', '主体'), 'input', '', '', 'subject');
     subject.type = 'text';
-    subject.placeholder = '可指定角色，留空时默认由本人回复';
+    subject.placeholder = '可指定卡中的具体人物，留空时默认代用户拟写';
     subject.maxLength = 100;
     const role = field(options, '模式定位', 'role', 2, '', '');
     const request = field(options, '补充要求', 'request', 2, '', '');
@@ -116,7 +116,8 @@ export function createSettings(ui, {material, styles, settings, quick}, ctx, flo
             const items = sources(host, floor, read().settings);
             summary.textContent = '参考消息 · ' + items.length + ' 条';
             for (const item of items) {
-                const row = add(excerpt, 'div', '', (item.name || (item.isUser ? '本人' : '对方')) + ' · ' + item.text);
+                const tag = item.isUser ? '用户消息' : '非用户消息';
+                const row = add(excerpt, 'div', '', tag + (item.name ? ' · 来源 ' + item.name : '') + '\n' + item.text);
                 row.style.whiteSpace = 'pre-wrap';
                 row.style.overflowWrap = 'anywhere';
             }
