@@ -57,6 +57,7 @@ export function validateRecord(record, key) {
     for (const [app, value] of Object.entries(record.apps)) {
         if (!packageId(app) || !object(value) || !id(value.instance) || typeof value.enabled !== 'boolean' ||
             (own(value, 'floorVisible') && typeof value.floorVisible !== 'boolean') ||
+            (own(value, 'effectHistory') && (app !== 'amin.effects' || value.effectHistory !== true)) ||
             (own(value, 'prompt') && (value.prompt !== true || !value.enabled))) throw corrupt();
         if (own(value, 'scan')) {
             const scan = value.scan, name = s => typeof s === 'string' && !!s.trim() && s.length <= 512 && !/[\x00-\x1f]/u.test(s);

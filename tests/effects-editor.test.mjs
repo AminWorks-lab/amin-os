@@ -163,13 +163,13 @@ test('替换规则须确认，取消、超长、确认期间改动均保留现�
     assert.equal(x.prefs().skills[0].rule, s.rule);
 });
 
-test('发动和调整只复制对应的能力快照，不改能力库和两层正文提醒权限', async () => {
+test('发动和调整只复制对应的能力快照，不改能力库，去掉逐条勾选', async () => {
     const x = mount();
     await x.click('library');
     await x.click('launch-0');
     await x.click('rule-from-original');
     assert.equal(x.get('use-rule').value, s.original);
-    assert.equal(x.get('use-notify').checked, false);
+    assert.ok(!x.root.find('use-notify'));
     x.input('use-user', '甲');
     x.input('use-target', '乙');
     await x.click('activate');
@@ -180,12 +180,12 @@ test('发动和调整只复制对应的能力快照，不改能力库和两层�
     y.input('use-rule', '');
     await y.click('rule-from-original');
     assert.equal(y.get('use-rule').value, s.original);
-    assert.equal(y.get('use-notify').checked, false);
+    assert.ok(!y.root.find('use-notify'));
     assert.equal(y.prefs().enabled, false);
     assert.equal(y.calls.length, 0);
 });
 
-test('模拟界面逐候选发动、转让、分割、暂停、解除、移除和双重提醒授权', async () => {
+test('模拟界面逐候选发动、转让、分割、暂停、解除、彻底撤销和正文预览', async () => {
     const x = mount();
     const { click,input } = x;
     await click('library');
@@ -194,13 +194,11 @@ test('模拟界面逐候选发动、转让、分割、暂停、解除、移除�
     await click('activate');
     assert.match(x.notifications.at(-1).msg,/目标/);
     input('use-target','乙');
-    input('use-notify',true);
     await click('activate');
     assert.equal(x.calls.length,1);
-    assert.deepEqual(reminders(x.value,x.prefs()),[]);
     await click('preview');
-    input('enabled',true);
-    await click('save-prefs');
+    assert.ok(!x.root.find('enabled') && !x.root.find('save-prefs'));
+    assert.match(x.get('story-text').textContent,/舱内无效/);
     assert.equal(reminders(x.value,x.prefs()).length,1);
     await click('records');
     await click('transfer-0');
@@ -217,7 +215,9 @@ test('模拟界面逐候选发动、转让、分割、暂停、解除、移除�
     await click('resume-1');
     await click('end-0');
     assert.equal(x.value.effects[0].state,'ended');
+    assert.match(reminders(x.value,x.prefs())[0].text,/已解除 · 仅历史[\s\S]*灯光转暗/);
     await click('remove-0');
+    assert.doesNotMatch(reminders(x.value,x.prefs())[0].text,/灯光转暗/);
     assert.equal(x.value.effects[0].rule,s.rule);
     assert.equal(x.value.effects[0].target,'丙');
     assert.equal(x.prefs().skills[0].rule,s.rule);
@@ -395,4 +395,32 @@ test('能力库和生效记录定位按稳定 ID，隐藏能力不自动打开',
     assert.equal(hidden.root.find('focused'),undefined);
     assert.match(hidden.notifications.at(-1).msg,/不可见/);
     [library,effect,hidden].forEach(view=>view.clean());
+});
+
+test('范围空白自动处理，重复默认范围和过长检定均能直接纠正',async()=>{
+    const block={id:'fixed-long',text:'【骰子 · 很长的结果】\n'+'甲'.repeat(4000)};
+    const x=mount({batch:{async open(){return { query(){return [block];},assertActive(){} };}}});
+    const {get,input,click}=x;
+    await click('library');
+    await click('edit-0');
+    input('scope','船头\n 船头');
+    await click('save-skill');
+    assert.match(x.notifications.at(-1).msg,/重复/);
+    assert.equal(get('scope').value,'船头\n 船头');
+    input('scope','');
+    await click('save-skill');
+    await click('launch-0');
+    input('use-user','甲');
+    input('use-target','乙');
+    input('use-command','保留这条指令');
+    await click('checks');
+    input('fixed',block.id);
+    await click('fill');
+    assert.match(x.notifications.at(-1).msg,/4000/);
+    assert.equal(get('use-command').value,'保留这条指令');
+    assert.ok(!x.root.find('unlink-'+block.id));
+    await click('activate');
+    assert.equal(x.value.effects[0].scope,'仅指定目标');
+    assert.equal(x.value.effects[0].command,'保留这条指令');
+    assert.equal(x.value.checks,undefined);
 });

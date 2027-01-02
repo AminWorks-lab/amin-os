@@ -20,7 +20,7 @@ const models = new Map([[E,effects], [D,dice], [S,scene], [C,characters]].map(([
 const directory = createDirectory(catalog, contracts);
 const turn = () => new Promise(resolve => setImmediate(resolve));
 
-async function room(t, { fresh = false } = {}) {
+async function room(t, { fresh = false, setup, beforeCommit } = {}) {
     const { window } = new dom.JSDOM('<main></main>', { pretendToBeVisual:true });
     const life = new AbortController(), drafts = new Map();
     const row = { mes:'登船', swipe_id:0, swipes:['登船','留下'] };
@@ -31,12 +31,13 @@ async function room(t, { fresh = false } = {}) {
     let disk = { ...emptyRecord(scope.key), revision:1, token:'initial',
         preferences:{ [E]:{version:1, value:{ ...defaults(), skills:[skill] }} } };
     for (const id of models.keys()) disk.apps[id]={ instance:'first-'+id, enabled:true };
+    const initial = setup?.(disk, skill) ?? {};
     let raw, writes=0;
     if (!fresh) {
         const graph = applyBatch(emptyGraph(scope.key),ticket.tokens,models,{head:-1,label:'初始进度',values:{
             [C]:{ people:[characters.person('other','守夜人'),
                 { ...characters.person('crew','守夜人'), traits:[{id:'watch',kind:'number',name:'观察',value:'60'}] }] },
-            [S]:{ ...scene.empty(), current:'ship', places:[scene.place('ship','甲板')] },
+            [S]:{ ...scene.empty(), current:'ship', places:[scene.place('ship','甲板')] }, ...initial,
         }});
         const encoded=encode(graph,scope.key,models);
         raw=encoded.raw;
@@ -48,9 +49,11 @@ async function room(t, { fresh = false } = {}) {
         async commit(previous,next,verify,signal,attachment) {
             verify();
             checkCommit(previous,next,disk);
-            assert.ok(attachment);
-            assert.equal(attachment.previous,raw);
-            raw=attachment.raw;
+            if (beforeCommit) beforeCommit({ next, attachment });
+            if (attachment) {
+                assert.equal(attachment.previous,raw);
+                raw=attachment.raw;
+            } else assert.deepEqual(next.progress,previous.progress);
             disk=structuredClone(next);
             writes++;
         },
@@ -75,7 +78,7 @@ async function room(t, { fresh = false } = {}) {
         const pending=el.onclick();
         if(consent!==undefined){
             await wait(()=>find('consent-yes'),id+' 未显示确认');
-            get(consent?'consent-yes':'consent-cancel').click();
+            get(consent==='alternate'?'consent-alternate':consent?'consent-yes':'consent-cancel').click();
         }
         await pending;
         await turn();
@@ -98,7 +101,8 @@ async function room(t, { fresh = false } = {}) {
         await wait(()=>writes===count+1 && find('dice-history-0'),'固定结果未保存');
         return read(D).rolls.at(-1);
     }
-    return { shell, row, drafts, read, get, find, fill, wait, press, prepare, roll, writes:()=>writes };
+    return { shell, session, row, drafts, read, get, find, fill, wait, press, prepare, roll, writes:()=>writes,
+        app:id=>structuredClone(disk.apps[id]) };
 }
 
 for (const fresh of [false,true]) run((fresh?'空进度':'已有进度')+'保存检定后返回，保留手写信息，仅显式填入才关联，不自动发动',async t=>{
@@ -134,11 +138,17 @@ for (const fresh of [false,true]) run((fresh?'空进度':'已有进度')+'保存
     assert.equal(h.writes(),1);
     assert.ok(!h.drafts.get(E)?.memory.draft);
     await h.press('effects-activate',true);
-    const draft=Object.values(h.drafts.get(E).memory.draft.entries)[0].value;
-    assert.equal(draft.effects[0].user,'守夜人');
-    assert.ok(effects.hasCheck(draft,result.id));
-    assert.deepEqual(h.read(E),effects.empty());
-    assert.equal(h.writes(),1);
+    await h.wait(()=>h.writes()===2,'确认发动后没有直接保存');
+    const saved=h.read(E);
+    assert.equal(saved.effects[0].user,'守夜人');
+    assert.ok(effects.hasCheck(saved,result.id));
+    assert.equal(h.app(E).prompt,true);
+    assert.equal(h.app(E).effectHistory,true);
+    assert.ok(!h.app(D).prompt && !h.app(S).prompt && !h.app(C).prompt);
+    assert.ok(!h.drafts.get(E)?.memory.draft);
+    const body=(await h.session.materials({review:true})).reminders[0].text;
+    assert.ok(body.includes(text) && body.includes('照亮近处'));
+    assert.equal(h.writes(),2);
 });
 
 run('检定之外另存了场景，拒绝把能力表单挪到新版本',async t=>{
@@ -206,4 +216,156 @@ run('人物卡检定保存后返回同名的第二人，直接再次发起另一
     assert.equal(h.writes(),2);
     assert.equal(h.read(D).rolls.length,2);
     assert.ok(!h.drafts.get(C)?.memory.draft);
+});
+
+const story = async h => (await h.session.materials({review:true})).reminders.map(r=>r.text).join('\n');
+
+run('首次发动取消、写入失败、重试与授权是一笔提交，不丢输入或提前发送',async t=>{
+    const attempted=[];
+    const h=await room(t,{fresh:true,beforeCommit({next,attachment}){
+        attempted.push({granted:next.apps[E].prompt, hasProgress:!!attachment?.raw});
+        if (attempted.length===1) throw Error('模拟写入失败');
+    }});
+    await h.prepare();
+    await h.press('effects-activate',false);
+    assert.equal(await story(h),'');
+    assert.equal(h.writes(),0);
+    assert.equal(attempted.length,0);
+    await h.press('effects-activate',true);
+    assert.match(h.get('progress-notice').textContent,/模拟写入失败/);
+    assert.equal(h.writes(),0);
+    assert.ok(!h.app(E).prompt && !h.app(E).effectHistory);
+    assert.equal(h.get('effects-use-command').value,'检查灯芯');
+    assert.equal(await story(h),'');
+    await h.press('effects-activate',true);
+    assert.deepEqual(attempted,Array(2).fill({granted:true,hasProgress:true}));
+    assert.equal(h.writes(),1);
+    assert.match(await story(h),/检查灯芯[\s\S]*能力原文 照亮近处/);
+    h.row.swipe_id=1;
+    h.row.mes=h.row.swipes[1];
+    assert.equal(await story(h),'');
+    h.row.swipe_id=0;
+    h.row.mes=h.row.swipes[0];
+    assert.match(await story(h),/照亮近处/);
+});
+
+run('首发仅保存、后续发动不重开，开启及撤销授权不改进度',async t=>{
+    const h=await room(t);
+    await h.prepare();
+    await h.press('effects-activate','alternate');
+    assert.equal(h.writes(),1);
+    assert.equal(h.app(E).prompt,undefined);
+    assert.equal(h.read(E).effects.length,1);
+    assert.equal(await story(h),'');
+    await h.press('effects-quick-0');
+    h.fill('effects-use-user','访客');
+    await h.press('effects-activate',true);
+    assert.equal(h.writes(),2);
+    assert.equal(h.read(E).effects.length,2);
+    assert.equal(await story(h),'');
+    const prior=h.read(E);
+    await h.press('progress-prompt',true);
+    await h.wait(()=>h.app(E).prompt,'没有重新开启正文');
+    assert.match(await story(h),/守夜人[\s\S]*访客/);
+    await h.press('progress-prompt');
+    await h.wait(()=>!h.app(E).prompt,'没有关闭正文');
+    assert.equal(await story(h),'');
+    assert.deepEqual(h.read(E),prior);
+});
+
+run('确认期间切换候选，旧候选和新候选都不能被写入或授权',async t=>{
+    const h=await room(t);
+    await h.prepare();
+    const pending=h.get('effects-activate').onclick();
+    await h.wait(()=>h.find('consent-yes'),'首次授权缺失');
+    h.row.swipe_id=1;
+    h.row.mes=h.row.swipes[1];
+    h.get('consent-yes').click();
+    await pending;
+    assert.equal(h.writes(),0);
+    assert.equal(await story(h),'');
+    assert.ok(!h.app(E).prompt);
+    h.row.swipe_id=0;
+    h.row.mes=h.row.swipes[0];
+    assert.equal(await story(h),'');
+});
+
+run('旧授权不扩大到未选原文与历史，明确同意后本候选的完整记录可发送',async t=>{
+    const h=await room(t,{setup(disk,skill) {
+        disk.apps[E].prompt=true;
+        disk.preferences[E].value.enabled=true;
+        const activated=effects.launch(effects.empty(),skill,{...effects.activation(skill),
+            user:'甲',notify:true,rule:'旧规则'},'old');
+        const revised=effects.maintain(activated,'old','adjust',{rule:'已选规则'});
+        return {[E]:effects.launch(revised,skill,{...effects.activation(skill),user:'未选用户',notify:false},'private')};
+    }});
+    assert.match(await story(h),/已选规则/);
+    assert.doesNotMatch(await story(h),/未选用户|照亮近处|旧规则/);
+    await h.prepare();
+    await h.press('effects-activate',false);
+    assert.doesNotMatch(await story(h),/未选用户|照亮近处|旧规则/);
+    const pending=h.get('effects-activate').onclick();
+    await h.wait(()=>h.find('consent-yes'),'升级授权缺少确认');
+    const visible=h.get('consent-preview').textContent;
+    for (const x of ['旧规则','已选规则','未选用户','照亮近处','检查灯芯']) assert.ok(visible.includes(x));
+    h.get('consent-yes').click();
+    await pending;
+    assert.equal(await story(h),visible);
+    assert.equal(h.writes(),1);
+});
+
+run('时间领先的场景让旧效果在预览和正文一致到期，新限时能力按核对后的分钟发动',async t=>{
+    const h=await room(t,{setup(disk,skill) {
+        disk.apps[E].prompt=disk.apps[E].effectHistory=true;
+        skill.duration='5';
+        const value=effects.launch({ ...effects.empty(),clock:0 },skill,{...effects.activation(skill),user:'老旅客'},'old');
+        return {[E]:value,[S]:{...scene.empty(),clock:11}};
+    }});
+    await h.shell.openApp(E);
+    assert.match(h.get('effects-editor').textContent,/0 条生效[\s\S]*【到期】/);
+    await h.press('effects-preview');
+    assert.equal(h.get('effects-story-text').textContent,await story(h));
+    await h.press('effects-library');
+    await h.press('effects-launch-0');
+    h.fill('effects-use-user','后来者');
+    await h.press('effects-activate',false);
+    assert.equal(h.writes(),0);
+    assert.equal(h.get('effects-use-user').value,'后来者');
+    const pending=h.get('effects-activate').onclick();
+    await h.wait(()=>h.find('consent-yes'),'缺少场景时钟授权');
+    h.get('consent-yes').click();
+    await h.wait(()=>h.find('consent-preview')?.textContent.includes('按场景第 11 分钟'),'没有按实际分钟预览');
+    assert.match(h.get('consent-preview').textContent,/后来者[\s\S]*到期分钟 16/);
+    h.get('consent-yes').click();
+    await pending;
+    assert.equal(h.writes(),1);
+    const saved=h.read(E);
+    assert.equal(saved.clock,11);
+    assert.equal(saved.effects[1].until,16);
+    assert.equal(h.read(S).clock,11);
+    assert.match(await story(h),/已到期 · 仅历史[\s\S]*后来者[\s\S]*现状 生效中/);
+});
+
+run('旧授权可直接预览完整记录再升级，不需要重新发动或改写进度',async t=>{
+    const h=await room(t,{setup(disk,skill) {
+        disk.apps[E].prompt=true;
+        disk.preferences[E].value.enabled=false;
+        return {[E]:effects.launch(effects.empty(),skill,{...effects.activation(skill),user:'旧候选',notify:false},'old')};
+    }});
+    const before=h.read(E);
+    assert.equal(await story(h),'');
+    await h.shell.openApp(E);
+    await h.press('effects-preview');
+    assert.match(h.get('effects-story-text').textContent,/旧候选/);
+    assert.match(h.get('progress-prompt').textContent,/旧版/);
+    await h.press('effects-upgrade',false);
+    assert.equal(h.writes(),0);
+    assert.equal(await story(h),'');
+    await h.press('effects-upgrade',true);
+    assert.equal(h.writes(),1);
+    assert.equal(h.app(E).effectHistory,true);
+    assert.equal(h.find('effects-upgrade'),undefined);
+    assert.match(h.get('progress-prompt').textContent,/正文提示已开/);
+    assert.equal(h.get('effects-story-text').textContent,await story(h));
+    assert.deepEqual(h.read(E),before);
 });

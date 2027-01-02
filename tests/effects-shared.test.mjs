@@ -84,14 +84,13 @@ test('账号库 · 默认新建共用，跨聊天直接发动。已发动快照�
     b.fill('use-user','守夜人');
     await b.click('activate');
     assert.equal(b.value.effects[0].skill.name,'灯火');
-    assert.equal(b.value.effects[0].notify,false);
+    assert.equal(b.value.effects[0].notify,true);
     assert.equal(b.value.effects[0].locked,true);
     assert.equal(b.value.clock,null);
     await b.click('preview');
-    b.fill('enabled',true);
-    b.fill('limit','90');
-    await b.click('save-prefs');
-    assert.deepEqual(b.local(),{...defaults(),enabled:true,limit:'90'});
+    assert.ok(!b.find('enabled') && !b.find('limit'));
+    assert.match(b.root.textContent,/正文记录 · 0 条[\s\S]*当前草稿（未发送） · 1 条/);
+    assert.deepEqual(b.local(),defaults());
     assert.deepEqual(shared.data,first);
     assert.deepEqual(a.local(),defaults());
     await a.click('edit-0');

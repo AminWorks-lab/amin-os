@@ -33,8 +33,8 @@ test('能力库跨聊天只导出所选定义，复制原文、规则和分组�
     assert.match(draftPrompt(skill(), '短一些'), /只能看清近处.*短一些/);
 });
 
-test('直接发动不隐含自己或所有人，指定目标不得留空，使用者及作用范围必填', () => {
-    for (const invalid of [{ target:' ' }, { user:'' }, { mode:'direct' }, { scope:'' }, { rule:' ' }, { scope:'船\n 船 ' }])
+test('直接发动不隐含自己或所有人，指定目标及使用者不得留空，作用范围可以留空', () => {
+    for (const invalid of [{ target:' ' }, { user:'' }, { mode:'direct' }, { scope: null }, { rule:42 },  { scope:'船\n 船 ' }])
         assert.throws(() => active(invalid));
     const direct = active({ mode:'direct', target:'' });
     assert.match(describe(direct), /无指定目标/);
@@ -72,13 +72,16 @@ test('规则快照与能力库、其他候选、分割结果互不污染，转�
     assert.equal(value.effects[0].user, '甲');
 });
 
-test('双重明确授权，超限不截断，暂停不提供提醒，锁定时联动拒绝', () => {
-    assert.deepEqual(reminders(active(), defaults()), []);
-    assert.deepEqual(reminders(active({notify:false}), prefs), []);
-    assert.deepEqual(reminders(active(), { ...prefs, limit:'1' }), []);
+test('旧授权只发送已选生效规则，新授权含历史且不改变联动锁定', () => {
+    const legacy = { ...prefs, legacyEffects:true };
+    assert.deepEqual(reminders(active(), { ...defaults(), legacyEffects:true }), []);
+    assert.deepEqual(reminders(active({notify:false}), legacy), []);
+    assert.deepEqual(reminders(active(), { ...legacy, limit:'1' }), []);
+    assert.match(reminders(active({notify:false}), prefs)[0].text, /只能看清近处/);
     const a = active({locked:false});
     const paused = maintain(a,'record','pause');
-    assert.deepEqual(reminders(paused, prefs), []);
+    assert.deepEqual(reminders(paused, legacy), []);
+    assert.match(reminders(paused, prefs)[0].text, /已暂停 · 仅历史/);
     assert.deepEqual(targets(paused), []);
     assert.deepEqual(targets(active()), []);
     assert.equal(reminders(maintain(paused,'record','resume'),prefs).length, 1);
@@ -92,12 +95,13 @@ test('双重明确授权，超限不截断，暂停不提供提醒，锁定时�
     assert.throws(() => applyTarget(a,{ ...edit, id:'record.notify' }));
 });
 
-test('时限只看剧情分钟，授权场景分钟可阻止过期提醒，刷新不覆写快照', () => {
+test('时限按场景分钟标出到期历史，刷新不覆写快照', () => {
     const s = skill({ policy:'refresh', duration:'20' });
     assert.throws(() => launch(empty(),s,use(s),'one'), /时钟/);
     const a = launch(advance(empty(),0),s,use(s),'one');
     assert.equal(reminders(a,prefs,19).length,1);
-    assert.equal(reminders(a,prefs,20).length,0);
+    assert.match(reminders(a,prefs,20)[0].text, /已到期 · 仅历史/);
+    assert.equal(reminders(a,{ ...prefs, legacyEffects:true },20).length,0);
     const b = launch(advance(a,5),s,use(s),'two');
     assert.equal(b.effects.length,1);
     assert.equal(b.effects[0].until,25);
@@ -195,4 +199,79 @@ test('固定检定回执按完整 ID 记账，结束或移除不能复用，旧�
     assert.throws(()=>validate({...a,checks:[{rollId:'',effectId:'rec'}]}));
     assert.deepEqual(mapText(a,x=>x).checks,a.checks);
     assert.equal(act(old,first,'sibling').effects.length,1);
+});
+
+test('世界书原文留空规则时完整引用发动快照，默认范围按实际模式解析，切换与叠层一致', () => {
+    const raw = '开头\n' + '星'.repeat(99990) + '\n末尾';
+    const source = { ...definition('lamp', { title:'灯', text:raw, id:'book-a', source:'来源不发送' }),
+        policy:'stack', cap:'3' };
+    const fields = { ...activation(source), target:'访客', user:'守门人' };
+    const once = launch(empty(), source, fields, 'one');
+    const twice = launch(once, source, { ...fields, scope:' \n ', rule:'\t' }, 'two');
+    assert.equal(twice.effects.length, 1);
+    assert.equal(twice.effects[0].layers, 2);
+    const old=structuredClone(once);
+    old.effects[0].notify=false;
+    assert.equal(launch(old,source,fields,'old-trigger').effects[0].layers,2);
+    assert.equal(twice.effects[0].scope,'仅指定目标');
+    assert.equal(source.scope, '');
+    assert.equal(fields.rule, '');
+    assert.equal(source.rule, '');
+    source.original = '别的聊天改过原文';
+    assert.throws(() => launch(twice,source,fields,'third'), /快照/);
+    const body = reminders(twice, {limit:'2000'})[0].text;
+    assert.ok(body.includes(raw));
+    assert.doesNotMatch(body, /别的聊天|来源不发送|book-a/);
+    assert.match(body, /叠加至 2 层/);
+    assert.equal(launch(empty(),source,{...fields,mode:'direct',target:'',scope:'   '},'direct').effects[0].scope,'未指定');
+    const custom = maintain(twice,'one','adjust',{ rule:'只看一行', scope:'靠窗\n靠门' });
+    assert.match(reminders(custom)[0].text,/正文规则 只看一行/);
+    assert.ok(reminders(custom)[0].text.includes('曾用的能力原文（仅历史） ' + raw));
+    const restored = maintain(custom,'one','adjust',{ rule:'', scope:'' });
+    assert.equal(restored.effects[0].scope,'仅指定目标');
+    assert.ok(reminders(restored)[0].text.includes(raw));
+    assert.throws(()=>maintain(twice,'one','adjust',{rule:'星'.repeat(8001)}),/8001.*8000/);
+    assert.throws(()=>launch(empty(),source,{...fields,scope:'墙'.repeat(4001)},'bad'),
+        e=>e.effectField==='scope' && /4001.*4000.*超出 1/.test(e.message));
+    assert.throws(()=>launch(empty(),source,{...fields,scope:'天\n 天 '},'bad'),/重复/);
+});
+
+test('能力变更超过一百条仍保留开始和结尾，正文区分历史，彻底撤销不影响另一候选', () => {
+    const first = active({command:'出发前'});
+    let next = first;
+    for (let i=0;i<112;i++) next = maintain(next,'record','adjust',{command:'指令第'+i+'次'});
+    next = maintain(next,'record','transfer',{target:'新旅客'});
+    next = maintain(maintain(next,'record','pause'),'record','resume');
+    next = maintain(next,'record','end');
+    assert.equal(next.effects[0].history.length,117);
+    const text=reminders(next)[0].text;
+    assert.match(text,/出发前 → 指令第0次[\s\S]*指令第111次[\s\S]*乙 → 新旅客[\s\S]*暂停\n恢复\n解除\n现状 已解除 · 仅历史/);
+    assert.deepEqual(references(next),[]);
+    assert.deepEqual(targets(next),[]);
+    assert.deepEqual(reminders(maintain(next,'record','remove')),[]);
+    assert.doesNotMatch(reminders(first)[0].text,/新旅客|指令第|已解除 · 仅历史/);
+});
+
+test('同一能力多次独立发动只展开一次原文，撤销前条后仍可独立解释剩余效果', () => {
+    const s = skill({rule:'',scope:''});
+    const a = launch(empty(),s,use(s),'a');
+    const b = launch(a,s,use(s,{target:'陌生人'}),'b');
+    const text = reminders(b)[0].text;
+    assert.equal(text.split(s.original).length,2);
+    assert.match(text,/第 2 条 · 生效中 · 灯火 · 陌生人/);
+    assert.match(text,/规则同第 1 条/);
+    const left = reminders(maintain(b,'a','remove'))[0].text;
+    assert.ok(left.includes(s.original));
+    assert.doesNotMatch(left,/规则同第|灯火 · 乙/);
+});
+
+test('合法的长字段批量变更不因日志长度被拒绝，空白联动范围仍被拒绝', () => {
+    const data = char => ({ user:char.repeat(512), scope:char.repeat(4000), command:char.repeat(4000),
+        condition:char.repeat(4000), rule:char.repeat(8000) });
+    const a = active({...data('甲'),locked:false});
+    const b = maintain(a,'record','adjust',data('丙'));
+    assert.ok(b.effects[0].history.at(-1).length > 40000);
+    assert.ok(reminders(b)[0].text.includes(data('丙').rule));
+    const field = targets(a)[0];
+    assert.throws(()=>applyTarget(a,{ id:field.id,before:field.value,after:' '}),/新值/);
 });

@@ -81,14 +81,14 @@ export function createProgress({ scope, directory, storage, signal, confirm, dra
             versions: graph.changes.length };
     }
 
-    async function write(snapshot, graph, guard, dropPreferences, vault) {
+    async function write(snapshot, graph, guard, dropPreferences, vault, effectPrompt) {
         guard();
         const { raw, meta } = graph === null ? {} : encode(graph, scope.key, models);
         const expected = snapshot.meta;
         const verify = () => { guard(); assertMeta(expected); };
         verify();
         await commit({ previous: snapshot.raw, raw, meta, uncertain: snapshot.uncertain, dropPreferences,
-            ...(vault ? { backups: vault } : {}) }, verify, () => {
+            ...(vault ? { backups: vault } : {}), ...(typeof effectPrompt === 'boolean' ? { effectPrompt } : {}) }, verify, () => {
             Object.assign(snapshot, { raw, graph, meta });
         });
     }
@@ -274,6 +274,18 @@ export function createProgress({ scope, directory, storage, signal, confirm, dra
                 if (!Object.keys(entries).length) delete ctx.scratch.draft;
             }
         }
+        // Derive expiry against the very same candidate and clock provider as
+        // generation. The editor only gets flags, not another app's clock value.
+        function sceneMinute(graph, head) {
+            const clock = directory.list().find(m => m.clock && graph.owners[m.id] && shortcutEnabled?.(m.id));
+            const scene = clock && models.get(clock.id);
+            return scene?.minutes?.(content(graph, head, clock.id, scene));
+        }
+        function effectTiming(graph, head, saved) {
+            const now = sceneMinute(graph, head);
+            return { behind: Number.isSafeInteger(now) && (saved.clock === null || now > saved.clock),
+                expired: new Set(saved.effects.filter(r => model.state(r, now ?? null) === 'expired').map(r => r.id)) };
+        }
         function readView() {
             check();
             const graph = snapshot.graph, position = positions(), revision = position.head;
@@ -307,6 +319,7 @@ export function createProgress({ scope, directory, storage, signal, confirm, dra
             const changed = !!local && JSON.stringify(local.value) !== JSON.stringify(saved);
             if (local && !changed) keep(null);
             return {
+                ...(effectMode ? { effectTiming: effectTiming(graph, revision, saved) } : {}),
                 ...position, saved, previousSaved, ref, originalRef: local?.ref, draft: changed ? structuredClone(local.value) : null,
                 draftScope: { key: sha256HexSync(JSON.stringify([scope.key, ticket.key])),
                     head: position.head, version: snapshot.meta?.digest ?? '' },
@@ -325,8 +338,14 @@ export function createProgress({ scope, directory, storage, signal, confirm, dra
                 })).reverse().filter(entry => !entry.erased),
             };
         }
+        // Authorization belongs to the chat installation, never the shared
+        // library, a candidate, an imported backup or an editor-supplied flag.
+        const effectMode = owner === 'amin.effects' && shortcutState ? () => {
+            const app = shortcutState().apps[owner];
+            return app?.effectHistory ? (app.prompt ? 'on' : 'off') : (app?.prompt ? 'legacy' : 'new');
+        } : undefined;
         let busy = false;
-        async function run(command) {
+        async function run(command, effect) {
             check();
             ensure(!ticket.readOnly, 'READ_ONLY', '历史楼层只供查看，请返回当前进度操作。');
             ensure(!busy, 'BUSY', '请等待上一次保存完成。');
@@ -338,7 +357,28 @@ export function createProgress({ scope, directory, storage, signal, confirm, dra
                 // An inline editor can start or revise a draft while a quick
                 // action or another persistence request is still awaiting I/O.
                 const originalDraft = stash();
-                let request;
+                let request, effectPrompt;
+                const revision = effect && shortcutState?.().token;
+                if (effect) {
+                    ensure(effectMode && job.type === 'edit', 'DENIED', '只能在能力面板确认本候选的操作。');
+                    model.validate(job.value);
+                    const mode = effectMode();
+                    const { kind, title, description, preview, accept, dangerous } = effect;
+                    if ((mode === 'new' || mode === 'legacy') && !['remove','clock'].includes(kind) && job.value.effects.length) {
+                        const story = model.preview(job.value, sceneMinute(graph, job.head));
+                        request = {
+                            title: (kind === 'launch' ? '发动' : '保存变更') + '并用于正文？',
+                            description: ticket.label + ' · 不立即发消息。开启后，本聊天生成正文时会向模型提供本候选全部发动与变更记录，' +
+                                '包括此前未勾选和读档恢复的记录。解除保留历史，彻底撤销才移除。',
+                            alternate: mode === 'legacy' ? '只保存并关闭正文' : '只保存',
+                            preview: [effect.warning, story.text].filter(Boolean).join('\n\n'),
+                            accept: kind === 'launch' ? '发动并开启正文' : '保存并开启正文', dangerous,
+                        };
+                    } else if (title) {
+                        request = { title, description: description + (mode === 'off' ? ' 正文提示已关闭，只保存到本聊天。' : ''),
+                            preview, accept, dangerous };
+                    }
+                }
                 if (job.type === 'unpin') {
                     const pin = findPin(graph, job.pin);
                     request = { title: '删除存档“' + pin.title + '”？',
@@ -347,6 +387,7 @@ export function createProgress({ scope, directory, storage, signal, confirm, dra
                 } else if (job.type === 'edit') {
                     const local = stash();
                     if (local && local.ref !== known(parts(graph, job.head)[owner])) {
+                        ensure(!effect, 'CONFLICT', '这份能力草稿的保存版本已经变化，请先处理草稿。');
                         request = { title: '覆盖已更新的' + name(owner) + '？',
                             description: '其他窗口或操作修改过保存版本，请核对后再决定。',
                             preview: '当前保存\n' + model.describe(content(graph, job.head, owner, model)) +
@@ -373,11 +414,18 @@ export function createProgress({ scope, directory, storage, signal, confirm, dra
                 if (request) {
                     const allowed = await confirm({ ...request, signal: viewSignal ?? ctx.signal });
                     check();
-                    if (allowed !== true) return false;
+                    if (request.alternate && allowed === 'alternate') effectPrompt = false;
+                    else if (allowed !== true) return false;
+                    else if (request.alternate) effectPrompt = true;
                 }
+                if (effect) await effect.verify?.();
                 const ready = () => {
                     active();
                     beforeWrite?.();
+                    if (effect) {
+                        ensure(shortcutState().token === revision, 'CONFLICT', '能力资料或正文授权已经变化，请重新核对。');
+                        effect.check?.();
+                    }
                     if (job.type === 'edit') ensure(stash() === originalDraft, 'DIRTY',
                         '保存期间出现了新的编辑，已保留草稿。请核对后再试。');
                     if (!['edit', 'unpin'].includes(job.type)) {
@@ -387,7 +435,7 @@ export function createProgress({ scope, directory, storage, signal, confirm, dra
                 };
                 ready();
                 const updated = apply(graph, ticket.tokens, owner, models, job);
-                await write(snapshot, updated, ready);
+                await write(snapshot, updated, ready, undefined, undefined, effectPrompt);
                 check();
                 if (job.type === 'edit' && stash() === originalDraft) keep(null);
                 return true;
@@ -428,7 +476,7 @@ export function createProgress({ scope, directory, storage, signal, confirm, dra
                 return readView();
             } finally { busy = false; }
         }
-        return { read: readView, keep, run, check, verifySelection: ticket.assertActive, writable: !ticket.readOnly,
+        return { read: readView, keep, run, check, effectMode, verifySelection: ticket.assertActive, writable: !ticket.readOnly,
             ...(checks?.length === 1 && !ticket.readOnly && shortcutEnabled?.(checks[0].id) ? { refreshForChecks } : {}),
             floorRecords: manifest.showPrevious ? createFloorRecords({
                 owner, scope, check, model, snapshot, storage, signal: viewSignal ?? signal,

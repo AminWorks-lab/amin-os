@@ -1,5 +1,5 @@
-export function requireValue(ok, message) {
-    if (!ok) throw Error(message);
+export function requireValue(ok, message, effectField) {
+    if (!ok) throw Object.assign(Error(message), effectField ? { effectField } : {});
 }
 
 export function shape(value, fields) {
@@ -10,9 +10,19 @@ export function shape(value, fields) {
     '能力资料格式不符，请核对版本及字段。');
 }
 
-export function text(value, field, limit = 4000, required = false) {
-    requireValue(typeof value === 'string' && value.length <= limit && !value.includes('\0') &&
-        (!required || value.trim()), field + '无效，请检查内容及长度（最多 ' + limit + ' 字符）。');
+export function text(value, field, limit = 4000, required = false, key) {
+    requireValue(typeof value === 'string', field + '必须是文字。', key);
+    requireValue(!value.includes('\0'), field + '含有空字符，请清理后重试。', key);
+    requireValue(value.length <= limit, field + '已填 ' + value.length + ' 字符，最多 ' + limit +
+        ' 字符，超出 ' + (value.length - limit) + ' 字符。', key);
+    requireValue(!required || value.trim(), '请填写' + field + '。', key);
+}
+
+export const scopeParts = raw => raw.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+export function validateScope(raw, required = false) {
+    text(raw, '作用范围', 4000, required, 'scope');
+    const parts = scopeParts(raw);
+    requireValue(new Set(parts).size === parts.length, '请合并重复的作用范围。', 'scope');
 }
 export function id(value) {
     requireValue(typeof value === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(value), '能力标识无效。');
@@ -48,15 +58,15 @@ export function validateDefinition(item) {
     shape(item, 'id name original source icon mode command scope condition rule group hidden deleted duration policy cap' +
         (linked ? ' sourceId' : ''));
     id(item.id);
-    text(item.name, '名称', 512, true);
-    text(item.original, '能力原文', 100000, true);
+    text(item.name, '名称', 512, true, 'name');
+    text(item.original, '能力原文', 100000, true, 'original');
     text(item.source, '来源', 2048);
     if (linked) text(item.sourceId, '世界书条目标识', 8192, true);
     text(item.icon, '图标', 24);
-    text(item.rule, '提醒规则', 8000);
-    text(item.command, '指令');
+    text(item.rule, '提醒规则', 8000, false, 'rule');
+    text(item.command, '指令', 4000, false, 'command');
     text(item.scope, '范围');
-    text(item.condition, '解除条件', 4000, true);
+    text(item.condition, '解除条件', 4000, true, 'condition');
     if (item.group !== '') id(item.group);
     flag(item.hidden);
     flag(item.deleted);

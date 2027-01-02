@@ -28,7 +28,8 @@ test('进度服务存取长原文第零项引用，候选 A/B 分别保留提醒
     const read = path => content(graph,locate(graph,path).head,owner,effects);
     assert.deepEqual(read(parent),first);
     assert.equal(read(a).effects[0].skill.original,skill.original);
-    assert.equal(effects.reminders(read(b),{enabled:true}).length,0);
+    assert.match(effects.reminders(read(b),{enabled:true})[0].text,/已暂停 · 仅历史/);
+    assert.doesNotMatch(effects.reminders(read(b),{enabled:true})[0].text,/航向改变/);
     assert.match(effects.reminders(read(a),{enabled:true})[0].text,/航向改变/);
 });
 

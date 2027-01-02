@@ -181,6 +181,10 @@ details + details { border-top: 1px solid var(--line); }
 .field { gap: 6px; font-weight: 550; }
 .field :is(input, textarea, select) { font-weight: 400; }
 .row { flex-wrap: wrap; }
+.effects-people { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,7.5em),1fr)); gap:8px; align-items:start; }
+.effects-form textarea[rows="1"] { min-height:2.65em; }
+.effects-form [aria-invalid="true"] { outline:2px solid var(--alert); outline-offset:1px; }
+.effects-form .primary { flex:1; }
 .check { font-size: max(13px, calc(var(--size) - 1px)); min-height: 33px; cursor: pointer; }
 .end { justify-content: flex-end; }
 .stretch { flex: 1 1 60px; }

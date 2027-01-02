@@ -1,4 +1,4 @@
-import { definition, draftPrompt, draftText, exportSkills, importSkills, removeGroup, text } from './library.js';
+import { definition, draftPrompt, draftText, exportSkills, importSkills, removeGroup, text, validateScope } from './library.js';
 import { showBookPicker } from './book-view.js';
 import { copyDefinitions } from './shared.js';
 
@@ -6,20 +6,20 @@ export const modes = [['targeted','指定对象'], ['direct','直接发动，无
 const groupChoices = prefs => [['','未分组'], ...prefs.groups.map(g => [g.id, g.name])];
 
 export function originalRuleButton(ui, parent, rule, original) {
-    ui.button(parent, '用原文填提醒规则', 'rule-from-original', async () => {
+    ui.button(parent, '复制原文到规则框编辑', 'rule-from-original', async () => {
         const text = original(), before = rule.value;
         if (!text?.trim()) throw Error('请先填写能力原文。');
-        if (text.length > 8000) throw Error('原文超过提醒规则的 8000 字符上限，请手动精简。未截断原文。');
+        if (text.length > 8000) throw Error('原文超过 8000 字符。把规则留空就会使用完整原文，无需复制。');
         if (text === before) return ui.notice('提醒规则已经与原文相同。');
         const verify = ui.guard();
         if (before.trim() && !await ui.ask('用能力原文替换提醒规则？',
-            '仅替换表单里的规则，保留现有提醒开关。取消会保留原规则。', text, '替换规则')) return;
+            '只替换表单里的规则，取消会保留原规则。', text, '替换规则')) return;
         verify();
         ui.assertActive?.();
         if (rule.value !== before || original() !== text) throw Error('原文或规则已变化，请重新核对。');
         rule.value = text;
         rule.oninput();
-        ui.notice('原文已填入提醒规则，可继续编辑。提醒开关未改变。');
+        ui.notice('原文已填入规则，可以继续编辑。');
     }, 'quiet');
 }
 
@@ -39,12 +39,12 @@ function editor(ui, item, verifySource, area = ui.library.target, existing = fal
     input('original', '能力原文', 'textarea');
     input('mode', '默认方式', modes);
     input('command', '默认指令');
-    input('scope', '默认范围 · 每行一项', 'textarea');
+    input('scope', '默认范围（选填，每行一项）', 'textarea');
     input('condition', '解除条件');
     input('duration', '限时 · 剧情分钟，留空不限时');
     input('policy', '同一使用者、目标与范围再次发动时', [['independent','独立记录'],['refresh','刷新时限'],['stack','叠层并刷新时限']]);
     input('cap', '叠层上限 · 1 到 99');
-    input('rule', '提醒规则', 'textarea');
+    input('rule', '正文规则（选填）', 'textarea').placeholder = '留空时，正文使用发动时的能力原文';
     originalRuleButton(ui, box, fields.rule, () => fields.original.value);
     const current = () => ({ ...item, ...Object.fromEntries(Object.entries(fields).map(([k, el]) => [k, el.value])) });
     if (host.generate && host.canGenerate?.()) {
@@ -82,6 +82,7 @@ function editor(ui, item, verifySource, area = ui.library.target, existing = fal
             verify();
         }
         const data = current();
+        validateScope(data.scope);
         const skills = existing ?
             prefs.skills.map(s => s.id === data.id ? data : s) : [...prefs.skills, data];
         return savePrefs({ ...prefs, skills },renderLibrary,undefined,area);
@@ -258,7 +259,7 @@ export function renderLibrary(ui) {
             note(box, (library.available ? shared ? '共用 · ' : '本聊天 · ' : '') +
                 (prefs.groups.find(g => g.id === s.group)?.name ?? '未分组') + ' · ' +
                 (s.mode === 'direct' ? '直接发动' : '指定对象'));
-            details(box, '原文与提醒', s.original + '\n\n' + (s.rule || '无提醒规则'));
+            details(box, '原文与提醒', s.original + '\n\n' + (s.rule || '正文默认使用能力原文'));
             const controls = line(box);
             const put = skills => savePrefs({ ...source, skills },renderLibrary,undefined,area);
             const update = patch => put(source.skills.map(row => row === raw ? { ...raw, ...patch } : row));

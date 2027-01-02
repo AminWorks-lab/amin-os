@@ -52,6 +52,14 @@ export async function openSession({ scope, directory, contracts, storage, signal
     }
     const progressScope = Object.assign(Object.create(scope), { uncertain, noteCollision: persistObservations });
 
+    // A pre-history grant covered individual active rules only. Full history
+    // requires the one-time review for this chat, including on a preset grant.
+    const effectsId = 'amin.effects';
+    const effectsDisclosure = '能力面板会提供已发动能力的规则（留空用发动时的原文）、使用者、目标、指令和全部变更，包括旧记录、暂停、解除和到期经过。';
+    function allowPrompt(next, id) {
+        next.apps[id].prompt = true;
+        if (id === effectsId) next.apps[id].effectHistory = true;
+    }
     async function getProgress() {
         guard();
         if (!progress) {
@@ -69,6 +77,16 @@ export async function openSession({ scope, directory, contracts, storage, signal
                 current: () => { guard(); return state.progress; },
                 commit(change, verify, after) {
                     return serialize(next => {
+                        if (typeof change.effectPrompt === 'boolean') {
+                            access(effectsId);
+                            ensure(!withdrawing.has(effectsId) && !retiring.has(effectsId),
+                                'EXPIRED', '能力面板正在停用或关闭正文提示。');
+                            if (change.effectPrompt) allowPrompt(next, effectsId);
+                            else {
+                                next.apps[effectsId].effectHistory = true;
+                                delete next.apps[effectsId].prompt;
+                            }
+                        }
                         if (change.dropPreferences && next.preferences) delete next.preferences[change.dropPreferences];
                         if (change.backups) next.progressBackups = change.backups.index;
                         if (change.meta) {
@@ -745,7 +763,11 @@ export async function openSession({ scope, directory, contracts, storage, signal
                 'EXPIRED', '生成前的资料或授权已经变化。');
         };
         const clock = participants(m => m.clock && state.progress?.owners?.[m.id])[0]?.id;
-        const prefs = id => structuredClone(state.preferences?.[id]?.value ?? {});
+        const prefs = id => {
+            const value = structuredClone(state.preferences?.[id]?.value ?? {});
+            if (id === effectsId) value.legacyEffects = !preview && state.apps[id]?.effectHistory !== true;
+            return value;
+        };
         return (await getProgress()).material({ owners: list.map(m => m.id), active, prefs, clock,
             matches: record => record.token === base, preparing: !preview && !review, excludeLast });
     }
@@ -803,20 +825,21 @@ export async function openSession({ scope, directory, contracts, storage, signal
             if (state.apps[id].prompt) await revoke(id, 'prompt');
             return true;
         }
-        if (state.apps[id].prompt) return true;
+        if (state.apps[id].prompt && (id !== effectsId || state.apps[id].effectHistory)) return true;
         const data = await materials({ signal: caller, preview: id });
         check();
         const preview = [...data.reminders, ...data.replacements].map(r => r.title + '\n' + r.text);
         const ok = await confirm({
             title: '允许“' + m.name + '”参与正文提示？',
             description: '仅对“' + scope.label + '”开启。每次正式生成时，符合应用条件的已存内容（含之后新增和读档恢复的内容）' +
-                '会随正文请求发送给酒馆模型。可在这里随时关闭。原件和聊天正文保持不变。',
+                '会随正文请求发送给酒馆模型。可在这里随时关闭。原件和聊天正文保持不变。' +
+                (id === effectsId ? effectsDisclosure : ''),
             preview: preview.join('\n\n') || '当前没有符合条件的记录。请在应用内选择要提供的资料并保存。',
             accept: '允许本聊天', signal: caller,
         });
         if (ok !== true) return false;
         await data.assertActive?.();
-        await serialize(next => { next.apps[id].prompt = true; }, () => { check(); data.check?.(); });
+        await serialize(next => allowPrompt(next, id), () => { check(); data.check?.(); });
         return true;
     }
     async function enablePrompt(id, caller) {
@@ -857,14 +880,15 @@ export async function openSession({ scope, directory, contracts, storage, signal
             title: '在本聊天开启 ' + requested.length + ' 个正文提示来源？',
             description: '仅在“' + scope.label + '”中开启 ' + requested.map(r => r.name).join('、') +
                 '。之后正式生成正文时，符合各应用条件的已存内容、后续新增和读档恢复的内容会发给酒馆模型。' +
-                '其他开关保持原样。可逐项关闭，不会授权自动分析。',
+                '其他开关保持原样。可逐项关闭，不会授权自动分析。' +
+                (ids.includes(effectsId) ? effectsDisclosure : ''),
             preview: groups.join('\n\n'), accept: '允许本聊天', signal: caller,
         }), caller);
         if (allowed !== true) return false;
         ready();
         await data.assertActive?.();
         await serialize(next => {
-            for (const { id } of requested) next.apps[id].prompt = true;
+            for (const { id } of requested) allowPrompt(next, id);
         }, () => { ready(); data.check?.(); });
         return true;
     }
@@ -919,6 +943,8 @@ export async function openSession({ scope, directory, contracts, storage, signal
         return serialize(next => {
             ensure(JSON.stringify(expected) === JSON.stringify(next.apps[id][permission]),
                 'EXPIRED', '授权已经变化。');
+            // Remember explicit opt-out. Future activations must not re-enable it.
+            if (id === effectsId && permission === 'prompt') next.apps[id].effectHistory = true;
             delete next.apps[id][permission];
             return () => report({ text: '已撤销' + directory.get(id).manifest.name + '的' +
                 ({ prompt: '正文提示权限。', analysis: '自动分析权限。', scan: '世界书生成快照。' })[permission] });

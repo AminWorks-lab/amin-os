@@ -132,10 +132,12 @@ export function mountWorkspace(root, { view, mountEditor, signal, confirm, host,
     undo.title = '撤销上次进度修改';
     undo.setAttribute('aria-label', undo.title);
     const discard = button(tools, 'discard', '放弃编辑', () => submit('discard'), 'quiet');
-    let toggle, pane;
+    let toggle, pane, syncPrompt;
     if (prompt) {
-        const label = () => prompt.enabled() ? '正文提示已开' : '开启正文提示';
-        const explain = () => {
+        const label = () => view.effectMode?.() === 'legacy' ? '旧版提醒已开' :
+            prompt.enabled() ? '正文提示已开' : '开启正文提示';
+        const explain = syncPrompt = () => {
+            toggle.textContent = label();
             toggle.title = prompt.enabled() ? '关闭本应用的正文提示' : '开启本应用的正文提示';
             toggle.setAttribute('aria-label', toggle.title);
             toggle.setAttribute('aria-pressed', String(prompt.enabled()));
@@ -146,8 +148,8 @@ export function mountWorkspace(root, { view, mountEditor, signal, confirm, host,
                 toggle.disabled = true;
                 const enabled = !prompt.enabled();
                 if (await prompt.configure(enabled, signal)) {
-                    toggle.textContent = label();
                     explain();
+                    release?.promptChanged?.();
                     notice(enabled ? '已允许把符合条件的已存记录用于本聊天正文。' : '已关闭本应用的正文提示。');
                 }
             } catch (error) { notice(error.message, true); }
@@ -449,7 +451,20 @@ export function mountWorkspace(root, { view, mountEditor, signal, confirm, host,
             readOnly: state.readOnly, assertActive: view.check, hasOwnRecord: state.own, confirm, preferences, references, batch, floor,
             notice: (...args) => { if (live()) notice(...args); },
             change: next => { if (live()) change(next); },
-            save: async () => live() && submit('edit') });
+            save: async () => live() && submit('edit'),
+            ...(view.effectMode && !state.readOnly ? {
+                effectMode: view.effectMode, effectTiming: state.effectTiming,
+                upgradePrompt: prompt && (async () => {
+                    if (!live() || working || view.effectMode() !== 'legacy') return;
+                    view.check();
+                    if (await prompt.configure(true, signal) && live()) {
+                        syncPrompt();
+                        release?.promptChanged?.();
+                        notice('本聊天已使用完整能力记录。');
+                    }
+                }),
+                saveEffect: (next, effect) => live() && submit('edit', { value: next }, effect),
+            } : {}) });
         refresh();
         if (state.readOnly) notice(state.own ? '这是当时保存的版本。请从桌面打开当前进度进行编辑。' :
             state.head < 0 ? '本楼没有已保存的状态。' : '本楼没有单独修改，展示之前最近的进度。');
@@ -457,8 +472,8 @@ export function mountWorkspace(root, { view, mountEditor, signal, confirm, host,
         else if (!state.own && state.head >= 0 && !dirty) notice('本楼沿用之前的进度，保存修改只影响这条候选。');
     }
 
-    async function submit(type, options = {}) {
-        if (signal.aborted || closed || working || state.readOnly || (type === 'edit' && !dirty)) return false;
+    async function submit(type, options = {}, effect) {
+        if (signal.aborted || closed || working || state.readOnly || (type === 'edit' && !dirty && !effect)) return false;
         working = true;
         refresh();
         notice();
@@ -492,8 +507,8 @@ export function mountWorkspace(root, { view, mountEditor, signal, confirm, host,
                 view.keep(null);
             } else {
                 const command = { type, ...options, head: state.head };
-                if (type === 'edit') command.value = structuredClone(value);
-                if (!await view.run(command)) return false;
+                if (type === 'edit') command.value = structuredClone(effect ? options.value : value);
+                if (!await view.run(command, effect)) return false;
             }
             if (signal.aborted || closed) return false;
             // Updating a bookmark must not reset material opt-outs, a prompt
@@ -505,10 +520,14 @@ export function mountWorkspace(root, { view, mountEditor, signal, confirm, host,
                     records();
                 } else draw();
             } else draw();
+            if (effect) syncPrompt?.();
             if (['load', 'undo', 'recover'].includes(type)) history.open = historyOnly;
             if (type === 'load' || type === 'recover') pane?.restored?.();
             notice({
-                edit: '已保存到当前进度。', discard: '已重读保存版本。', pin: '已创建存档。',
+                edit: effect ? '已保存到当前候选。' + (effect.kind === 'clock' ? '已核对剧情时间。' :
+                    effect.kind === 'remove' ? '已撤销这条发动记录。' :
+                    prompt?.enabled() ? '下次生成正文时使用。' : '正文提示已关闭。') :
+                    '已保存到当前进度。', discard: '已重读保存版本。', pin: '已创建存档。',
                 annotate: '已更新存档备注。', unpin: '已删除存档名称与备注，历史版本仍在。', undo: '已撤销上次修改，聊天正文未变。',
                 load: '已按存档恢复资料，聊天正文未变。', recover: '已恢复所选版本，聊天正文未变。',
             }[type]);

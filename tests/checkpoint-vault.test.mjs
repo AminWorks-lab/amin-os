@@ -297,7 +297,7 @@ test('重读使用真实存储并保留草稿，陈旧窗口不以旧状态覆�
     await (await w.reopen()).check(9);
 });
 
-test('写作按次引用与正文提醒共用场景时钟，11 分钟后剔除持续 10 分钟的效果', async () => {
+test('写作和正文共用场景时钟，到期后从写作选择中移除，正文只保留历史', async () => {
     const w = await room();
     const skill = { ...definition('bird', { title:'听懂鸟语', source:'手册', text:'听见鸟叫' }),
         mode:'direct', duration:'10', rule:'使用者能听懂鸟语。', scope:'岸边', condition:'离开' };
@@ -314,7 +314,9 @@ test('写作按次引用与正文提醒共用场景时钟，11 分钟后剔除�
     assert.equal((await material()).reminders.length, 1);
     const time = await w.view(T);
     await time.run({ type:'edit', head:time.read().head, value:{ ...scene.empty(),clock:11 } });
-    assert.equal((await material()).reminders.length, 0);
+    const expired = (await material()).reminders;
+    assert.equal(expired.length, 1);
+    assert.match(expired[0].text, /已到期 · 仅历史[\s\S]*听懂鸟语/);
     w.decisions.allow = prompt => {
         assert.ok(prompt.choices.every(row => row.owner !== E));
         return false;

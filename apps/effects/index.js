@@ -11,6 +11,26 @@ export function mountEditor(root, options) {
     const newId = options.newId ?? (() => crypto.randomUUID());
     const library = libraries({ ...options, newId }, controller.signal);
     let rendering, loading = 0;
+    const inputs = new Map();
+    let invalid;
+    function clearFieldError() {
+        invalid?.el.removeAttribute?.('aria-invalid');
+        invalid?.message.remove?.();
+        invalid = undefined;
+    }
+    function showFieldError(error) {
+        const key = error.effectField;
+        const el = key && (inputs.get('use-' + key) ?? inputs.get(key) ??
+            (key === 'target' && inputs.get('recipient')));
+        if (!el || !page.contains(el)) return;
+        clearFieldError();
+        for (let node = el.parentNode; node && node !== page; node = node.parentNode)
+            if (node.tagName === 'DETAILS') node.open = true;
+        el.setAttribute?.('aria-invalid', 'true');
+        invalid = { el, message: add(el.parentNode ?? page, 'span', error.message, 'notice error') };
+        el.focus?.({ preventScroll: true });
+        el.scrollIntoView?.({ block: 'center' });
+    }
 
     function add(parent, tag, content = '', classes = '', key = '') {
         const el = doc.createElement(tag);
@@ -52,7 +72,10 @@ export function mountEditor(root, options) {
             el.disabled = true;
             try { await action(); }
             catch (err) {
-                if (active() && pageId === pageVersion) notice(err.message || '操作未完成。', true);
+                if (active() && pageId === pageVersion) {
+                    notice(err.message || '操作未完成。', true);
+                    showFieldError(err);
+                }
             } finally { if (page.contains(el)) el.disabled = !available(); }
         };
         return el;
@@ -62,6 +85,7 @@ export function mountEditor(root, options) {
         const wrap = add(parent, 'label', '', tick ? 'check' : 'field');
         if (!tick && !search) add(wrap, 'span', label);
         const el = add(wrap, choices ? 'select' : tick || search ? 'input' : type, '', '', key);
+        inputs.set(key, el);
         if (choices) {
             for (const [v, title] of type) add(el, 'option', title).value = v;
         } else if (search) {
@@ -75,6 +99,10 @@ export function mountEditor(root, options) {
         } else el.value = initial;
         el[choices || tick ? 'onchange' : 'oninput'] = () => {
             if (!active() || !page.contains(el) || writing || readOnly) return;
+            if (invalid?.el === el || (invalid && key === 'use-mode')) {
+                clearFieldError();
+                notice('');
+            }
             revision++;
             if (update) return update(tick ? el.checked : el.value);
             else dirty = true;
@@ -90,18 +118,22 @@ export function mountEditor(root, options) {
     }
     async function go(render) {
         if (dirty && !await ask('离开编辑？', '这张表单的修改还没有采用。', '', '放弃修改', true)) return;
+        if (invalid) clearFieldError();
+        if (!library.available || library.ready) notice('');
         show(render);
     }
     function show(render) {
         if (!active()) return;
         pageVersion++;
+        inputs.clear();
+        invalid = undefined;
         rendering = render;
         dirty = false;
         page.replaceChildren();
         if (!readOnly) {
             const tabs = line(page);
             for (const [label, key, fn] of [['生效记录','records',renderEffects],['能力库','library',renderLibrary],
-                ['正文提醒','preview',promptPage]]) {
+                ['正文预览','preview',promptPage]]) {
                 button(tabs, label, key, () => go(fn), render === fn ? 'primary' : '');
             }
         }
@@ -134,6 +166,18 @@ export function mountEditor(root, options) {
         change(value);
         show(renderEffects);
         notice('效果草稿已更新，请保存当前候选。');
+    }
+    async function record(next, request = {}) {
+        if (!active() || readOnly) return false;
+        const check = guard();
+        if (options.saveEffect) return options.saveEffect(next, { ...request, check });
+        // Standalone editors may lack the workspace transaction.
+        if (request.title && !await ask(request.title, request.description, request.preview,
+            request.accept, request.dangerous)) return false;
+        await request.verify?.();
+        check();
+        commit(next);
+        return true;
     }
     const focus = options.focusId;
     let visible, locating = true;
@@ -192,7 +236,9 @@ export function mountEditor(root, options) {
         references: options.references, floor: options.floor, assertActive: options.assertActive, library, reload, scope,
         get libraryFilters() { return library.filters; },
         refreshForChecks: options.refreshForChecks, related: options.related,
-        ask, guard, savePrefs, commit, notice, get prefs() { return library.prefs(); }, mark(value = true) { dirty = value; revision++; },
+        ask, guard, savePrefs, record, effectMode: options.effectMode, timing: options.effectTiming,
+        upgradePrompt: options.upgradePrompt, notice, get prefs() { return library.prefs(); },
+        mark(value = true) { dirty = value; revision++; },
         signal: controller.signal, newId, newLibraryId: () => library.id(), batch: options.batch, verifySkill,
         launch: async skill => {
             if (library.source(skill) === 'shared') await verifySkill(skill);
@@ -205,6 +251,7 @@ export function mountEditor(root, options) {
         controller.abort();
         page.remove();
     }
+    close.promptChanged = () => { if (rendering === promptPage) show(promptPage); };
     signal?.addEventListener('abort', close, { once: true });
     if (library.available) {
         note(page,'正在读取共用能力库…','shared-loading');

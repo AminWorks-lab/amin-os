@@ -8,7 +8,7 @@ export function createDialog(root, document) {
     modal.setAttribute('aria-labelledby', 'amin-decision-title');
     root.append(modal);
     let cancel;
-    function confirm({ title, description, preview, detail, choices, single, linkChoices, accept = '确定', signal, dangerous = false }) {
+    function confirm({ title, description, preview, detail, choices, single, linkChoices, accept = '确定', alternate, signal, dangerous = false }) {
         if (signal?.aborted || cancel) return Promise.resolve(false);
         const make = (tag, text, kind) => {
             const item = document.createElement(tag);
@@ -66,7 +66,14 @@ export function createDialog(root, document) {
         cancelButton.dataset.testid = 'consent-cancel';
         ok.dataset.testid = 'consent-yes';
         const row = make('div', '', 'row end');
-        row.append(cancelButton, ok);
+        row.append(cancelButton);
+        const alt = alternate && !choices && make('button', alternate, 'quiet');
+        if (alt) {
+            alt.type = 'button';
+            alt.dataset.testid = 'consent-alternate';
+            row.append(alt);
+        }
+        row.append(ok);
         modal.append(row);
         return new Promise(resolve => {
             const previous = root.activeElement;
@@ -77,12 +84,13 @@ export function createDialog(root, document) {
                 if (modal.open) modal.close ? modal.close() : modal.removeAttribute('open');
                 modal.replaceChildren();
                 previous?.focus?.({ preventScroll: true });
-                resolve(allowed && !signal?.aborted ? (choices ? [...picked].sort((a,b) => a-b) : true) : false);
+                resolve(allowed && !signal?.aborted ? (choices ? [...picked].sort((a,b) => a-b) : allowed) : false);
             };
             const abort = () => close(false);
             cancel = abort;
             cancelButton.onclick = abort;
             ok.onclick = () => close(true);
+            if (alt) alt.onclick = () => close('alternate');
             modal.oncancel = event => { event.preventDefault(); abort(); };
             signal?.addEventListener('abort', abort, { once: true });
             if (modal.showModal) modal.showModal();
